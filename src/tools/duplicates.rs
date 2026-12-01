@@ -103,6 +103,14 @@ pub fn find_duplicates(
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
+            #[cfg(windows)]
+            {
+                use crate::model::FileAttributes;
+                use std::os::windows::fs::MetadataExt;
+                if FileAttributes::from_bits_truncate(meta.file_attributes()).is_cloud_only() {
+                    continue;
+                }
+            }
             let size = meta.len();
             if size < min_size {
                 continue;

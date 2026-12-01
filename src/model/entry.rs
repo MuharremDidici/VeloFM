@@ -26,14 +26,25 @@ bitflags! {
     /// Windows/POSIX file attribute flags.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
     pub struct FileAttributes: u32 {
-        const READONLY      = 0x0001;
-        const HIDDEN        = 0x0002;
-        const SYSTEM        = 0x0004;
-        const DIRECTORY     = 0x0010;
-        const ARCHIVE       = 0x0020;
-        const REPARSE_POINT = 0x0400;
-        const COMPRESSED    = 0x0800;
-        const ENCRYPTED     = 0x4000;
+        const READONLY             = 0x0000_0001;
+        const HIDDEN               = 0x0000_0002;
+        const SYSTEM               = 0x0000_0004;
+        const DIRECTORY            = 0x0000_0010;
+        const ARCHIVE              = 0x0000_0020;
+        const REPARSE_POINT        = 0x0000_0400;
+        const COMPRESSED           = 0x0000_0800;
+        const OFFLINE              = 0x0000_1000;
+        const ENCRYPTED            = 0x0000_4000;
+        const RECALL_ON_OPEN       = 0x0004_0000;
+        const RECALL_ON_DATA_ACCESS = 0x0040_0000;
+    }
+}
+
+impl FileAttributes {
+    /// Returns `true` for Windows OneDrive / cloud-only placeholder files whose
+    /// contents reside in the cloud and would trigger an automatic download if read.
+    pub fn is_cloud_only(self) -> bool {
+        self.intersects(Self::OFFLINE | Self::RECALL_ON_OPEN | Self::RECALL_ON_DATA_ACCESS)
     }
 }
 
@@ -256,4 +267,19 @@ pub fn format_bytes(bytes: u64) -> String {
         idx += 1;
     }
     format!("{val:.1} {}", UNITS[idx])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cloud_placeholder_flags_detected() {
+        assert!(!FileAttributes::ARCHIVE.is_cloud_only());
+        assert!(!FileAttributes::HIDDEN.is_cloud_only());
+        assert!(FileAttributes::OFFLINE.is_cloud_only());
+        assert!(FileAttributes::RECALL_ON_OPEN.is_cloud_only());
+        assert!(FileAttributes::RECALL_ON_DATA_ACCESS.is_cloud_only());
+        assert!((FileAttributes::ARCHIVE | FileAttributes::RECALL_ON_DATA_ACCESS).is_cloud_only());
+    }
 }

@@ -628,6 +628,14 @@ pub fn get_file_attributes(path: &Path) -> Result<FileAttributes, String> {
     Ok(FileAttributes::from_bits_truncate(raw))
 }
 
+/// Returns `true` if `path` is a Windows cloud-only placeholder (OneDrive Files On-Demand)
+/// so background thumbnails, previews, and scanners avoid triggering implicit downloads.
+pub fn is_cloud_placeholder(path: &Path) -> bool {
+    get_file_attributes(path)
+        .map(FileAttributes::is_cloud_only)
+        .unwrap_or(false)
+}
+
 /// Sets exact Windows file attributes (`HIDDEN`, `READONLY`, `SYSTEM`, `ARCHIVE`).
 pub fn set_file_attributes(path: &Path, attrs: FileAttributes) -> Result<(), String> {
     let mutable_mask = FILE_ATTRIBUTE_READONLY

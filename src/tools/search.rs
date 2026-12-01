@@ -346,6 +346,16 @@ pub fn run_search_with_filters(
             }
 
             if let Some(cm) = content_matcher {
+                #[cfg(windows)]
+                {
+                    use crate::model::FileAttributes;
+                    use std::os::windows::fs::MetadataExt;
+                    if entry.metadata().is_ok_and(|m| {
+                        FileAttributes::from_bits_truncate(m.file_attributes()).is_cloud_only()
+                    }) {
+                        return WalkState::Continue;
+                    }
+                }
                 let stop = grep_file(
                     path,
                     size,

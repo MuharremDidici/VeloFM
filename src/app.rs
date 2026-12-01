@@ -1771,6 +1771,12 @@ impl VeloApp {
         let text_focused = ctx.wants_keyboard_input();
         let pane_id = self.active_pane;
 
+        // Collect flags inside `ctx.input` without calling `ctx.data_mut` / `shared_state(ctx)`,
+        // which would try to upgrade egui's internal ContextImpl RwLock and deadlock on this thread.
+        let mut focus_address = false;
+        let mut focus_filter = false;
+        let mut escape_pressed = false;
+
         ctx.input(|i| {
             let m = i.modifiers;
 
@@ -1786,8 +1792,7 @@ impl VeloApp {
                 return;
             }
             if (m.ctrl && i.key_pressed(Key::L)) || (m.alt && i.key_pressed(Key::D)) {
-                let shared = shared_state(ctx);
-                shared.lock().unwrap().focus_address_pane = Some(pane_id);
+                focus_address = true;
                 return;
             }
             if m.ctrl && m.shift && i.key_pressed(Key::F) {
@@ -1795,8 +1800,7 @@ impl VeloApp {
                 return;
             }
             if m.ctrl && !m.shift && i.key_pressed(Key::F) {
-                let shared = shared_state(ctx);
-                shared.lock().unwrap().focus_filter_pane = Some(pane_id);
+                focus_filter = true;
                 return;
             }
             if m.ctrl && i.key_pressed(Key::Backtick) {
@@ -1821,37 +1825,8 @@ impl VeloApp {
             }
 
             if i.key_pressed(Key::Escape) {
-                if self.modal.is_some() {
-                    actions.push(UiAction::CloseModal);
-                    return;
-                }
-                if self.tools.active_tool.is_some() {
-                    actions.push(UiAction::CloseTool);
-                    return;
-                }
-                {
-                    let shared = shared_state(ctx);
-                    let mut g = shared.lock().unwrap();
-                    if g.inline_rename.is_some() {
-                        g.inline_rename = None;
-                        return;
-                    }
-                    if g.inline_create.is_some() {
-                        g.inline_create = None;
-                        return;
-                    }
-                }
-                if !self.pane_ref(pane_id).current_tab().filter_text.is_empty() {
-                    actions.push(UiAction::SetFilter {
-                        pane_id,
-                        text: String::new(),
-                    });
-                    return;
-                }
-                if !self.pane_ref(pane_id).current_tab().selected.is_empty() {
-                    actions.push(UiAction::ClearSelection(pane_id));
-                    return;
-                }
+                escape_pressed = true;
+                return;
             }
 
             if text_focused || self.modal.is_some() || self.tools.active_tool == Some(ActiveTool::Palette) {
@@ -2016,6 +1991,44 @@ impl VeloApp {
                 }
             }
         });
+
+        // Apply `shared_state` mutations outside `ctx.input(...)` so `ctx.data_mut` never deadlocks.
+        if focus_address {
+            shared_state(ctx).lock().unwrap().focus_address_pane = Some(pane_id);
+        }
+        if focus_filter {
+            shared_state(ctx).lock().unwrap().focus_filter_pane = Some(pane_id);
+        }
+        if escape_pressed {
+            if self.modal.is_some() {
+                actions.push(UiAction::CloseModal);
+            } else if self.tools.active_tool.is_some() {
+                actions.push(UiAction::CloseTool);
+            } else {
+                let mut cleared_inline = false;
+                {
+                    let shared = shared_state(ctx);
+                    let mut g = shared.lock().unwrap();
+                    if g.inline_rename.is_some() {
+                        g.inline_rename = None;
+                        cleared_inline = true;
+                    } else if g.inline_create.is_some() {
+                        g.inline_create = None;
+                        cleared_inline = true;
+                    }
+                }
+                if !cleared_inline {
+                    if !self.pane_ref(pane_id).current_tab().filter_text.is_empty() {
+                        actions.push(UiAction::SetFilter {
+                            pane_id,
+                            text: String::new(),
+                        });
+                    } else if !self.pane_ref(pane_id).current_tab().selected.is_empty() {
+                        actions.push(UiAction::ClearSelection(pane_id));
+                    }
+                }
+            }
+        }
     }
 
     fn handle_screenshot_qa(&mut self, ctx: &egui::Context) {
@@ -2391,3 +2404,116 @@ fn save_screenshot_png(path: &Path, img: &egui::ColorImage) -> Result<(), String
 
 #[allow(dead_code)]
 fn _unused_map_guard(_m: &HashMap<PathBuf, TagColor>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ThemeKind, ViewMode};
+
+    fn make_test_app() -> VeloApp {
+        let config = AppConfig::default();
+        let palette = ThemePalette::from_theme(ThemeKind::ObsidianDark);
+        let (tx, _rx) = unbounded();
+        let (_ev_tx, rx) = unbounded();
+        let (tree_tx, tree_rx) = unbounded();
+        let path = PathBuf::from("C:\\");
+        VeloApp {
+            config,
+            palette,
+            workers: WorkerHandle { tx, rx },
+            left_pane: PaneState::new(0, path.clone(), ViewMode::Details),
+            right_pane: PaneState::new(1, path, ViewMode::Details),
+            active_pane: 0,
+            drives: Vec::new(),
+            known_folders: Vec::new(),
+            transfers: Vec::new(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            preview: None,
+            tools: PowerToolState::default(),
+            modal: None,
+            terminal: TerminalDrawerState::default(),
+            status_message: None,
+            next_id: 1,
+            latest_preview_req: 0,
+            scan_started: [None, None],
+            closed_tabs: Vec::new(),
+            dwm_applied_once: true,
+            tree_tx,
+            tree_rx,
+            screenshot_path: None,
+            screenshot_frames_left: 0,
+            screenshot_requested: false,
+        }
+    }
+
+    #[test]
+    fn shortcuts_ctrl_f_ctrl_l_escape_never_deadlock() {
+        let ctx = egui::Context::default();
+        let mut app = make_test_app();
+
+        // 1. Ctrl+F focuses filter box without deadlocking on ContextImpl RwLock
+        let ctrl_mod = Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        let raw_ctrl_f = egui::RawInput {
+            modifiers: ctrl_mod,
+            events: vec![egui::Event::Key {
+                key: Key::F,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: ctrl_mod,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(raw_ctrl_f, |ctx| {
+            let mut actions = Vec::new();
+            app.handle_global_shortcuts(ctx, &mut actions);
+        });
+        assert_eq!(shared_state(&ctx).lock().unwrap().focus_filter_pane, Some(0));
+
+        // 2. Ctrl+L focuses address bar without deadlocking
+        let raw_ctrl_l = egui::RawInput {
+            modifiers: ctrl_mod,
+            events: vec![egui::Event::Key {
+                key: Key::L,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: ctrl_mod,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(raw_ctrl_l, |ctx| {
+            let mut actions = Vec::new();
+            app.handle_global_shortcuts(ctx, &mut actions);
+        });
+        assert_eq!(shared_state(&ctx).lock().unwrap().focus_address_pane, Some(0));
+
+        // 3. Escape clears inline_rename without deadlocking
+        shared_state(&ctx).lock().unwrap().inline_rename = Some(InlineRenameState {
+            pane_id: 0,
+            path: PathBuf::from("C:\\test.txt"),
+            text: "test.txt".to_string(),
+            select_stem_pending: false,
+        });
+        let raw_esc = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(raw_esc, |ctx| {
+            let mut actions = Vec::new();
+            app.handle_global_shortcuts(ctx, &mut actions);
+        });
+        assert!(shared_state(&ctx).lock().unwrap().inline_rename.is_none());
+    }
+}

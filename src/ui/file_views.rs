@@ -497,7 +497,10 @@ fn render_grid_view(
                             Vec2::new(tile_w - 24.0, tile_h - 40.0),
                         );
 
-                        if is_image_ext(&entry.extension) && !entry.is_dir() {
+                        if is_image_ext(&entry.extension)
+                            && !entry.is_dir()
+                            && !entry.attributes.is_cloud_only()
+                        {
                             if let Some(tex) = cache.get_or_request(ui.ctx(), &entry.path) {
                                 let tex_size = tex.size_vec2();
                                 let scale = (thumb_box.width() / tex_size.x.max(1.0))

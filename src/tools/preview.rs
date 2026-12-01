@@ -289,6 +289,21 @@ pub fn load_preview(path: &Path, max_bytes: usize) -> PreviewData {
     }
 
     let file_size = meta.len();
+
+    #[cfg(windows)]
+    {
+        use crate::model::FileAttributes;
+        use std::os::windows::fs::MetadataExt;
+        if FileAttributes::from_bits_truncate(meta.file_attributes()).is_cloud_only() {
+            return PreviewData {
+                path: path.to_path_buf(),
+                file_size,
+                content: PreviewContent::Error(
+                    "OneDrive cloud-only file — double-click to download & open / Bulut dosyası (OneDrive) — açmak için çift tıklayın".to_string(),
+                ),
+            };
+        }
+    }
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
