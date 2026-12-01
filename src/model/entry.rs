@@ -1,0 +1,259 @@
+use bitflags::bitflags;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// Type of filesystem entry displayed in a file pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EntryKind {
+    File,
+    Directory,
+    SymlinkFile,
+    SymlinkDir,
+}
+
+impl EntryKind {
+    pub fn is_dir(self) -> bool {
+        matches!(self, Self::Directory | Self::SymlinkDir)
+    }
+
+    pub fn is_symlink(self) -> bool {
+        matches!(self, Self::SymlinkFile | Self::SymlinkDir)
+    }
+}
+
+bitflags! {
+    /// Windows/POSIX file attribute flags.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+    pub struct FileAttributes: u32 {
+        const READONLY      = 0x0001;
+        const HIDDEN        = 0x0002;
+        const SYSTEM        = 0x0004;
+        const DIRECTORY     = 0x0010;
+        const ARCHIVE       = 0x0020;
+        const REPARSE_POINT = 0x0400;
+        const COMPRESSED    = 0x0800;
+        const ENCRYPTED     = 0x4000;
+    }
+}
+
+/// Git working tree status for a file or directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GitFileStatus {
+    Modified,
+    Added,
+    Untracked,
+    Deleted,
+    Renamed,
+    Conflicted,
+    Ignored,
+    Clean,
+}
+
+impl GitFileStatus {
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::Modified => "M",
+            Self::Added => "A",
+            Self::Untracked => "?",
+            Self::Deleted => "D",
+            Self::Renamed => "R",
+            Self::Conflicted => "!",
+            Self::Ignored => "I",
+            Self::Clean => "",
+        }
+    }
+}
+
+/// Color tags assignable to files and directories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TagColor {
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Blue,
+    Purple,
+    Gray,
+}
+
+impl TagColor {
+    pub const ALL: [TagColor; 7] = [
+        TagColor::Red,
+        TagColor::Orange,
+        TagColor::Yellow,
+        TagColor::Green,
+        TagColor::Blue,
+        TagColor::Purple,
+        TagColor::Gray,
+    ];
+
+    pub fn hex(self) -> &'static str {
+        match self {
+            Self::Red => "#F85149",
+            Self::Orange => "#FB8F44",
+            Self::Yellow => "#E3B341",
+            Self::Green => "#3FB950",
+            Self::Blue => "#58A6FF",
+            Self::Purple => "#BC8CFF",
+            Self::Gray => "#8B949E",
+        }
+    }
+
+    pub fn rgb(self) -> [u8; 3] {
+        match self {
+            Self::Red => [248, 81, 73],
+            Self::Orange => [251, 143, 68],
+            Self::Yellow => [227, 179, 65],
+            Self::Green => [63, 185, 80],
+            Self::Blue => [88, 166, 255],
+            Self::Purple => [188, 140, 255],
+            Self::Gray => [139, 148, 158],
+        }
+    }
+
+    pub fn i18n_key(self) -> &'static str {
+        match self {
+            Self::Red => "tag.red",
+            Self::Orange => "tag.orange",
+            Self::Yellow => "tag.yellow",
+            Self::Green => "tag.green",
+            Self::Blue => "tag.blue",
+            Self::Purple => "tag.purple",
+            Self::Gray => "tag.gray",
+        }
+    }
+}
+
+/// Core metadata record for a single file or directory in a pane.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub kind: EntryKind,
+    pub size: u64,
+    pub modified: Option<DateTime<Utc>>,
+    pub created: Option<DateTime<Utc>>,
+    pub extension: String,
+    pub attributes: FileAttributes,
+    pub git_status: Option<GitFileStatus>,
+    pub tag: Option<TagColor>,
+}
+
+impl FileEntry {
+    pub fn is_dir(&self) -> bool {
+        self.kind.is_dir()
+    }
+
+    pub fn is_hidden(&self) -> bool {
+        self.attributes.contains(FileAttributes::HIDDEN) || self.name.starts_with('.')
+    }
+
+    pub fn is_system(&self) -> bool {
+        self.attributes.contains(FileAttributes::SYSTEM)
+    }
+
+    pub fn is_archive(&self) -> bool {
+        matches!(
+            self.extension.to_ascii_lowercase().as_str(),
+            "zip" | "7z" | "rar" | "tar" | "gz"
+        )
+    }
+}
+
+/// Windows drive classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DriveKind {
+    Fixed,
+    Removable,
+    Network,
+    CdRom,
+    RamDisk,
+    Unknown,
+}
+
+/// Logical drive or mount point information displayed in the sidebar.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DriveInfo {
+    pub letter: String,
+    pub path: PathBuf,
+    pub label: String,
+    pub kind: DriveKind,
+    pub file_system: String,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+}
+
+impl DriveInfo {
+    pub fn used_fraction(&self) -> f32 {
+        if self.total_bytes == 0 {
+            0.0
+        } else {
+            let used = self.total_bytes.saturating_sub(self.free_bytes);
+            (used as f64 / self.total_bytes as f64).clamp(0.0, 1.0) as f32
+        }
+    }
+}
+
+/// Available file list sort columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum SortColumn {
+    #[default]
+    Name,
+    Size,
+    Modified,
+    Type,
+    Extension,
+}
+
+/// Sort direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum SortDirection {
+    #[default]
+    Ascending,
+    Descending,
+}
+
+impl SortDirection {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Ascending => Self::Descending,
+            Self::Descending => Self::Ascending,
+        }
+    }
+}
+
+/// File pane visualization mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum ViewMode {
+    #[default]
+    Details,
+    Grid,
+    CompactList,
+}
+
+/// Directory comparison outcome for a relative path in Dual-Pane Diff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DiffStatus {
+    Same,
+    LeftOnly,
+    RightOnly,
+    NewerLeft,
+    NewerRight,
+    Different,
+}
+
+/// Formats byte counts into human-readable units (B, KB, MB, GB, TB).
+pub fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut val = bytes as f64;
+    let mut idx = 0usize;
+    while val >= 1024.0 && idx < UNITS.len() - 1 {
+        val /= 1024.0;
+        idx += 1;
+    }
+    format!("{val:.1} {}", UNITS[idx])
+}
