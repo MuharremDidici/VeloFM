@@ -258,9 +258,11 @@ pub fn render_toolbar(
             }
         });
 
-        // Clicking empty area in breadcrumb frame switches to edit mode
+        // Double-clicking empty area in breadcrumb frame switches to edit mode without occluding segment buttons
         if !active_pane.address_editing
-            && addr_resp.response.interact(egui::Sense::click()).double_clicked()
+            && ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary))
+            && ui.rect_contains_pointer(addr_resp.response.rect)
+            && !actions.iter().any(|a| matches!(a, UiAction::Navigate { .. }))
         {
             active_pane.address_editing = true;
             active_pane.address_input = active_pane.current_tab().path.display().to_string();

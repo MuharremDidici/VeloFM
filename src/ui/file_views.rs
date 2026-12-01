@@ -436,6 +436,18 @@ fn render_grid_view(
     let mut rename_done = false;
     let mut item_rects: Vec<(usize, PathBuf, Rect)> = Vec::new();
 
+    // Register background interaction BEFORE ScrollArea items so files/folders sit on top in hit-testing.
+    let avail_rect = ui.available_rect_before_wrap();
+    let bg_rect = Rect::from_min_max(
+        avail_rect.min,
+        Pos2::new((avail_rect.max.x - 14.0).max(avail_rect.min.x), avail_rect.max.y),
+    );
+    let bg_resp = ui.interact(
+        bg_rect,
+        Id::new(("velofm_marquee_bg_grid", pane_id, tab.id)),
+        Sense::click_and_drag(),
+    );
+
     let scroll_resp = ScrollArea::vertical()
         .id_salt(("velofm_grid_scroll", pane_id, tab.id))
         .auto_shrink([false, false])
@@ -588,7 +600,8 @@ fn render_grid_view(
         }
     }
 
-    handle_marquee_selection(ui, pane_id, scroll_resp.inner_rect, &item_rects, tab, snap, actions);
+    let _ = scroll_resp.inner_rect;
+    handle_marquee_selection(ui, pane_id, &bg_resp, &item_rects, tab, snap, actions);
 }
 
 fn render_compact_list(
@@ -619,6 +632,18 @@ fn render_compact_list(
     let mut rename_updated = false;
     let mut rename_done = false;
     let mut item_rects: Vec<(usize, PathBuf, Rect)> = Vec::new();
+
+    // Register background interaction BEFORE ScrollArea items so files/folders sit on top in hit-testing.
+    let avail_rect = ui.available_rect_before_wrap();
+    let bg_rect = Rect::from_min_max(
+        avail_rect.min,
+        Pos2::new((avail_rect.max.x - 14.0).max(avail_rect.min.x), avail_rect.max.y),
+    );
+    let bg_resp = ui.interact(
+        bg_rect,
+        Id::new(("velofm_marquee_bg_compact", pane_id, tab.id)),
+        Sense::click_and_drag(),
+    );
 
     let scroll_resp = ScrollArea::vertical()
         .id_salt(("velofm_compact_scroll", pane_id, tab.id))
@@ -738,21 +763,20 @@ fn render_compact_list(
         }
     }
 
-    handle_marquee_selection(ui, pane_id, scroll_resp.inner_rect, &item_rects, tab, snap, actions);
+    let _ = scroll_resp.inner_rect;
+    handle_marquee_selection(ui, pane_id, &bg_resp, &item_rects, tab, snap, actions);
 }
 
 fn handle_marquee_selection(
     ui: &mut egui::Ui,
     pane_id: usize,
-    view_rect: Rect,
+    bg_resp: &egui::Response,
     item_rects: &[(usize, PathBuf, Rect)],
     tab: &mut TabState,
     snap: &UiContextSnapshot<'_>,
     actions: &mut Vec<UiAction>,
 ) {
     let p = snap.palette;
-    let bg_id = Id::new(("velofm_marquee_bg", pane_id));
-    let bg_resp = ui.interact(view_rect, bg_id, Sense::click_and_drag());
 
     if bg_resp.clicked() && !ui.input(|i| i.modifiers.ctrl || i.modifiers.shift) {
         actions.push(UiAction::ClearSelection(pane_id));
@@ -816,7 +840,7 @@ fn handle_marquee_selection(
     }
     drop(g);
 
-    background_context_menu(&bg_resp, pane_id, &tab.path, tab.view_mode, snap, actions);
+    background_context_menu(bg_resp, pane_id, &tab.path, tab.view_mode, snap, actions);
 }
 
 #[allow(clippy::too_many_arguments)]

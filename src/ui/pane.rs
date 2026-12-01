@@ -69,61 +69,76 @@ pub fn render_pane(
                                 .corner_radius(CornerRadius::same(4))
                                 .inner_margin(Margin::symmetric(7, 3));
 
-                            let resp = tab_frame
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 5.0;
-                                        let (icon_rect, _) =
-                                            ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
-                                        paint_folder_icon(
-                                            ui.painter(),
-                                            icon_rect,
-                                            if is_tab_active { p.accent } else { p.text_muted },
-                                            p.border,
-                                        );
-                                        let title_display = if tab_title.chars().count() > 22 {
-                                            let s: String = tab_title.chars().take(20).collect();
-                                            format!("{s}…")
-                                        } else {
-                                            tab_title.clone()
-                                        };
-                                        ui.label(RichText::new(title_display).small().color(
-                                            if is_tab_active {
-                                                p.text_primary
+                            let mut close_tab_clicked = false;
+                            let mut select_tab_clicked = false;
+                            let frame_inner = tab_frame.show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    let body_resp = ui
+                                        .horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                            let (icon_rect, _) = ui.allocate_exact_size(
+                                                Vec2::splat(13.0),
+                                                Sense::hover(),
+                                            );
+                                            paint_folder_icon(
+                                                ui.painter(),
+                                                icon_rect,
+                                                if is_tab_active { p.accent } else { p.text_muted },
+                                                p.border,
+                                            );
+                                            let title_display = if tab_title.chars().count() > 22 {
+                                                let s: String = tab_title.chars().take(20).collect();
+                                                format!("{s}…")
                                             } else {
-                                                p.text_secondary
-                                            },
-                                        ));
-                                        if tab_count > 1
-                                            && ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new("×").small().color(p.text_muted),
-                                                    )
-                                                    .fill(Color32::TRANSPARENT)
-                                                    .stroke(Stroke::NONE),
+                                                tab_title.clone()
+                                            };
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(title_display).small().color(
+                                                        if is_tab_active {
+                                                            p.text_primary
+                                                        } else {
+                                                            p.text_secondary
+                                                        },
+                                                    ),
                                                 )
-                                                .clicked()
-                                        {
-                                            actions.push(UiAction::CloseTab {
-                                                pane_id,
-                                                tab_idx: idx,
-                                            });
-                                        }
-                                    });
-                                })
-                                .response
-                                .interact(Sense::click());
+                                                .selectable(false),
+                                            );
+                                        })
+                                        .response
+                                        .interact(Sense::click());
+                                    if body_resp.clicked() {
+                                        select_tab_clicked = true;
+                                    }
+                                    if body_resp.middle_clicked() && tab_count > 1 {
+                                        close_tab_clicked = true;
+                                    }
+                                    if tab_count > 1
+                                        && ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("×").small().color(p.text_muted),
+                                                )
+                                                .fill(Color32::TRANSPARENT)
+                                                .stroke(Stroke::NONE),
+                                            )
+                                            .clicked()
+                                    {
+                                        close_tab_clicked = true;
+                                    }
+                                });
+                            });
+                            let resp = frame_inner.response;
 
-                            if resp.clicked() {
-                                actions.push(UiAction::FocusPane(pane_id));
-                                actions.push(UiAction::SelectTab {
+                            if close_tab_clicked {
+                                actions.push(UiAction::CloseTab {
                                     pane_id,
                                     tab_idx: idx,
                                 });
-                            }
-                            if resp.middle_clicked() && tab_count > 1 {
-                                actions.push(UiAction::CloseTab {
+                            } else if select_tab_clicked {
+                                actions.push(UiAction::FocusPane(pane_id));
+                                actions.push(UiAction::SelectTab {
                                     pane_id,
                                     tab_idx: idx,
                                 });
@@ -355,8 +370,11 @@ pub fn render_pane(
         })
         .inner;
 
-    // Focus pane on any click inside
-    if frame_resp.response.interact(Sense::click()).clicked() && !is_active {
+    // Focus pane on any pointer press inside without registering an occluding click widget on top of children
+    if !is_active
+        && ui.input(|i| i.pointer.primary_pressed())
+        && ui.rect_contains_pointer(frame_resp.response.rect)
+    {
         actions.push(UiAction::FocusPane(pane_id));
     }
 
