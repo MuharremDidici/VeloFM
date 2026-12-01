@@ -699,6 +699,26 @@ impl VeloApp {
                         self.closed_tabs.push(p);
                     }
                 }
+                UiAction::CloseActiveTab(pane_id) => {
+                    let active_idx = self.pane_ref(pane_id).active_tab;
+                    let removed_path = {
+                        let pane = self.pane_mut(pane_id);
+                        if pane.tabs.len() > 1 && active_idx < pane.tabs.len() {
+                            let removed = pane.tabs.remove(active_idx);
+                            if pane.active_tab >= pane.tabs.len() {
+                                pane.active_tab = pane.tabs.len() - 1;
+                            }
+                            let addr = pane.current_tab().path.display().to_string();
+                            pane.address_input = addr;
+                            Some(removed.path)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(p) = removed_path {
+                        self.closed_tabs.push(p);
+                    }
+                }
                 UiAction::SelectTab { pane_id, tab_idx } => {
                     let pane = self.pane_mut(pane_id);
                     if tab_idx < pane.tabs.len() {

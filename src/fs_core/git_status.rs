@@ -13,7 +13,14 @@ pub fn inspect_git_repo(dir: &Path) -> Option<(String, HashMap<PathBuf, GitFileS
     }
 
     let top_out = Command::new("git")
-        .args(["-C", &dir.to_string_lossy(), "rev-parse", "--show-toplevel"])
+        .args([
+            "--no-optional-locks",
+            "-C",
+            &dir.to_string_lossy(),
+            "rev-parse",
+            "--show-toplevel",
+        ])
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .creation_flags(CREATE_NO_WINDOW_FLAG)
         .output()
         .ok()?;
@@ -32,6 +39,7 @@ pub fn inspect_git_repo(dir: &Path) -> Option<(String, HashMap<PathBuf, GitFileS
 
     let status_out = Command::new("git")
         .args([
+            "--no-optional-locks",
             "-C",
             &dir.to_string_lossy(),
             "status",
@@ -40,6 +48,7 @@ pub fn inspect_git_repo(dir: &Path) -> Option<(String, HashMap<PathBuf, GitFileS
             "-z",
             "--untracked-files=all",
         ])
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .creation_flags(CREATE_NO_WINDOW_FLAG)
         .output()
         .ok()?;

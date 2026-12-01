@@ -571,9 +571,9 @@ fn render_treemap_panel(
     let mut pending_drill: Option<PathBuf> = None;
 
     let avail = ui.available_size();
-    let sidebar_w = (avail.x * 0.28).clamp(210.0, 300.0);
-    let canvas_w = (avail.x - sidebar_w - 12.0).max(260.0);
-    let canvas_h = (avail.y - 30.0).max(220.0);
+    let sidebar_w = (avail.x * 0.28).clamp(220.0, 300.0);
+    let canvas_w = (avail.x - sidebar_w - 14.0).max(260.0);
+    let canvas_h = (avail.y - 36.0).max(220.0);
 
     let mut hovered_info: Option<(String, u64, f64)> = None;
 
@@ -719,67 +719,80 @@ fn render_treemap_panel(
 
         ui.add_space(6.0);
 
-        // Right sidebar: Largest items list
+        // Right sidebar: Largest items list (explicit vertical layout inside horizontal_top)
+        let inner_sidebar_w = (sidebar_w - 18.0).max(160.0);
         egui::Frame::new()
             .fill(palette.bg_secondary)
             .stroke(Stroke::new(1.0_f32, palette.border))
             .corner_radius(CornerRadius::same(6))
             .inner_margin(Margin::same(8))
             .show(ui, |ui| {
-                ui.set_width(sidebar_w - 18.0);
-                ui.set_height(canvas_h - 16.0);
-                ui.label(
-                    RichText::new(format!(
-                        "{} ({})",
-                        l10n(lang, "Largest Items", "En Büyük Öğeler"),
-                        format_bytes(focused_node.size)
-                    ))
-                    .strong()
-                    .color(palette.text_primary),
-                );
-                ui.separator();
+                ui.vertical(|ui| {
+                    ui.set_width(inner_sidebar_w);
+                    ui.set_max_width(inner_sidebar_w);
+                    ui.set_height((canvas_h - 16.0).max(160.0));
+                    ui.label(
+                        RichText::new(format!(
+                            "{} ({})",
+                            l10n(lang, "Largest Items", "En Büyük Öğeler"),
+                            format_bytes(focused_node.size)
+                        ))
+                        .strong()
+                        .color(palette.text_primary),
+                    );
+                    ui.separator();
 
-                let mut sorted_children: Vec<&DiskNode> = focused_node.children.iter().collect();
-                sorted_children.sort_by_key(|a| std::cmp::Reverse(a.size));
+                    let mut sorted_children: Vec<&DiskNode> =
+                        focused_node.children.iter().collect();
+                    sorted_children.sort_by_key(|a| std::cmp::Reverse(a.size));
 
-                ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for child in sorted_children.into_iter().take(60) {
-                            let frac = (child.size as f32 / total_size as f32).clamp(0.0, 1.0);
-                            let pct = frac * 100.0;
-                            let prefix = if child.is_dir { "[DIR] " } else { "" };
-                            let resp = ui.selectable_label(
-                                false,
-                                RichText::new(format!("{prefix}{}", child.name)).color(
-                                    if child.is_dir {
-                                        palette.accent
-                                    } else {
-                                        palette.text_primary
-                                    },
-                                ),
-                            );
-                            if resp.clicked() && child.is_dir {
-                                pending_drill = Some(child.path.clone());
+                    ScrollArea::vertical()
+                        .id_salt("velofm_treemap_largest_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_width((inner_sidebar_w - 12.0).max(120.0));
+                            for child in sorted_children.into_iter().take(60) {
+                                let frac =
+                                    (child.size as f32 / total_size as f32).clamp(0.0, 1.0);
+                                let pct = frac * 100.0;
+                                let prefix = if child.is_dir { "[DIR] " } else { "" };
+                                let resp = ui.add(
+                                    egui::Button::new(
+                                        RichText::new(format!("{prefix}{}", child.name)).color(
+                                            if child.is_dir {
+                                                palette.accent
+                                            } else {
+                                                palette.text_primary
+                                            },
+                                        ),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE)
+                                    .wrap_mode(egui::TextWrapMode::Truncate),
+                                );
+                                if resp.clicked() && child.is_dir {
+                                    pending_drill = Some(child.path.clone());
+                                }
+                                ui.horizontal(|ui| {
+                                    let bar_w = (inner_sidebar_w - 110.0).max(56.0);
+                                    ui.add(
+                                        egui::ProgressBar::new(frac)
+                                            .desired_width(bar_w)
+                                            .fill(palette.accent),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} ({pct:.1}%)",
+                                            format_bytes(child.size)
+                                        ))
+                                        .small()
+                                        .color(palette.text_secondary),
+                                    );
+                                });
+                                ui.add_space(3.0);
                             }
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::ProgressBar::new(frac)
-                                        .desired_width(sidebar_w - 115.0)
-                                        .fill(palette.accent),
-                                );
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} ({pct:.1}%)",
-                                        format_bytes(child.size)
-                                    ))
-                                    .small()
-                                    .color(palette.text_secondary),
-                                );
-                            });
-                            ui.add_space(3.0);
-                        }
-                    });
+                        });
+                });
             });
     });
 
@@ -886,94 +899,107 @@ fn render_batch_rename_panel(
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::same(8))
         .show(ui, |ui| {
-            egui::Grid::new("velofm_rename_rules_grid")
-                .num_columns(4)
-                .spacing([10.0, 6.0])
-                .show(ui, |ui| {
-                    ui.label(tr(lang, "rename.find"));
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut tools.rename_rules.find)
-                                .desired_width(220.0),
-                        )
-                        .changed()
-                    {
-                        rules_changed = true;
-                    }
+            let panel_w = ui.available_width();
+            let input_w = ((panel_w * 0.5) - 170.0).clamp(150.0, 340.0);
+            ui.columns(2, |cols| {
+                egui::Grid::new("velofm_rename_rules_left")
+                    .num_columns(2)
+                    .spacing([10.0, 6.0])
+                    .show(&mut cols[0], |ui| {
+                        ui.label(tr(lang, "rename.find"));
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut tools.rename_rules.find)
+                                    .desired_width(input_w),
+                            )
+                            .changed()
+                        {
+                            rules_changed = true;
+                        }
+                        ui.end_row();
 
-                    ui.label(tr(lang, "rename.replace"));
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut tools.rename_rules.replace)
-                                .desired_width(220.0),
-                        )
-                        .changed()
-                    {
-                        rules_changed = true;
-                    }
-                    ui.end_row();
+                        ui.label(tr(lang, "rename.template"));
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut tools.rename_rules.template)
+                                    .desired_width(input_w)
+                                    .hint_text("{name}_{counter:03}.{ext}"),
+                            )
+                            .changed()
+                        {
+                            rules_changed = true;
+                        }
+                        ui.end_row();
 
-                    ui.label(tr(lang, "rename.template"));
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut tools.rename_rules.template)
-                                .desired_width(220.0)
-                                .hint_text("{name}_{counter:03}.{ext}"),
-                        )
-                        .changed()
-                    {
-                        rules_changed = true;
-                    }
+                        ui.label(l10n(lang, "Prefix", "Ön Ek"));
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut tools.rename_rules.prefix)
+                                    .desired_width(input_w),
+                            )
+                            .changed()
+                        {
+                            rules_changed = true;
+                        }
+                        ui.end_row();
+                    });
 
-                    ui.label(tr(lang, "rename.case"));
-                    egui::ComboBox::from_id_salt("velofm_rename_case_combo")
-                        .selected_text(case_label(lang, tools.rename_rules.case_transform))
-                        .show_ui(ui, |ui| {
-                            for ct in [
-                                CaseTransform::None,
-                                CaseTransform::Lowercase,
-                                CaseTransform::Uppercase,
-                                CaseTransform::TitleCase,
-                                CaseTransform::SnakeCase,
-                                CaseTransform::KebabCase,
-                            ] {
-                                if ui
-                                    .selectable_value(
-                                        &mut tools.rename_rules.case_transform,
-                                        ct,
-                                        case_label(lang, ct),
-                                    )
-                                    .changed()
-                                {
-                                    rules_changed = true;
+                egui::Grid::new("velofm_rename_rules_right")
+                    .num_columns(2)
+                    .spacing([10.0, 6.0])
+                    .show(&mut cols[1], |ui| {
+                        ui.label(tr(lang, "rename.replace"));
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut tools.rename_rules.replace)
+                                    .desired_width(input_w),
+                            )
+                            .changed()
+                        {
+                            rules_changed = true;
+                        }
+                        ui.end_row();
+
+                        ui.label(tr(lang, "rename.case"));
+                        egui::ComboBox::from_id_salt("velofm_rename_case_combo")
+                            .width(input_w)
+                            .selected_text(case_label(lang, tools.rename_rules.case_transform))
+                            .show_ui(ui, |ui| {
+                                for ct in [
+                                    CaseTransform::None,
+                                    CaseTransform::Lowercase,
+                                    CaseTransform::Uppercase,
+                                    CaseTransform::TitleCase,
+                                    CaseTransform::SnakeCase,
+                                    CaseTransform::KebabCase,
+                                ] {
+                                    if ui
+                                        .selectable_value(
+                                            &mut tools.rename_rules.case_transform,
+                                            ct,
+                                            case_label(lang, ct),
+                                        )
+                                        .changed()
+                                    {
+                                        rules_changed = true;
+                                    }
                                 }
-                            }
-                        });
-                    ui.end_row();
+                            });
+                        ui.end_row();
 
-                    ui.label(l10n(lang, "Prefix", "Ön Ek"));
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut tools.rename_rules.prefix)
-                                .desired_width(220.0),
-                        )
-                        .changed()
-                    {
-                        rules_changed = true;
-                    }
-
-                    ui.label(l10n(lang, "Suffix", "Son Ek"));
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut tools.rename_rules.suffix)
-                                .desired_width(220.0),
-                        )
-                        .changed()
-                    {
-                        rules_changed = true;
-                    }
-                    ui.end_row();
-                });
+                        ui.label(l10n(lang, "Suffix", "Son Ek"));
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut tools.rename_rules.suffix)
+                                    .desired_width(input_w),
+                            )
+                            .changed()
+                        {
+                            rules_changed = true;
+                        }
+                        ui.end_row();
+                    });
+            });
 
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
@@ -1096,22 +1122,41 @@ fn render_batch_rename_panel(
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::same(6))
         .show(ui, |ui| {
+            let table_w = ui.available_width().max(320.0);
+            let name_col_w = (table_w * 0.42).max(160.0);
+            let status_col_w = (table_w * 0.14).max(70.0);
             ScrollArea::both()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    ui.set_min_width(table_w - 8.0);
                     egui::Grid::new("velofm_batch_rename_diff_grid")
                         .num_columns(3)
                         .striped(true)
+                        .min_col_width(status_col_w)
                         .spacing([14.0, 4.0])
                         .show(ui, |ui| {
-                            ui.label(RichText::new(tr(lang, "rename.original")).strong());
-                            ui.label(RichText::new(tr(lang, "rename.new_name")).strong());
+                            ui.add_sized(
+                                [name_col_w, 20.0],
+                                egui::Label::new(
+                                    RichText::new(tr(lang, "rename.original")).strong(),
+                                ),
+                            );
+                            ui.add_sized(
+                                [name_col_w, 20.0],
+                                egui::Label::new(
+                                    RichText::new(tr(lang, "rename.new_name")).strong(),
+                                ),
+                            );
                             ui.label(RichText::new(tr(lang, "rename.status")).strong());
                             ui.end_row();
 
                             for row in &tools.rename_previews {
-                                ui.label(
-                                    RichText::new(&row.original_name).color(palette.text_secondary),
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&row.original_name)
+                                            .color(palette.text_secondary),
+                                    )
+                                    .truncate(),
                                 );
 
                                 let new_col = if row.has_collision || row.is_invalid {
@@ -1121,7 +1166,10 @@ fn render_batch_rename_panel(
                                 } else {
                                     palette.text_muted
                                 };
-                                ui.label(RichText::new(&row.new_name).color(new_col));
+                                ui.add(
+                                    egui::Label::new(RichText::new(&row.new_name).color(new_col))
+                                        .truncate(),
+                                );
 
                                 let (status_txt, status_col) = if row.is_invalid {
                                     (tr(lang, "rename.invalid"), palette.error)

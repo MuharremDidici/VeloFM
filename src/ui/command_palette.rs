@@ -91,10 +91,7 @@ fn build_commands(lang: Language, active_pane: usize) -> Vec<PaletteCommand> {
             label: l10n(lang, "Close Active Tab", "Etkin Sekmeyi Kapat").to_string(),
             keywords: "close tab sekme kapat",
             shortcut: "Ctrl+W",
-            action: UiAction::CloseTab {
-                pane_id: active_pane,
-                tab_idx: 0,
-            },
+            action: UiAction::CloseActiveTab(active_pane),
         },
         PaletteCommand {
             category: cat_nav,
@@ -634,8 +631,9 @@ pub fn render_command_palette(
                         });
                         ui.add_space(12.0);
                     } else {
+                        let list_max_h = (screen.height() * 0.46).clamp(240.0, 326.0);
                         ScrollArea::vertical()
-                            .max_height(380.0)
+                            .max_height(list_max_h)
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
                                 for (row_idx, (cmd_idx, _score)) in ranked.drain(..).enumerate() {
@@ -722,6 +720,7 @@ pub fn render_command_palette(
                                     }
                                 }
                             });
+                        ui.add_space(4.0);
                     }
                 });
         });

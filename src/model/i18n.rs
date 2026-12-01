@@ -19,7 +19,7 @@ fn en(key: &'static str) -> &'static str {
         "nav.refresh" => "Refresh",
         "nav.home" => "Home",
         "nav.address_placeholder" => "Enter path...",
-        "nav.filter_placeholder" => "Filter current folder (Ctrl+F)...",
+        "nav.filter_placeholder" => "Filter (Ctrl+F)...",
 
         // Toolbar Actions
         "action.new_folder" => "New Folder",
@@ -273,7 +273,7 @@ fn tr_str(key: &'static str) -> &'static str {
         "nav.refresh" => "Yenile",
         "nav.home" => "Başlangıç",
         "nav.address_placeholder" => "Klasör yolu girin...",
-        "nav.filter_placeholder" => "Bu klasörde filtrele (Ctrl+F)...",
+        "nav.filter_placeholder" => "Filtrele (Ctrl+F)...",
 
         // Toolbar Actions
         "action.new_folder" => "Yeni Klasör",

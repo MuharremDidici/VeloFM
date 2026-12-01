@@ -84,9 +84,9 @@ pub fn render_toolbar(
 
         // Reserve space on the right for filter + controls, giving the breadcrumb bar flexible remaining width.
         let right_controls_width = match snap.density {
-            UiDensity::Compact => 520.0,
-            UiDensity::Default => 560.0,
-            UiDensity::Comfortable => 620.0,
+            UiDensity::Compact => 540.0,
+            UiDensity::Default => 580.0,
+            UiDensity::Comfortable => 640.0,
         };
         let bar_w = (ui.available_width() - right_controls_width).clamp(160.0, 900.0);
 
@@ -282,7 +282,7 @@ pub fn render_toolbar(
                     TextEdit::singleline(&mut filter_val)
                         .id(filter_id)
                         .frame(false)
-                        .desired_width(135.0)
+                        .desired_width(155.0)
                         .hint_text(tr(lang, "nav.filter_placeholder")),
                 );
                 if focus_filter {

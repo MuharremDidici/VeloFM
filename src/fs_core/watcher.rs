@@ -176,10 +176,22 @@ impl Drop for DirectoryWatcher {
     }
 }
 
+fn is_git_internal_path(p: &Path) -> bool {
+    p.components()
+        .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
+}
+
 fn event_touches_dir(ev: &Event, watched_dir: &Path) -> bool {
+    if matches!(ev.kind, notify::EventKind::Access(_)) {
+        return false;
+    }
     ev.paths.iter().any(|p| {
+        if is_git_internal_path(p) {
+            return false;
+        }
         paths_equal_ci(p, watched_dir)
-            || p.parent().is_some_and(|parent| paths_equal_ci(parent, watched_dir))
+            || p.parent()
+                .is_some_and(|parent| paths_equal_ci(parent, watched_dir))
     })
 }
 
@@ -231,5 +243,23 @@ mod tests {
 
         drop(watcher);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn event_touches_dir_ignores_git_internals() {
+        let dir = PathBuf::from(r"C:\repo");
+        let git_ev = Event {
+            kind: notify::EventKind::Modify(notify::event::ModifyKind::Any),
+            paths: vec![dir.join(".git"), dir.join(".git").join("index")],
+            attrs: Default::default(),
+        };
+        assert!(!event_touches_dir(&git_ev, &dir));
+
+        let normal_ev = Event {
+            kind: notify::EventKind::Modify(notify::event::ModifyKind::Any),
+            paths: vec![dir.join("Cargo.toml")],
+            attrs: Default::default(),
+        };
+        assert!(event_touches_dir(&normal_ev, &dir));
     }
 }

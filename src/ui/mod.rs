@@ -211,6 +211,7 @@ pub enum UiAction {
     FocusPane(usize),
     NewTab(usize),
     CloseTab { pane_id: usize, tab_idx: usize },
+    CloseActiveTab(usize),
     SelectTab { pane_id: usize, tab_idx: usize },
     SetFilter { pane_id: usize, text: String },
     SetSort { pane_id: usize, col: SortColumn },
