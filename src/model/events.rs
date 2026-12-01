@@ -16,6 +16,7 @@ pub enum ActiveTool {
     Settings,
     DirDiff,
     Archive,
+    QuickJump,
 }
 
 impl ActiveTool {
@@ -29,6 +30,7 @@ impl ActiveTool {
             "settings" | "prefs" => Some(Self::Settings),
             "diff" | "dir-diff" => Some(Self::DirDiff),
             "archive" | "zip" => Some(Self::Archive),
+            "quick-jump" | "jump" => Some(Self::QuickJump),
             _ => None,
         }
     }
@@ -570,6 +572,11 @@ pub enum WorkerRequest {
         request_id: u64,
         path: PathBuf,
     },
+    ComputeFolderSizes {
+        pane_id: usize,
+        tab_id: u64,
+        dirs: Vec<PathBuf>,
+    },
     ListRecycleBin,
     RestoreRecycleItems {
         pane_id: usize,
@@ -645,6 +652,12 @@ pub enum WorkerEvent {
         total_bytes: u64,
         file_count: usize,
         dir_count: usize,
+    },
+    FolderSizeUpdated {
+        pane_id: usize,
+        tab_id: u64,
+        path: PathBuf,
+        total_bytes: u64,
     },
     RecycleBinLoaded {
         items: Vec<RecycleItem>,

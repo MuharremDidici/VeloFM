@@ -540,27 +540,35 @@ fn render_confirm_delete_modal(
                         });
                 });
 
+            let (enter_confirm, esc_cancel) = ctx.input(|i| {
+                (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape))
+            });
+
             ui.add_space(10.0);
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                let confirm_btn = egui::Button::new(
-                    RichText::new(if permanent {
+                let confirm_label = format!(
+                    "{} (Enter)",
+                    if permanent {
                         tr(lang, "action.delete_perm")
                     } else {
                         tr(lang, "action.delete")
-                    })
-                    .strong()
-                    .color(Color32::WHITE),
+                    }
+                );
+                let confirm_btn = egui::Button::new(
+                    RichText::new(confirm_label)
+                        .strong()
+                        .color(Color32::WHITE),
                 )
                 .fill(palette.error);
 
-                if ui.add(confirm_btn).clicked() {
+                if ui.add(confirm_btn).clicked() || enter_confirm {
                     actions.push(UiAction::ConfirmDelete {
                         paths: paths.to_vec(),
                         permanent,
                     });
                     *close_now = true;
                 }
-                if ui.button(tr(lang, "modal.cancel")).clicked() {
+                if ui.button(format!("{} (Esc)", tr(lang, "modal.cancel"))).clicked() || esc_cancel {
                     *close_now = true;
                 }
             });

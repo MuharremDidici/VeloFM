@@ -14,21 +14,28 @@ pub fn render_status_bar(
     let lang = snap.lang;
     let tab = active_pane.current_tab();
 
-    let (scan_ms, show_transfer_popup) = {
+    let (scan_ms, show_transfer_popup, shelf_count, shelf_open, clip_count, clip_is_cut) = {
         let shared = shared_state(ui.ctx());
         let g = shared.lock().unwrap();
         let ms = g.scan_latency_ms.get(active_pane.id).copied().flatten();
-        (ms, g.show_transfer_popup)
+        (
+            ms,
+            g.show_transfer_popup,
+            g.shelf_items.len(),
+            g.shelf_open,
+            g.clipboard_count,
+            g.clipboard_is_cut,
+        )
     };
 
     ui.horizontal_centered(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
 
-        // 1. Item count
+        // 1. O(1) Cached Item count
         let total = tab.entries.len();
         let shown = tab.filtered_indices.len();
-        let dir_count = tab.entries.iter().filter(|e| e.is_dir()).count();
-        let file_count = total.saturating_sub(dir_count);
+        let dir_count = tab.dir_count;
+        let file_count = tab.file_count;
         let item_summary = if shown == total {
             format!(
                 "{total} {} ({dir_count} {}, {file_count} {})",
@@ -43,15 +50,10 @@ pub fn render_status_bar(
 
         ui.separator();
 
-        // 2. Selected count & bytes
+        // 2. O(1) Cached Selected count & bytes
         let sel_count = tab.selected.len();
         if sel_count > 0 {
-            let sel_bytes: u64 = tab
-                .entries
-                .iter()
-                .filter(|e| !e.is_dir() && tab.selected.contains(&e.path))
-                .map(|e| e.size)
-                .sum();
+            let sel_bytes = tab.selected_bytes;
             let sel_text = if sel_bytes > 0 {
                 format!("{sel_count} {} ({})", tr(lang, "status.selected"), format_bytes(sel_bytes))
             } else {
@@ -64,6 +66,17 @@ pub fn render_status_bar(
                     .small()
                     .color(p.text_muted),
             );
+        }
+
+        // Clipboard indicator pill
+        if clip_count > 0 {
+            ui.separator();
+            let (clip_txt, clip_col) = if clip_is_cut {
+                (format!("✂ {clip_count} {}", tr(lang, "status.cut")), p.warning)
+            } else {
+                (format!("📋 {clip_count} {}", tr(lang, "status.copied")), p.info)
+            };
+            ui.label(RichText::new(clip_txt).small().color(clip_col));
         }
 
         // 3. Active drive free space
@@ -108,7 +121,7 @@ pub fn render_status_bar(
             }
         }
 
-        // Right-aligned pills: Terminal toggle, Transfer progress pill, Scan latency, Git branch
+        // Right-aligned pills: Terminal toggle, Shelf toggle, Transfer progress pill, Scan latency, Git branch
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             // Terminal toggle pill
             let term_pill = egui::Button::new(
@@ -121,6 +134,29 @@ pub fn render_status_bar(
             .corner_radius(CornerRadius::same(10));
             if ui.add(term_pill).on_hover_text("Ctrl+`").clicked() {
                 actions.push(UiAction::ToggleTerminal);
+            }
+
+            // Staging File Shelf pill
+            let shelf_lbl = if shelf_count > 0 {
+                format!("📌 {} ({shelf_count})", tr(lang, "tool.shelf"))
+            } else {
+                format!("📌 {}", tr(lang, "tool.shelf"))
+            };
+            let shelf_pill = egui::Button::new(RichText::new(shelf_lbl).small().color(
+                if shelf_open || shelf_count > 0 {
+                    p.accent
+                } else {
+                    p.text_secondary
+                },
+            ))
+            .fill(if shelf_open { p.bg_selected } else { p.bg_elevated })
+            .stroke(Stroke::new(
+                1.0_f32,
+                if shelf_open || shelf_count > 0 { p.accent } else { p.border },
+            ))
+            .corner_radius(CornerRadius::same(10));
+            if ui.add(shelf_pill).on_hover_text("Ctrl+B / Ctrl+Shift+B").clicked() {
+                actions.push(UiAction::ShelfToggle);
             }
 
             // Active transfer progress pill (clickable)

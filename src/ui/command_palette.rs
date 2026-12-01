@@ -514,6 +514,34 @@ fn build_commands(lang: Language, active_pane: usize) -> Vec<PaletteCommand> {
             shortcut: "",
             action: UiAction::UninstallDefaultFileManager,
         },
+        PaletteCommand {
+            category: cat_nav,
+            label: tr(lang, "tool.quick_jump").to_string(),
+            keywords: "quick jump recent folder teleporter hizli gecis",
+            shortcut: "Ctrl+G",
+            action: UiAction::OpenTool(ActiveTool::QuickJump),
+        },
+        PaletteCommand {
+            category: cat_tools,
+            label: tr(lang, "tool.shelf").to_string(),
+            keywords: "staging file shelf basket raf",
+            shortcut: "Ctrl+B",
+            action: UiAction::ShelfToggle,
+        },
+        PaletteCommand {
+            category: cat_tools,
+            label: tr(lang, "tool.folder_sizes").to_string(),
+            keywords: "folder sizes inline compute klasor boyutlari",
+            shortcut: "Alt+Shift+S",
+            action: UiAction::ComputeFolderSizes(active_pane),
+        },
+        PaletteCommand {
+            category: cat_file,
+            label: tr(lang, "action.invert_selection").to_string(),
+            keywords: "invert selection secimi tersine cevir",
+            shortcut: "Ctrl+I",
+            action: UiAction::InvertSelection(active_pane),
+        },
     ]
 }
 

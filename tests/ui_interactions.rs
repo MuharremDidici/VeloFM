@@ -230,3 +230,74 @@ fn tab_close_button_and_breadcrumb_click_are_not_occluded() {
     }
     assert!(navigated, "Breadcrumb segment click should emit UiAction::Navigate");
 }
+
+#[test]
+fn confirm_delete_modal_accepts_enter_key() {
+    use velofm::model::AppConfig;
+    use velofm::ui::modals::render_modals;
+    use velofm::ui::ActiveModal;
+
+    let palette = ThemePalette::from_theme(ThemeKind::ObsidianDark);
+    let ctx = egui::Context::default();
+    let cfg = AppConfig::default();
+    let tags = HashMap::new();
+    let snap = UiContextSnapshot {
+        lang: Language::Tr,
+        theme: ThemeKind::ObsidianDark,
+        density: UiDensity::Default,
+        palette: &palette,
+        dual_pane: false,
+        show_preview: false,
+        show_hidden: false,
+        show_extensions: true,
+        active_pane: 0,
+        transfers: &[],
+        preview: None,
+        tags: &tags,
+    };
+    let target = PathBuf::from("C:\\Users\\Gaming\\test_perm.txt");
+    let mut modal = Some(ActiveModal::ConfirmDelete {
+        paths: vec![target.clone()],
+        permanent: true,
+    });
+
+    // Warmup frame
+    let _ = ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, 700.0))),
+            time: Some(0.1),
+            ..Default::default()
+        },
+        |ctx| {
+            let _ = render_modals(ctx, &mut modal, &cfg, &snap);
+        },
+    );
+
+    // Press Enter to confirm permanent delete
+    let mut actions = Vec::new();
+    let _ = ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, 700.0))),
+            time: Some(0.2),
+            events: vec![Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        },
+        |ctx| {
+            actions = render_modals(ctx, &mut modal, &cfg, &snap);
+        },
+    );
+
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            UiAction::ConfirmDelete { permanent: true, paths } if paths == &vec![target.clone()]
+        )),
+        "Expected ConfirmDelete {{ permanent: true }} on Enter, got {actions:?}"
+    );
+}

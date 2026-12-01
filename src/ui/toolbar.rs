@@ -390,6 +390,18 @@ pub fn render_toolbar(
                     actions.push(UiAction::OpenTool(ActiveTool::DirDiff));
                     ui.close_menu();
                 }
+                if ui.button(format!("⚡ {} (Ctrl+G)", tr(lang, "tool.quick_jump"))).clicked() {
+                    actions.push(UiAction::OpenTool(ActiveTool::QuickJump));
+                    ui.close_menu();
+                }
+                if ui.button(format!("📌 {} (Ctrl+B)", tr(lang, "tool.shelf"))).clicked() {
+                    actions.push(UiAction::ShelfToggle);
+                    ui.close_menu();
+                }
+                if ui.button(format!("📊 {} (Alt+Shift+S)", tr(lang, "tool.folder_sizes"))).clicked() {
+                    actions.push(UiAction::ComputeFolderSizes(pane_id));
+                    ui.close_menu();
+                }
                 ui.separator();
                 if ui.button(tr(lang, "action.new_folder")).clicked() {
                     actions.push(UiAction::RequestNewFolder(pane_id));

@@ -97,14 +97,22 @@ pub fn render_active_tool_panel(
         ActiveTool::Duplicates => tr(lang, "dup.title"),
         ActiveTool::DirDiff => tr(lang, "diff.title"),
         ActiveTool::Archive => tr(lang, "archive.title"),
+        ActiveTool::QuickJump => tr(lang, "tool.quick_jump"),
         ActiveTool::Palette | ActiveTool::Settings => "",
     };
 
     let screen = ctx.screen_rect();
-    let win_size = Vec2::new(
-        (screen.width() * 0.86).clamp(640.0, 1240.0),
-        (screen.height() * 0.82).clamp(460.0, 860.0),
-    );
+    let win_size = if tool == ActiveTool::QuickJump {
+        Vec2::new(
+            (screen.width() * 0.56).clamp(480.0, 720.0),
+            (screen.height() * 0.62).clamp(360.0, 560.0),
+        )
+    } else {
+        Vec2::new(
+            (screen.width() * 0.86).clamp(640.0, 1240.0),
+            (screen.height() * 0.82).clamp(460.0, 860.0),
+        )
+    };
 
     // Dimmed backdrop
     egui::Area::new(Id::new("velofm_tool_backdrop"))
@@ -150,6 +158,9 @@ pub fn render_active_tool_panel(
             }
             ActiveTool::Archive => {
                 render_archive_panel(ui, tools, active_pane, snap, &mut actions);
+            }
+            ActiveTool::QuickJump => {
+                render_quick_jump_panel(ui, active_pane, snap, &mut actions);
             }
             ActiveTool::Palette | ActiveTool::Settings => {}
         });
@@ -1800,3 +1811,279 @@ fn render_archive_panel(
 
 #[allow(dead_code)]
 fn _keep_treemap_rect_import(_: &TreemapRect) {}
+
+// ============================================================================
+// 7. Quick Folder Jump (Ctrl+G) & Staging File Shelf (Ctrl+B)
+// ============================================================================
+
+fn render_quick_jump_panel(
+    ui: &mut Ui,
+    active_pane: &PaneState,
+    snap: &UiContextSnapshot<'_>,
+    actions: &mut Vec<UiAction>,
+) {
+    let palette = snap.palette;
+    let lang = snap.lang;
+    let query_id = Id::new("velofm_quick_jump_query");
+    let sel_id = Id::new("velofm_quick_jump_sel");
+    let input_id = Id::new("velofm_quick_jump_input");
+
+    let mut query = ui
+        .ctx()
+        .data(|d| d.get_temp::<String>(query_id))
+        .unwrap_or_default();
+    let mut selected = ui
+        .ctx()
+        .data(|d| d.get_temp::<usize>(sel_id))
+        .unwrap_or(0);
+
+    let (pinned, known, drives, recent) = {
+        let shared = crate::ui::shared_state(ui.ctx());
+        let g = shared.lock().unwrap();
+        (
+            g.quick_jump_pinned.clone(),
+            g.quick_jump_known.clone(),
+            g.quick_jump_drives.clone(),
+            g.quick_jump_recent.clone(),
+        )
+    };
+
+    let mut items: Vec<(&'static str, String, PathBuf)> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    for (lbl, p) in pinned {
+        if seen.insert(p.clone()) {
+            items.push((l10n(lang, "Pinned", "Sabitlenen"), lbl, p));
+        }
+    }
+    for (lbl, p) in known {
+        if seen.insert(p.clone()) {
+            items.push((l10n(lang, "Quick Access", "Hızlı Erişim"), lbl, p));
+        }
+    }
+    for (lbl, p) in drives {
+        if seen.insert(p.clone()) {
+            items.push((l10n(lang, "Drive", "Sürücü"), lbl, p));
+        }
+    }
+    for p in recent {
+        if seen.insert(p.clone()) {
+            let lbl = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| p.display().to_string());
+            items.push((l10n(lang, "Recent", "Son Ziyaret"), lbl, p));
+        }
+    }
+
+    let q_lower = query.trim().to_ascii_lowercase();
+    let filtered: Vec<&(&'static str, String, PathBuf)> = items
+        .iter()
+        .filter(|(cat, lbl, p)| {
+            if q_lower.is_empty() {
+                return true;
+            }
+            lbl.to_ascii_lowercase().contains(&q_lower)
+                || cat.to_ascii_lowercase().contains(&q_lower)
+                || p.to_string_lossy().to_ascii_lowercase().contains(&q_lower)
+        })
+        .collect();
+
+    if !filtered.is_empty() {
+        selected = selected.min(filtered.len() - 1);
+    } else {
+        selected = 0;
+    }
+
+    let (up, down, enter) = ui.ctx().input(|i| {
+        (
+            i.key_pressed(Key::ArrowUp),
+            i.key_pressed(Key::ArrowDown),
+            i.key_pressed(Key::Enter),
+        )
+    });
+    if up && !filtered.is_empty() {
+        selected = if selected == 0 { filtered.len() - 1 } else { selected - 1 };
+    } else if down && !filtered.is_empty() {
+        selected = (selected + 1) % filtered.len();
+    }
+
+    let edit = egui::TextEdit::singleline(&mut query)
+        .id(input_id)
+        .desired_width(ui.available_width())
+        .hint_text(l10n(
+            lang,
+            "Type folder name or path to jump (Enter to open, Ctrl+Enter new tab)...",
+            "Atlamak için klasör adı veya yol yazın (Enter: aç, Ctrl+Enter: yeni sekme)...",
+        ));
+    let resp = ui.add(edit);
+    resp.request_focus();
+    ui.add_space(6.0);
+
+    let mut chosen: Option<PathBuf> = None;
+    let ctrl_held = ui.ctx().input(|i| i.modifiers.ctrl);
+
+    ScrollArea::vertical()
+        .max_height(380.0)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if filtered.is_empty() {
+                ui.label(
+                    RichText::new(l10n(lang, "No matching folders", "Eşleşen klasör yok"))
+                        .color(palette.text_muted),
+                );
+            } else {
+                for (idx, (cat, lbl, p)) in filtered.iter().enumerate() {
+                    let is_sel = idx == selected;
+                    let frame = egui::Frame::new()
+                        .fill(if is_sel { palette.bg_selected } else { Color32::TRANSPARENT })
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(Margin::symmetric(8, 5));
+                    let r = frame
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(*cat)
+                                        .small()
+                                        .strong()
+                                        .color(palette.accent),
+                                );
+                                ui.label(RichText::new(lbl).strong().color(palette.text_primary));
+                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(p.display().to_string())
+                                            .small()
+                                            .monospace()
+                                            .color(palette.text_muted),
+                                    );
+                                });
+                            });
+                        })
+                        .response
+                        .interact(egui::Sense::click());
+                    if is_sel && (up || down) {
+                        r.scroll_to_me(None);
+                    }
+                    if r.clicked() {
+                        chosen = Some(p.clone());
+                    }
+                }
+            }
+        });
+
+    if enter && !filtered.is_empty() {
+        chosen = Some(filtered[selected].2.clone());
+    }
+
+    if let Some(target) = chosen {
+        if ctrl_held {
+            actions.push(UiAction::OpenInNewTab {
+                pane_id: active_pane.id,
+                path: target,
+            });
+        } else {
+            actions.push(UiAction::Navigate {
+                pane_id: active_pane.id,
+                path: target,
+            });
+        }
+        query.clear();
+        selected = 0;
+        actions.push(UiAction::CloseTool);
+    }
+
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(query_id, query);
+        d.insert_temp(sel_id, selected);
+    });
+}
+
+/// Renders the collapsible cross-folder Staging File Shelf bar above the status bar.
+pub fn render_file_shelf_bar(
+    ui: &mut Ui,
+    active_pane_id: usize,
+    snap: &UiContextSnapshot<'_>,
+) -> Vec<UiAction> {
+    let mut actions = Vec::new();
+    let palette = snap.palette;
+    let lang = snap.lang;
+    let items = {
+        let shared = crate::ui::shared_state(ui.ctx());
+        let list = shared.lock().unwrap().shelf_items.clone();
+        list
+    };
+
+    ui.horizontal_centered(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(
+            RichText::new(format!("📌 {} ({}):", tr(lang, "tool.shelf"), items.len()))
+                .small()
+                .strong()
+                .color(palette.accent),
+        );
+
+        if items.is_empty() {
+            ui.label(
+                RichText::new(tr(lang, "shelf.empty"))
+                    .small()
+                    .color(palette.text_muted),
+            );
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                if ui.small_button("×").clicked() {
+                    actions.push(UiAction::ShelfToggle);
+                }
+            });
+        } else {
+            ScrollArea::horizontal()
+                .id_salt("velofm_shelf_scroll")
+                .max_width((ui.available_width() - 340.0).max(120.0))
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for p in &items {
+                            let name = p
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| p.display().to_string());
+                            egui::Frame::new()
+                                .fill(palette.bg_elevated)
+                                .stroke(Stroke::new(1.0_f32, palette.border))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::symmetric(6, 2))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        ui.label(
+                                            RichText::new(name)
+                                                .small()
+                                                .color(palette.text_primary),
+                                        )
+                                        .on_hover_text(p.display().to_string());
+                                        if ui.small_button("×").clicked() {
+                                            actions.push(UiAction::ShelfRemove(p.clone()));
+                                        }
+                                    });
+                                });
+                        }
+                    });
+                });
+
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                if ui.small_button("×").clicked() {
+                    actions.push(UiAction::ShelfToggle);
+                }
+                if ui.small_button(tr(lang, "shelf.clear")).clicked() {
+                    actions.push(UiAction::ShelfClear);
+                }
+                if ui.small_button(tr(lang, "shelf.move_here")).clicked() {
+                    actions.push(UiAction::ShelfMoveAllHere(active_pane_id));
+                }
+                if ui.small_button(tr(lang, "shelf.copy_here")).clicked() {
+                    actions.push(UiAction::ShelfCopyAllHere(active_pane_id));
+                }
+            });
+        }
+    });
+
+    actions
+}

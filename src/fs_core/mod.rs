@@ -42,6 +42,7 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
         .spawn(move || {
             let mut watcher = watcher::DirectoryWatcher::new(ev_tx.clone(), ctx.clone()).ok();
             let mut pane_scan_cancels: HashMap<usize, Arc<AtomicBool>> = HashMap::new();
+            let mut pane_size_cancels: HashMap<usize, Arc<AtomicBool>> = HashMap::new();
             let latest_preview_id = Arc::new(AtomicU64::new(0));
             let job_cancels: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>> =
                 Arc::new(Mutex::new(HashMap::new()));
@@ -60,6 +61,9 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                     } => {
                         if let Some(prev) = pane_scan_cancels.insert(pane_id, Arc::new(AtomicBool::new(false))) {
                             prev.store(true, Ordering::Relaxed);
+                        }
+                        if let Some(prev_sz) = pane_size_cancels.remove(&pane_id) {
+                            prev_sz.store(true, Ordering::Relaxed);
                         }
                         let cancel = Arc::clone(pane_scan_cancels.get(&pane_id).unwrap());
                         let tx = ev_tx.clone();
@@ -801,6 +805,55 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                                     },
                                 ),
                             }
+                        });
+                    }
+                    WorkerRequest::ComputeFolderSizes {
+                        pane_id,
+                        tab_id,
+                        dirs,
+                    } => {
+                        if let Some(prev) =
+                            pane_size_cancels.insert(pane_id, Arc::new(AtomicBool::new(false)))
+                        {
+                            prev.store(true, Ordering::Relaxed);
+                        }
+                        let cancel = Arc::clone(pane_size_cancels.get(&pane_id).unwrap());
+                        let tx = ev_tx.clone();
+                        let ctx_c = ctx.clone();
+                        rayon::spawn(move || {
+                            use rayon::prelude::*;
+                            dirs.into_par_iter().for_each(|dir| {
+                                if cancel.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                let mut total = 0u64;
+                                for entry in walkdir::WalkDir::new(&dir)
+                                    .follow_links(false)
+                                    .into_iter()
+                                    .flatten()
+                                {
+                                    if cancel.load(Ordering::Relaxed) {
+                                        return;
+                                    }
+                                    if entry.file_type().is_file() {
+                                        if let Ok(meta) = entry.metadata() {
+                                            total = total.saturating_add(meta.len());
+                                        }
+                                    }
+                                }
+                                if !cancel.load(Ordering::Relaxed) {
+                                    emit(
+                                        &tx,
+                                        &ctx_c,
+                                        WorkerEvent::FolderSizeUpdated {
+                                            pane_id,
+                                            tab_id,
+                                            path: dir,
+                                            total_bytes: total,
+                                        },
+                                    );
+                                }
+                            });
                         });
                     }
                     WorkerRequest::ListRecycleBin => {

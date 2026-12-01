@@ -159,6 +159,33 @@ pub fn render_file_view(
         }
     }
 
+    // Floating Type-Ahead jump badge
+    let typeahead_txt = {
+        let shared = shared_state(ui.ctx());
+        let g = shared.lock().unwrap();
+        if g.typeahead_pane == Some(pane_id)
+            && !g.typeahead_query.is_empty()
+            && g.typeahead_at
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(900))
+        {
+            Some(g.typeahead_query.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(q) = typeahead_txt {
+        let pos = ui.max_rect().left_bottom() + Vec2::new(12.0, -32.0);
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(
+            egui::Order::Tooltip,
+            Id::new(("typeahead_pill", pane_id)),
+        ));
+        let galley = painter.layout_no_wrap(format!("🔎 {q}"), FontId::proportional(12.5), p.text_primary);
+        let pill = Rect::from_min_size(pos, galley.size() + Vec2::new(14.0, 6.0));
+        painter.rect_filled(pill, CornerRadius::same(6), p.bg_elevated);
+        painter.rect_stroke(pill, CornerRadius::same(6), Stroke::new(1.0_f32, p.accent), egui::StrokeKind::Inside);
+        painter.galley(pos + Vec2::new(7.0, 3.0), galley, p.text_primary);
+    }
+
     // Paint floating drag badge while dragging files
     if let Some(payload) = DragAndDrop::payload::<DragPathsPayload>(ui.ctx()) {
         if let Some(pos) = ui.ctx().pointer_interact_pos() {
@@ -198,17 +225,26 @@ fn render_details_table(
     let row_h = snap.density.row_height();
     let total_rows = tab.filtered_indices.len();
 
-    let mut inline_rename = {
+    let (mut inline_rename, cut_paths) = {
         let shared = shared_state(ui.ctx());
         let guard = shared.lock().unwrap();
-        guard
-            .inline_rename
-            .as_ref()
-            .filter(|r| r.pane_id == pane_id)
-            .cloned()
+        (
+            guard
+                .inline_rename
+                .as_ref()
+                .filter(|r| r.pane_id == pane_id)
+                .cloned(),
+            guard.cut_paths.clone(),
+        )
     };
     let mut rename_updated = false;
     let mut rename_done = false;
+    let scroll_target = if tab.scroll_to_cursor {
+        tab.scroll_to_cursor = false;
+        tab.cursor_index.filter(|&i| i < total_rows)
+    } else {
+        None
+    };
 
     let avail_w = ui.available_width();
     let show_attrs = avail_w >= 560.0;
@@ -221,7 +257,7 @@ fn render_details_table(
         .cell_layout(Layout::left_to_right(Align::Center))
         .sense(Sense::click_and_drag())
         .column(Column::remainder().at_least(100.0)) // Name
-        .column(Column::initial(68.0).at_least(50.0)); // Size
+        .column(Column::initial(78.0).at_least(56.0)); // Size
     if show_type {
         table = table.column(Column::initial(78.0).at_least(54.0)); // Type
     }
@@ -232,6 +268,9 @@ fn render_details_table(
     table = table
         .column(Column::initial(30.0).at_least(26.0)) // Git
         .column(Column::initial(38.0).at_least(32.0)); // Tag
+    if let Some(row_idx) = scroll_target {
+        table = table.scroll_to_row(row_idx, None);
+    }
 
     let table_resp = table
         .header(row_h.max(24.0), |mut header| {
@@ -310,27 +349,61 @@ fn render_details_table(
                         }
                     } else {
                         let display_name = format_display_name(&entry, snap.show_extensions);
-                        let name_color = if entry.is_hidden() {
+                        let is_cut = cut_paths.contains(&entry.path);
+                        let base_color = if entry.is_hidden() {
                             p.text_secondary
                         } else {
                             p.text_primary
                         };
+                        let name_color = if is_cut {
+                            Color32::from_rgba_unmultiplied(
+                                base_color.r(),
+                                base_color.g(),
+                                base_color.b(),
+                                128,
+                            )
+                        } else {
+                            base_color
+                        };
+                        let label_txt = if is_cut {
+                            format!("✂ {display_name}")
+                        } else {
+                            display_name
+                        };
                         ui.add(
-                            egui::Label::new(RichText::new(display_name).color(name_color))
+                            egui::Label::new(RichText::new(label_txt).color(name_color))
                                 .truncate()
                                 .selectable(false),
                         );
                     }
                 });
 
-                // Col 1: Size
+                // Col 1: Size (with proportional inline bar + computed folder sizes)
                 row.col(|ui| {
-                    let s = if entry.is_dir() {
-                        "--".to_string()
+                    let effective_sz = if entry.is_dir() {
+                        tab.folder_sizes.get(&entry.path).copied()
                     } else {
-                        format_bytes(entry.size)
+                        Some(entry.size)
                     };
-                    ui.label(RichText::new(s).small().color(p.text_secondary));
+                    if let Some(sz) = effective_sz {
+                        if tab.max_item_size > 0 && sz > 0 {
+                            let frac = (sz as f32 / tab.max_item_size as f32).clamp(0.04, 1.0);
+                            let cell_r = ui.available_rect_before_wrap();
+                            let bar_r = Rect::from_min_max(
+                                Pos2::new(cell_r.left(), cell_r.bottom() - 3.0),
+                                Pos2::new(cell_r.left() + cell_r.width() * frac, cell_r.bottom()),
+                            );
+                            ui.painter().rect_filled(
+                                bar_r,
+                                CornerRadius::same(1),
+                                Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 90),
+                            );
+                        }
+                        let col = if entry.is_dir() { p.info } else { p.text_secondary };
+                        ui.label(RichText::new(format_bytes(sz)).small().color(col));
+                    } else {
+                        ui.label(RichText::new("--").small().color(p.text_muted));
+                    }
                 });
 
                 // Col 2: Type
@@ -415,6 +488,7 @@ fn render_grid_view(
     let gap = 8.0;
     let avail_w = ui.available_width().max(tile_w + gap);
     let cols = ((avail_w / (tile_w + gap)).floor() as usize).max(1);
+    tab.last_grid_cols = cols;
     let total = tab.filtered_indices.len();
     let num_rows = total.div_ceil(cols);
 
@@ -423,17 +497,26 @@ fn render_grid_view(
         cache_arc.lock().unwrap().drain(ui.ctx());
     }
 
-    let mut inline_rename = {
+    let (mut inline_rename, cut_paths) = {
         let shared = shared_state(ui.ctx());
         let guard = shared.lock().unwrap();
-        guard
-            .inline_rename
-            .as_ref()
-            .filter(|r| r.pane_id == pane_id)
-            .cloned()
+        (
+            guard
+                .inline_rename
+                .as_ref()
+                .filter(|r| r.pane_id == pane_id)
+                .cloned(),
+            guard.cut_paths.clone(),
+        )
     };
     let mut rename_updated = false;
     let mut rename_done = false;
+    let scroll_cursor = if tab.scroll_to_cursor {
+        tab.scroll_to_cursor = false;
+        tab.cursor_index
+    } else {
+        None
+    };
     let mut item_rects: Vec<(usize, PathBuf, Rect)> = Vec::new();
 
     // Register background interaction BEFORE ScrollArea items so files/folders sit on top in hit-testing.
@@ -469,8 +552,13 @@ fn render_grid_view(
 
                         let (tile_rect, resp) =
                             ui.allocate_exact_size(Vec2::new(tile_w, tile_h), Sense::click_and_drag());
+                        if scroll_cursor == Some(vis_idx) {
+                            resp.scroll_to_me(None);
+                        }
                         item_rects.push((vis_idx, entry.path.clone(), tile_rect));
 
+                        let is_cursor = tab.cursor_index == Some(vis_idx);
+                        let is_cut = cut_paths.contains(&entry.path);
                         let bg = if is_selected {
                             p.bg_selected
                         } else if resp.hovered() {
@@ -480,6 +568,8 @@ fn render_grid_view(
                         };
                         let stroke = if is_selected {
                             Stroke::new(1.5_f32, p.accent)
+                        } else if is_cursor {
+                            Stroke::new(1.2_f32, p.accent_hover)
                         } else {
                             Stroke::new(1.0_f32, p.border)
                         };
@@ -577,16 +667,27 @@ fn render_grid_view(
                         } else {
                             let disp = format_display_name(&entry, snap.show_extensions);
                             let truncated = truncate_chars(&disp, 14);
+                            let text_col = if is_cut {
+                                Color32::from_rgba_unmultiplied(
+                                    p.text_primary.r(),
+                                    p.text_primary.g(),
+                                    p.text_primary.b(),
+                                    128,
+                                )
+                            } else {
+                                p.text_primary
+                            };
                             ui.painter().text(
                                 label_rect.center(),
                                 Align2::CENTER_CENTER,
                                 truncated,
                                 FontId::proportional((snap.density.font_size() - 1.0).max(11.0)),
-                                p.text_primary,
+                                text_col,
                             );
                         }
 
                         handle_item_interactions(&resp, pane_id, vis_idx, &entry, tab, snap, actions);
+                        resp.on_hover_text(item_tooltip_text(&entry, tab, snap.lang));
                     }
                 });
                 ui.add_space(gap);
@@ -620,20 +721,30 @@ fn render_compact_list(
     let gap = 6.0;
     let avail_w = ui.available_width().max(col_w);
     let cols = ((avail_w / (col_w + gap)).floor() as usize).max(1);
+    tab.last_grid_cols = cols;
     let total = tab.filtered_indices.len();
     let num_rows = total.div_ceil(cols);
 
-    let mut inline_rename = {
+    let (mut inline_rename, cut_paths) = {
         let shared = shared_state(ui.ctx());
         let guard = shared.lock().unwrap();
-        guard
-            .inline_rename
-            .as_ref()
-            .filter(|r| r.pane_id == pane_id)
-            .cloned()
+        (
+            guard
+                .inline_rename
+                .as_ref()
+                .filter(|r| r.pane_id == pane_id)
+                .cloned(),
+            guard.cut_paths.clone(),
+        )
     };
     let mut rename_updated = false;
     let mut rename_done = false;
+    let scroll_cursor = if tab.scroll_to_cursor {
+        tab.scroll_to_cursor = false;
+        tab.cursor_index
+    } else {
+        None
+    };
     let mut item_rects: Vec<(usize, PathBuf, Rect)> = Vec::new();
 
     // Register background interaction BEFORE ScrollArea items so files/folders sit on top in hit-testing.
@@ -668,8 +779,13 @@ fn render_compact_list(
 
                         let (rect, resp) =
                             ui.allocate_exact_size(Vec2::new(col_w, row_h), Sense::click_and_drag());
+                        if scroll_cursor == Some(vis_idx) {
+                            resp.scroll_to_me(None);
+                        }
                         item_rects.push((vis_idx, entry.path.clone(), rect));
 
+                        let is_cursor = tab.cursor_index == Some(vis_idx);
+                        let is_cut = cut_paths.contains(&entry.path);
                         if is_selected {
                             ui.painter()
                                 .rect_filled(rect, CornerRadius::same(4), p.bg_selected);
@@ -677,6 +793,13 @@ fn render_compact_list(
                                 rect,
                                 CornerRadius::same(4),
                                 Stroke::new(1.0_f32, p.accent),
+                                egui::StrokeKind::Inside,
+                            );
+                        } else if is_cursor {
+                            ui.painter().rect_stroke(
+                                rect,
+                                CornerRadius::same(4),
+                                Stroke::new(1.0_f32, p.accent_hover),
                                 egui::StrokeKind::Inside,
                             );
                         } else if resp.hovered() {
@@ -724,12 +847,22 @@ fn render_compact_list(
                             let disp = format_display_name(&entry, snap.show_extensions);
                             let text_x = icon_rect.right() + 6.0;
                             let max_chars = 24;
+                            let text_col = if is_cut {
+                                Color32::from_rgba_unmultiplied(
+                                    p.text_primary.r(),
+                                    p.text_primary.g(),
+                                    p.text_primary.b(),
+                                    128,
+                                )
+                            } else {
+                                p.text_primary
+                            };
                             ui.painter().text(
                                 Pos2::new(text_x, rect.center().y),
                                 Align2::LEFT_CENTER,
                                 truncate_chars(&disp, max_chars),
                                 FontId::proportional(snap.density.font_size()),
-                                p.text_primary,
+                                text_col,
                             );
                         }
 
@@ -751,6 +884,7 @@ fn render_compact_list(
                         }
 
                         handle_item_interactions(&resp, pane_id, vis_idx, &entry, tab, snap, actions);
+                        resp.on_hover_text(item_tooltip_text(&entry, tab, snap.lang));
                     }
                 });
             }
@@ -814,6 +948,7 @@ fn handle_marquee_selection(
                         tab.cursor_index = Some(*vis_idx);
                     }
                 }
+                tab.recompute_selected_bytes();
             }
         }
     }
@@ -873,6 +1008,13 @@ fn handle_item_interactions(
 
     if resp.double_clicked() {
         actions.push(UiAction::OpenEntry {
+            pane_id,
+            path: entry.path.clone(),
+        });
+    }
+
+    if resp.middle_clicked() && entry.is_dir() {
+        actions.push(UiAction::OpenInNewTab {
             pane_id,
             path: entry.path.clone(),
         });
@@ -940,6 +1082,17 @@ fn handle_item_interactions(
             });
             ui.close_menu();
         }
+        if entry.is_dir()
+            && ui
+                .button(format!("{} (Ctrl+Enter)", tr(lang, "action.open_new_tab")))
+                .clicked()
+        {
+            actions.push(UiAction::OpenInNewTab {
+                pane_id,
+                path: entry.path.clone(),
+            });
+            ui.close_menu();
+        }
         if !entry.is_dir() {
             if ui.button(tr(lang, "action.open_with")).clicked() {
                 actions.push(UiAction::OpenWith(entry.path.clone()));
@@ -995,6 +1148,17 @@ fn handle_item_interactions(
             .clicked()
         {
             actions.push(UiAction::CopyPathText(selected_paths.clone()));
+            ui.close_menu();
+        }
+        if ui.button(tr(lang, "action.copy_name")).clicked() {
+            actions.push(UiAction::CopyFileNames(selected_paths.clone()));
+            ui.close_menu();
+        }
+        if ui
+            .button(format!("{} (Ctrl+Shift+B)", tr(lang, "action.add_to_shelf")))
+            .clicked()
+        {
+            actions.push(UiAction::ShelfAdd(selected_paths.clone()));
             ui.close_menu();
         }
 
@@ -1179,6 +1343,20 @@ fn background_context_menu(
             }
         });
         ui.separator();
+        if ui
+            .button(format!("{} (Alt+Shift+S)", tr(lang, "tool.folder_sizes")))
+            .clicked()
+        {
+            actions.push(UiAction::ComputeFolderSizes(pane_id));
+            ui.close_menu();
+        }
+        if ui
+            .button(format!("{} (Ctrl+I)", tr(lang, "action.invert_selection")))
+            .clicked()
+        {
+            actions.push(UiAction::InvertSelection(pane_id));
+            ui.close_menu();
+        }
         if ui.button(tr(lang, "action.open_terminal")).clicked() {
             actions.push(UiAction::OpenInTerminal(cwd_owned.clone()));
             ui.close_menu();
@@ -1331,4 +1509,18 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
         let head: String = s.chars().take(max_chars.saturating_sub(1)).collect();
         format!("{head}…")
     }
+}
+
+fn item_tooltip_text(entry: &FileEntry, tab: &TabState, lang: Language) -> String {
+    let kind = entry_type_label(entry, lang);
+    let size_line = if entry.is_dir() {
+        tab.folder_sizes
+            .get(&entry.path)
+            .map(|&b| format_bytes(b))
+            .unwrap_or_else(|| tr(lang, "kind.folder").to_string())
+    } else {
+        format_bytes(entry.size)
+    };
+    let mod_str = format_modified(entry);
+    format!("{}\n{} • {} • {}", entry.name, kind, size_line, mod_str)
 }

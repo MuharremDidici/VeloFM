@@ -20,6 +20,7 @@ use crate::model::{
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 /// State of an individual browser tab inside a pane.
 #[derive(Debug, Clone)]
@@ -41,6 +42,14 @@ pub struct TabState {
     pub git_branch: Option<String>,
     pub loading: bool,
     pub error: Option<String>,
+    // Cached O(1) stats & view/layout helpers
+    pub dir_count: usize,
+    pub file_count: usize,
+    pub selected_bytes: u64,
+    pub max_item_size: u64,
+    pub folder_sizes: HashMap<PathBuf, u64>,
+    pub scroll_to_cursor: bool,
+    pub last_grid_cols: usize,
 }
 
 impl TabState {
@@ -68,7 +77,54 @@ impl TabState {
             git_branch: None,
             loading: false,
             error: None,
+            dir_count: 0,
+            file_count: 0,
+            selected_bytes: 0,
+            max_item_size: 0,
+            folder_sizes: HashMap::new(),
+            scroll_to_cursor: false,
+            last_grid_cols: 1,
         }
+    }
+
+    pub fn recompute_cached_stats(&mut self) {
+        let mut dirs = 0usize;
+        let mut files = 0usize;
+        let mut max_sz = 0u64;
+        for e in &self.entries {
+            if e.is_dir() {
+                dirs += 1;
+                if let Some(&sz) = self.folder_sizes.get(&e.path) {
+                    max_sz = max_sz.max(sz);
+                }
+            } else {
+                files += 1;
+                max_sz = max_sz.max(e.size);
+            }
+        }
+        self.dir_count = dirs;
+        self.file_count = files;
+        self.max_item_size = max_sz;
+        self.recompute_selected_bytes();
+    }
+
+    pub fn recompute_selected_bytes(&mut self) {
+        if self.selected.is_empty() {
+            self.selected_bytes = 0;
+            return;
+        }
+        self.selected_bytes = self
+            .entries
+            .iter()
+            .filter(|e| self.selected.contains(&e.path))
+            .map(|e| {
+                if e.is_dir() {
+                    self.folder_sizes.get(&e.path).copied().unwrap_or(0)
+                } else {
+                    e.size
+                }
+            })
+            .sum();
     }
 }
 
@@ -336,6 +392,22 @@ pub enum UiAction {
     UninstallDefaultFileManager,
     ToggleContextMenu(bool),
     CreateStartMenuShortcut,
+
+    // Full Keyboard Navigation, Selection, Shelf & Folder Sizes
+    MoveCursor { pane_id: usize, delta: isize, shift: bool, ctrl: bool },
+    MoveCursorEdge { pane_id: usize, to_end: bool, shift: bool, ctrl: bool },
+    ToggleCursorSelection(usize),
+    InvertSelection(usize),
+    OpenInNewTab { pane_id: usize, path: PathBuf },
+    ComputeFolderSizes(usize),
+    ShelfToggle,
+    ShelfAdd(Vec<PathBuf>),
+    ShelfRemove(PathBuf),
+    ShelfClear,
+    ShelfCopyAllHere(usize),
+    ShelfMoveAllHere(usize),
+    ExternalFilesDropped { pane_id: usize, paths: Vec<PathBuf>, copy: bool },
+    CopyFileNames(Vec<PathBuf>),
 }
 
 /// Read-only view context passed to UI components.
@@ -380,6 +452,23 @@ pub struct DragPathsPayload {
     pub paths: Vec<PathBuf>,
 }
 
+/// Severity level for floating auto-expiring toast notifications.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+/// Floating auto-expiring notification banner.
+#[derive(Debug, Clone)]
+pub struct ToastItem {
+    pub message: String,
+    pub kind: ToastKind,
+    pub created_at: Instant,
+}
+
 /// Shared UI runtime metadata stored in `egui` context memory so widget signatures remain stable.
 #[derive(Debug, Default)]
 pub struct UiSharedState {
@@ -397,6 +486,19 @@ pub struct UiSharedState {
     pub show_transfer_popup: bool,
     pub marquee_start: Option<(usize, egui::Pos2)>,
     pub marquee_rect: Option<(usize, egui::Rect)>,
+    pub cut_paths: HashSet<PathBuf>,
+    pub clipboard_count: usize,
+    pub clipboard_is_cut: bool,
+    pub shelf_items: Vec<PathBuf>,
+    pub shelf_open: bool,
+    pub typeahead_query: String,
+    pub typeahead_pane: Option<usize>,
+    pub typeahead_at: Option<Instant>,
+    pub toasts: Vec<ToastItem>,
+    pub quick_jump_recent: Vec<PathBuf>,
+    pub quick_jump_pinned: Vec<(String, PathBuf)>,
+    pub quick_jump_known: Vec<(String, PathBuf)>,
+    pub quick_jump_drives: Vec<(String, PathBuf)>,
 }
 
 pub fn shared_state(ctx: &egui::Context) -> Arc<Mutex<UiSharedState>> {

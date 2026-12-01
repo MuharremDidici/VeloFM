@@ -3,11 +3,16 @@ use ignore::{WalkBuilder, WalkState};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use regex::{Regex, RegexBuilder};
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Cursor, Read};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+thread_local! {
+    static FILTER_MATCHER: RefCell<Matcher> = RefCell::new(Matcher::new(Config::DEFAULT));
+}
 
 /// Optional metadata filters applied during deep recursive search.
 #[derive(Debug, Clone, Default)]
@@ -25,18 +30,20 @@ pub fn fuzzy_filter_entries(entries: &[FileEntry], pattern: &str) -> Vec<usize> 
         return (0..entries.len()).collect();
     }
 
-    let mut matcher = Matcher::new(Config::DEFAULT);
     let pat = Pattern::parse(trimmed, CaseMatching::Smart, Normalization::Smart);
     let mut buf = Vec::new();
     let mut scored: Vec<(u32, usize)> = Vec::with_capacity(entries.len().min(256));
 
-    for (idx, entry) in entries.iter().enumerate() {
-        buf.clear();
-        let haystack = Utf32Str::new(&entry.name, &mut buf);
-        if let Some(score) = pat.score(haystack, &mut matcher) {
-            scored.push((score, idx));
+    FILTER_MATCHER.with(|cell| {
+        let mut matcher = cell.borrow_mut();
+        for (idx, entry) in entries.iter().enumerate() {
+            buf.clear();
+            let haystack = Utf32Str::new(&entry.name, &mut buf);
+            if let Some(score) = pat.score(haystack, &mut matcher) {
+                scored.push((score, idx));
+            }
         }
-    }
+    });
 
     scored.sort_unstable_by_key(|&(score, idx)| (Reverse(score), idx));
     scored.into_iter().map(|(_, idx)| idx).collect()

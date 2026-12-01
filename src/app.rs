@@ -14,7 +14,7 @@ use crate::ui::{
     PowerToolState, TabState, TerminalDrawerState, UiAction, UiContextSnapshot,
 };
 use crossbeam_channel::{unbounded, Receiver, Sender};
-use egui::{Key, Modifiers, ViewportCommand};
+use egui::{Key, ViewportCommand};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -281,17 +281,56 @@ impl VeloApp {
             tab.path = target.clone();
             tab.title = dir_title(&target);
             tab.selected.clear();
+            tab.selected_bytes = 0;
             tab.anchor_index = None;
             tab.cursor_index = None;
+            tab.folder_sizes.clear();
             pane.address_input = target.display().to_string();
         }
-        if !self.config.recent_paths.contains(&target) {
-            self.config.recent_paths.push(target.clone());
-            if self.config.recent_paths.len() > 24 {
-                self.config.recent_paths.remove(0);
-            }
+        self.config.recent_paths.retain(|p| p != &target);
+        self.config.recent_paths.insert(0, target.clone());
+        if self.config.recent_paths.len() > 40 {
+            self.config.recent_paths.truncate(40);
         }
         self.trigger_scan(pane_id);
+    }
+
+    fn sync_quick_jump_state(&self, ctx: &egui::Context) {
+        let mut pool: Vec<PathBuf> = self.drives.iter().map(|d| d.path.clone()).collect();
+        pool.extend(self.known_folders.iter().map(|(_, p)| p.clone()));
+        pool.extend(self.config.recent_paths.iter().cloned());
+
+        let shared = shared_state(ctx);
+        let mut g = shared.lock().unwrap();
+        g.autocomplete_paths = pool;
+        g.quick_jump_recent = self.config.recent_paths.clone();
+        g.quick_jump_pinned = self
+            .config
+            .pinned
+            .iter()
+            .map(|p| (p.label.clone(), p.path.clone()))
+            .collect();
+        g.quick_jump_known = self.known_folders.clone();
+        g.quick_jump_drives = self
+            .drives
+            .iter()
+            .map(|d| (format!("{} ({})", d.label, d.letter), d.path.clone()))
+            .collect();
+    }
+
+    fn push_toast(&self, ctx: &egui::Context, message: impl Into<String>, kind: crate::ui::ToastKind) {
+        let msg = message.into();
+        let shared = shared_state(ctx);
+        let mut g = shared.lock().unwrap();
+        g.toasts.push(crate::ui::ToastItem {
+            message: msg,
+            kind,
+            created_at: Instant::now(),
+        });
+        if g.toasts.len() > 4 {
+            let excess = g.toasts.len() - 4;
+            g.toasts.drain(0..excess);
+        }
     }
 
     fn request_preview_for(&mut self, path: PathBuf) {
@@ -327,11 +366,7 @@ impl VeloApp {
                 } => {
                     self.drives = drives;
                     self.known_folders = known_folders;
-                    let mut pool: Vec<PathBuf> = self.drives.iter().map(|d| d.path.clone()).collect();
-                    pool.extend(self.known_folders.iter().map(|(_, p)| p.clone()));
-                    pool.extend(self.config.recent_paths.iter().cloned());
-                    let shared = shared_state(ctx);
-                    shared.lock().unwrap().autocomplete_paths = pool;
+                    self.sync_quick_jump_state(ctx);
                 }
                 WorkerEvent::DirLoaded {
                     pane_id,
@@ -540,6 +575,23 @@ impl VeloApp {
                         if entry.path == path {
                             *dir_stats = Some((total_bytes, file_count, dir_count));
                             *computing_dir_size = false;
+                        }
+                    }
+                }
+                WorkerEvent::FolderSizeUpdated {
+                    pane_id,
+                    tab_id,
+                    path,
+                    total_bytes,
+                } => {
+                    let folders_first = self.config.folders_first;
+                    let pane = self.pane_mut(pane_id);
+                    if let Some(tab) = pane.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.folder_sizes.insert(path, total_bytes);
+                        if tab.sort_column == SortColumn::Size {
+                            sort_and_filter_tab(tab, folders_first, active_tag_filter);
+                        } else {
+                            tab.recompute_cached_stats();
                         }
                     }
                 }
@@ -854,6 +906,8 @@ impl VeloApp {
                         tab.cursor_index = clicked_vis_idx;
                     }
 
+                    tab.recompute_selected_bytes();
+
                     if preview_enabled {
                         self.request_preview_for(path);
                     }
@@ -864,10 +918,12 @@ impl VeloApp {
                     for &idx in &tab.filtered_indices {
                         tab.selected.insert(tab.entries[idx].path.clone());
                     }
+                    tab.recompute_selected_bytes();
                 }
                 UiAction::ClearSelection(pane_id) => {
                     let tab = self.pane_mut(pane_id).current_tab_mut();
                     tab.selected.clear();
+                    tab.selected_bytes = 0;
                     tab.anchor_index = None;
                     tab.cursor_index = None;
                 }
@@ -958,9 +1014,20 @@ impl VeloApp {
                     if !paths.is_empty() {
                         match windows_api::clipboard_set_files(&paths, false) {
                             Ok(()) => {
-                                self.status_message = Some(format!("Copied {} item(s)", paths.len()));
+                                {
+                                    let shared = shared_state(ctx);
+                                    let mut g = shared.lock().unwrap();
+                                    g.cut_paths.clear();
+                                    g.clipboard_count = paths.len();
+                                    g.clipboard_is_cut = false;
+                                }
+                                self.push_toast(
+                                    ctx,
+                                    format!("Copied {} item(s)", paths.len()),
+                                    crate::ui::ToastKind::Info,
+                                );
                             }
-                            Err(e) => self.status_message = Some(e),
+                            Err(e) => self.push_toast(ctx, e, crate::ui::ToastKind::Error),
                         }
                     }
                 }
@@ -969,9 +1036,20 @@ impl VeloApp {
                     if !paths.is_empty() {
                         match windows_api::clipboard_set_files(&paths, true) {
                             Ok(()) => {
-                                self.status_message = Some(format!("Cut {} item(s)", paths.len()));
+                                {
+                                    let shared = shared_state(ctx);
+                                    let mut g = shared.lock().unwrap();
+                                    g.cut_paths = paths.iter().cloned().collect();
+                                    g.clipboard_count = paths.len();
+                                    g.clipboard_is_cut = true;
+                                }
+                                self.push_toast(
+                                    ctx,
+                                    format!("Cut {} item(s)", paths.len()),
+                                    crate::ui::ToastKind::Warning,
+                                );
                             }
-                            Err(e) => self.status_message = Some(e),
+                            Err(e) => self.push_toast(ctx, e, crate::ui::ToastKind::Error),
                         }
                     }
                 }
@@ -980,6 +1058,11 @@ impl VeloApp {
                     match windows_api::clipboard_get_files() {
                         Ok((sources, is_cut)) if !sources.is_empty() => {
                             let kind = if is_cut {
+                                let shared = shared_state(ctx);
+                                let mut g = shared.lock().unwrap();
+                                g.cut_paths.clear();
+                                g.clipboard_count = 0;
+                                g.clipboard_is_cut = false;
                                 TransferKind::Move
                             } else {
                                 TransferKind::Copy
@@ -987,7 +1070,7 @@ impl VeloApp {
                             self.enqueue_transfer(kind, sources, dest);
                         }
                         Ok(_) => {}
-                        Err(e) => self.status_message = Some(e),
+                        Err(e) => self.push_toast(ctx, e, crate::ui::ToastKind::Error),
                     }
                 }
                 UiAction::CopyPathText(paths) => {
@@ -998,7 +1081,18 @@ impl VeloApp {
                         .join("\n");
                     if !joined.is_empty() {
                         ctx.copy_text(joined);
-                        self.status_message = Some("Path copied to clipboard".to_string());
+                        self.push_toast(ctx, "Path copied to clipboard", crate::ui::ToastKind::Success);
+                    }
+                }
+                UiAction::CopyFileNames(paths) => {
+                    let joined = paths
+                        .iter()
+                        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if !joined.is_empty() {
+                        ctx.copy_text(joined);
+                        self.push_toast(ctx, "Name(s) copied to clipboard", crate::ui::ToastKind::Success);
                     }
                 }
                 UiAction::CopyToOtherPane => {
@@ -1439,6 +1533,9 @@ impl VeloApp {
                             }
                         }
                         other => {
+                            if other == ActiveTool::QuickJump {
+                                self.sync_quick_jump_state(ctx);
+                            }
                             self.tools.active_tool = Some(other);
                             if other == ActiveTool::Palette {
                                 self.tools.palette_query.clear();
@@ -1805,7 +1902,232 @@ impl VeloApp {
                                 }
                             });
                         }
-                        Err(e) => self.status_message = Some(e),
+                        Err(e) => self.push_toast(ctx, e, crate::ui::ToastKind::Error),
+                    }
+                }
+                UiAction::MoveCursor {
+                    pane_id,
+                    delta,
+                    shift,
+                    ctrl,
+                } => {
+                    let preview_enabled = self.config.show_preview
+                        || matches!(self.modal, Some(ActiveModal::QuickLook(_)));
+                    let mut preview_target: Option<PathBuf> = None;
+                    {
+                        let tab = self.pane_mut(pane_id).current_tab_mut();
+                        if !tab.filtered_indices.is_empty() {
+                            let len = tab.filtered_indices.len();
+                            let cur = tab.cursor_index.unwrap_or(0) as isize;
+                            let next = (cur + delta).clamp(0, (len - 1) as isize) as usize;
+                            if shift {
+                                let anchor = tab.anchor_index.unwrap_or_else(|| tab.cursor_index.unwrap_or(0));
+                                tab.anchor_index = Some(anchor);
+                                let (lo, hi) = if anchor <= next { (anchor, next) } else { (next, anchor) };
+                                if !ctrl {
+                                    tab.selected.clear();
+                                }
+                                for &ei in &tab.filtered_indices[lo..=hi] {
+                                    tab.selected.insert(tab.entries[ei].path.clone());
+                                }
+                                tab.cursor_index = Some(next);
+                            } else if ctrl {
+                                tab.cursor_index = Some(next);
+                            } else {
+                                let path = tab.entries[tab.filtered_indices[next]].path.clone();
+                                tab.selected.clear();
+                                tab.selected.insert(path.clone());
+                                tab.anchor_index = Some(next);
+                                tab.cursor_index = Some(next);
+                                preview_target = Some(path);
+                            }
+                            tab.scroll_to_cursor = true;
+                            tab.recompute_selected_bytes();
+                        }
+                    }
+                    if preview_enabled {
+                        if let Some(p) = preview_target {
+                            self.request_preview_for(p);
+                        }
+                    }
+                }
+                UiAction::MoveCursorEdge {
+                    pane_id,
+                    to_end,
+                    shift,
+                    ctrl,
+                } => {
+                    let preview_enabled = self.config.show_preview
+                        || matches!(self.modal, Some(ActiveModal::QuickLook(_)));
+                    let mut preview_target: Option<PathBuf> = None;
+                    {
+                        let tab = self.pane_mut(pane_id).current_tab_mut();
+                        if !tab.filtered_indices.is_empty() {
+                            let len = tab.filtered_indices.len();
+                            let next = if to_end { len - 1 } else { 0 };
+                            if shift {
+                                let anchor = tab.anchor_index.unwrap_or_else(|| tab.cursor_index.unwrap_or(0));
+                                tab.anchor_index = Some(anchor);
+                                let (lo, hi) = if anchor <= next { (anchor, next) } else { (next, anchor) };
+                                if !ctrl {
+                                    tab.selected.clear();
+                                }
+                                for &ei in &tab.filtered_indices[lo..=hi] {
+                                    tab.selected.insert(tab.entries[ei].path.clone());
+                                }
+                                tab.cursor_index = Some(next);
+                            } else if ctrl {
+                                tab.cursor_index = Some(next);
+                            } else {
+                                let path = tab.entries[tab.filtered_indices[next]].path.clone();
+                                tab.selected.clear();
+                                tab.selected.insert(path.clone());
+                                tab.anchor_index = Some(next);
+                                tab.cursor_index = Some(next);
+                                preview_target = Some(path);
+                            }
+                            tab.scroll_to_cursor = true;
+                            tab.recompute_selected_bytes();
+                        }
+                    }
+                    if preview_enabled {
+                        if let Some(p) = preview_target {
+                            self.request_preview_for(p);
+                        }
+                    }
+                }
+                UiAction::ToggleCursorSelection(pane_id) => {
+                    let tab = self.pane_mut(pane_id).current_tab_mut();
+                    if let Some(cur) = tab.cursor_index {
+                        if let Some(&ei) = tab.filtered_indices.get(cur) {
+                            let path = tab.entries[ei].path.clone();
+                            if !tab.selected.remove(&path) {
+                                tab.selected.insert(path);
+                            }
+                            tab.anchor_index = Some(cur);
+                            tab.recompute_selected_bytes();
+                        }
+                    }
+                }
+                UiAction::InvertSelection(pane_id) => {
+                    let tab = self.pane_mut(pane_id).current_tab_mut();
+                    let prev = std::mem::take(&mut tab.selected);
+                    for &ei in &tab.filtered_indices {
+                        let p = &tab.entries[ei].path;
+                        if !prev.contains(p) {
+                            tab.selected.insert(p.clone());
+                        }
+                    }
+                    tab.recompute_selected_bytes();
+                }
+                UiAction::OpenInNewTab { pane_id, path } => {
+                    if path.is_dir() {
+                        let id = self.alloc_id();
+                        let vm = self.config.default_view_mode;
+                        let pane = self.pane_mut(pane_id);
+                        pane.tabs.push(TabState::new(id, path, vm));
+                        pane.active_tab = pane.tabs.len() - 1;
+                        pane.address_input = pane.current_tab().path.display().to_string();
+                        self.active_pane = pane_id;
+                        self.trigger_scan(pane_id);
+                    }
+                }
+                UiAction::ComputeFolderSizes(pane_id) => {
+                    let tab = self.pane_ref(pane_id).current_tab();
+                    let tab_id = tab.id;
+                    let dirs: Vec<PathBuf> = tab
+                        .entries
+                        .iter()
+                        .filter(|e| e.is_dir())
+                        .map(|e| e.path.clone())
+                        .collect();
+                    if !dirs.is_empty() {
+                        let count = dirs.len();
+                        let _ = self.workers.tx.send(WorkerRequest::ComputeFolderSizes {
+                            pane_id,
+                            tab_id,
+                            dirs,
+                        });
+                        self.push_toast(
+                            ctx,
+                            format!("Computing sizes for {count} folder(s)..."),
+                            crate::ui::ToastKind::Info,
+                        );
+                    }
+                }
+                UiAction::ShelfToggle => {
+                    let shared = shared_state(ctx);
+                    let mut g = shared.lock().unwrap();
+                    g.shelf_open = !g.shelf_open;
+                }
+                UiAction::ShelfAdd(paths) => {
+                    if !paths.is_empty() {
+                        let added_count;
+                        {
+                            let shared = shared_state(ctx);
+                            let mut g = shared.lock().unwrap();
+                            let mut added = 0usize;
+                            for p in paths {
+                                if !g.shelf_items.contains(&p) {
+                                    g.shelf_items.push(p);
+                                    added += 1;
+                                }
+                            }
+                            g.shelf_open = true;
+                            added_count = added;
+                        }
+                        if added_count > 0 {
+                            self.push_toast(
+                                ctx,
+                                format!("Added {added_count} item(s) to File Shelf"),
+                                crate::ui::ToastKind::Success,
+                            );
+                        }
+                    }
+                }
+                UiAction::ShelfRemove(path) => {
+                    let shared = shared_state(ctx);
+                    shared.lock().unwrap().shelf_items.retain(|p| p != &path);
+                }
+                UiAction::ShelfClear => {
+                    let shared = shared_state(ctx);
+                    shared.lock().unwrap().shelf_items.clear();
+                }
+                UiAction::ShelfCopyAllHere(pane_id) => {
+                    let sources = shared_state(ctx).lock().unwrap().shelf_items.clone();
+                    let dest = self.pane_ref(pane_id).current_tab().path.clone();
+                    if !sources.is_empty() {
+                        self.enqueue_transfer(TransferKind::Copy, sources, dest);
+                    }
+                }
+                UiAction::ShelfMoveAllHere(pane_id) => {
+                    let sources = {
+                        let shared = shared_state(ctx);
+                        let mut g = shared.lock().unwrap();
+                        std::mem::take(&mut g.shelf_items)
+                    };
+                    let dest = self.pane_ref(pane_id).current_tab().path.clone();
+                    if !sources.is_empty() {
+                        self.enqueue_transfer(TransferKind::Move, sources, dest);
+                    }
+                }
+                UiAction::ExternalFilesDropped {
+                    pane_id,
+                    paths,
+                    copy,
+                } => {
+                    let dest = self.pane_ref(pane_id).current_tab().path.clone();
+                    let filtered: Vec<PathBuf> = paths
+                        .into_iter()
+                        .filter(|p| p.parent() != Some(dest.as_path()))
+                        .collect();
+                    if !filtered.is_empty() {
+                        let kind = if copy {
+                            TransferKind::Copy
+                        } else {
+                            TransferKind::Move
+                        };
+                        self.enqueue_transfer(kind, filtered, dest);
                     }
                 }
             }
@@ -1898,9 +2220,18 @@ impl VeloApp {
         let mut focus_address = false;
         let mut focus_filter = false;
         let mut escape_pressed = false;
+        let mut typeahead_chars = String::new();
+        let mut open_quick_jump = false;
 
         ctx.input(|i| {
             let m = i.modifiers;
+
+            // Mouse thumb navigation buttons (Windows Explorer Back/Forward)
+            if i.pointer.button_clicked(egui::PointerButton::Extra1) {
+                actions.push(UiAction::NavigateBack(pane_id));
+            } else if i.pointer.button_clicked(egui::PointerButton::Extra2) {
+                actions.push(UiAction::NavigateForward(pane_id));
+            }
 
             // Global shortcuts that work regardless of text focus
             if m.ctrl && m.shift && i.key_pressed(Key::P)
@@ -1923,6 +2254,10 @@ impl VeloApp {
             }
             if m.ctrl && !m.shift && i.key_pressed(Key::F) {
                 focus_filter = true;
+                return;
+            }
+            if m.ctrl && !m.shift && i.key_pressed(Key::G) {
+                open_quick_jump = true;
                 return;
             }
             if m.ctrl && i.key_pressed(Key::Backtick) {
@@ -1953,6 +2288,52 @@ impl VeloApp {
 
             if text_focused || self.modal.is_some() || self.tools.active_tool == Some(ActiveTool::Palette) {
                 return;
+            }
+
+            // On Windows, egui-winit translates Shift+Delete into Event::Cut, Ctrl+X into Event::Cut,
+            // Ctrl+C / Ctrl+Shift+C into Event::Copy, and Ctrl+V into Event::Paste without emitting
+            // Key::Delete/X/C/V. Handle those semantic clipboard/cut events explicitly!
+            let mut handled_semantic_clip = false;
+            for ev in &i.events {
+                match ev {
+                    egui::Event::Cut => {
+                        handled_semantic_clip = true;
+                        if m.shift && !m.ctrl {
+                            let paths = selected_paths_for(self.pane_ref(pane_id));
+                            if !paths.is_empty() {
+                                actions.push(UiAction::RequestDelete {
+                                    paths,
+                                    permanent: true,
+                                });
+                            }
+                        } else {
+                            actions.push(UiAction::CutSelected(pane_id));
+                        }
+                    }
+                    egui::Event::Copy => {
+                        handled_semantic_clip = true;
+                        if m.shift {
+                            let paths = selected_paths_for(self.pane_ref(pane_id));
+                            actions.push(UiAction::CopyPathText(paths));
+                        } else {
+                            actions.push(UiAction::CopySelected(pane_id));
+                        }
+                    }
+                    egui::Event::Paste(_) => {
+                        handled_semantic_clip = true;
+                        actions.push(UiAction::PasteInto(pane_id));
+                    }
+                    egui::Event::Text(txt)
+                        if !m.ctrl && !m.alt && self.tools.active_tool.is_none() =>
+                    {
+                        for ch in txt.chars() {
+                            if !ch.is_control() && ch != ' ' {
+                                typeahead_chars.push(ch);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
 
             // Tab management
@@ -1996,7 +2377,7 @@ impl VeloApp {
                 actions.push(UiAction::MoveToOtherPane);
             }
 
-            // Views & hidden
+            // Views, hidden & folder sizes
             if m.ctrl && i.key_pressed(Key::Num1) {
                 actions.push(UiAction::SetViewMode {
                     pane_id,
@@ -2014,26 +2395,37 @@ impl VeloApp {
                 });
             } else if m.ctrl && i.key_pressed(Key::H) {
                 actions.push(UiAction::ToggleHidden);
+            } else if m.alt && m.shift && i.key_pressed(Key::S) {
+                actions.push(UiAction::ComputeFolderSizes(pane_id));
             }
 
-            // Tools
+            // Tools & File Shelf
             if m.ctrl && i.key_pressed(Key::M) {
                 actions.push(UiAction::OpenTool(ActiveTool::BatchRename));
             } else if m.ctrl && i.key_pressed(Key::D) {
                 actions.push(UiAction::OpenTool(ActiveTool::DirDiff));
+            } else if m.ctrl && m.shift && i.key_pressed(Key::B) {
+                let paths = selected_paths_for(self.pane_ref(pane_id));
+                actions.push(UiAction::ShelfAdd(paths));
+            } else if m.ctrl && !m.shift && i.key_pressed(Key::B) {
+                actions.push(UiAction::ShelfToggle);
             }
 
             // Selection & File ops
             if m.ctrl && i.key_pressed(Key::A) {
                 actions.push(UiAction::SelectAll(pane_id));
-            } else if m.ctrl && m.shift && i.key_pressed(Key::C) {
+            } else if m.ctrl && i.key_pressed(Key::I) {
+                actions.push(UiAction::InvertSelection(pane_id));
+            } else if m.ctrl && i.key_pressed(Key::Space) {
+                actions.push(UiAction::ToggleCursorSelection(pane_id));
+            } else if !handled_semantic_clip && m.ctrl && m.shift && i.key_pressed(Key::C) {
                 let paths = selected_paths_for(self.pane_ref(pane_id));
                 actions.push(UiAction::CopyPathText(paths));
-            } else if m.ctrl && i.key_pressed(Key::C) {
+            } else if !handled_semantic_clip && m.ctrl && i.key_pressed(Key::C) {
                 actions.push(UiAction::CopySelected(pane_id));
-            } else if m.ctrl && i.key_pressed(Key::X) {
+            } else if !handled_semantic_clip && m.ctrl && i.key_pressed(Key::X) {
                 actions.push(UiAction::CutSelected(pane_id));
-            } else if m.ctrl && i.key_pressed(Key::V) {
+            } else if !handled_semantic_clip && m.ctrl && i.key_pressed(Key::V) {
                 actions.push(UiAction::PasteInto(pane_id));
             } else if m.ctrl && i.key_pressed(Key::Z) {
                 actions.push(UiAction::Undo);
@@ -2067,6 +2459,19 @@ impl VeloApp {
                 {
                     actions.push(UiAction::ShowProperties(first));
                 }
+            } else if m.ctrl && i.key_pressed(Key::Enter) {
+                if let Some(first) = self
+                    .pane_ref(pane_id)
+                    .current_tab()
+                    .selected
+                    .iter()
+                    .next()
+                    .cloned()
+                {
+                    if first.is_dir() {
+                        actions.push(UiAction::OpenInNewTab { pane_id, path: first });
+                    }
+                }
             } else if i.key_pressed(Key::Enter) {
                 if let Some(first) = self
                     .pane_ref(pane_id)
@@ -2081,7 +2486,7 @@ impl VeloApp {
                         path: first,
                     });
                 }
-            } else if i.key_pressed(Key::Delete) {
+            } else if !handled_semantic_clip && i.key_pressed(Key::Delete) {
                 let paths = selected_paths_for(self.pane_ref(pane_id));
                 if !paths.is_empty() {
                     actions.push(UiAction::RequestDelete {
@@ -2091,30 +2496,118 @@ impl VeloApp {
                 }
             }
 
-            // Up/Down keyboard cursor navigation
-            if m == Modifiers::NONE
-                && (i.key_pressed(Key::ArrowDown) || i.key_pressed(Key::ArrowUp))
-            {
+            // Full 1D & 2D Keyboard Cursor Navigation + Shift/Ctrl Multi-Selection
+            if !m.alt {
                 let tab = self.pane_ref(pane_id).current_tab();
-                if !tab.filtered_indices.is_empty() {
-                    let len = tab.filtered_indices.len();
-                    let next_idx = match tab.cursor_index {
-                        Some(cur) if i.key_pressed(Key::ArrowDown) => (cur + 1).min(len - 1),
-                        Some(cur) => cur.saturating_sub(1),
-                        None => 0,
-                    };
-                    let target = tab.entries[tab.filtered_indices[next_idx]].path.clone();
-                    actions.push(UiAction::SelectEntry {
+                let is_2d = !matches!(tab.view_mode, crate::model::ViewMode::Details);
+                let row_stride = if is_2d { tab.last_grid_cols.max(1) as isize } else { 1 };
+
+                if i.key_pressed(Key::ArrowDown) {
+                    actions.push(UiAction::MoveCursor {
                         pane_id,
-                        path: target,
-                        ctrl: false,
-                        shift: false,
+                        delta: row_stride,
+                        shift: m.shift,
+                        ctrl: m.ctrl,
+                    });
+                } else if i.key_pressed(Key::ArrowUp) {
+                    actions.push(UiAction::MoveCursor {
+                        pane_id,
+                        delta: -row_stride,
+                        shift: m.shift,
+                        ctrl: m.ctrl,
+                    });
+                } else if is_2d && i.key_pressed(Key::ArrowRight) {
+                    actions.push(UiAction::MoveCursor {
+                        pane_id,
+                        delta: 1,
+                        shift: m.shift,
+                        ctrl: m.ctrl,
+                    });
+                } else if is_2d && i.key_pressed(Key::ArrowLeft) {
+                    actions.push(UiAction::MoveCursor {
+                        pane_id,
+                        delta: -1,
+                        shift: m.shift,
+                        ctrl: m.ctrl,
+                    });
+                } else if i.key_pressed(Key::PageDown) {
+                    actions.push(UiAction::MoveCursor {
+                        pane_id,
+                        delta: row_stride * 8,
+                        shift: m.shift,
+                        ctrl: m.ctrl,
+                    });
+                } else if i.key_pressed(Key::PageUp) {
+                    actions.push(UiAction::MoveCursor {
+                        pane_id,
+                        delta: -(row_stride * 8),
+                        shift: m.shift,
+                        ctrl: m.ctrl,
+                    });
+                } else if i.key_pressed(Key::Home) {
+                    actions.push(UiAction::MoveCursorEdge {
+                        pane_id,
+                        to_end: false,
+                        shift: m.shift,
+                        ctrl: m.ctrl,
+                    });
+                } else if i.key_pressed(Key::End) {
+                    actions.push(UiAction::MoveCursorEdge {
+                        pane_id,
+                        to_end: true,
+                        shift: m.shift,
+                        ctrl: m.ctrl,
                     });
                 }
             }
         });
 
         // Apply `shared_state` mutations outside `ctx.input(...)` so `ctx.data_mut` never deadlocks.
+        if open_quick_jump {
+            self.sync_quick_jump_state(ctx);
+            actions.push(UiAction::OpenTool(ActiveTool::QuickJump));
+        }
+        if !typeahead_chars.is_empty() {
+            let now = Instant::now();
+            let query = {
+                let shared = shared_state(ctx);
+                let mut g = shared.lock().unwrap();
+                let expired = g
+                    .typeahead_at
+                    .is_none_or(|t| now.duration_since(t) > Duration::from_millis(900));
+                if expired || g.typeahead_pane != Some(pane_id) {
+                    g.typeahead_query.clear();
+                }
+                g.typeahead_query.push_str(&typeahead_chars.to_lowercase());
+                g.typeahead_pane = Some(pane_id);
+                g.typeahead_at = Some(now);
+                g.typeahead_query.clone()
+            };
+            let tab = self.pane_mut(pane_id).current_tab_mut();
+            let matched = tab
+                .filtered_indices
+                .iter()
+                .enumerate()
+                .find(|(_, &ei)| tab.entries[ei].name.to_lowercase().starts_with(&query))
+                .or_else(|| {
+                    tab.filtered_indices
+                        .iter()
+                        .enumerate()
+                        .find(|(_, &ei)| tab.entries[ei].name.to_lowercase().contains(&query))
+                });
+            if let Some((vis_idx, &ei)) = matched {
+                let target = tab.entries[ei].path.clone();
+                tab.selected.clear();
+                tab.selected.insert(target.clone());
+                tab.anchor_index = Some(vis_idx);
+                tab.cursor_index = Some(vis_idx);
+                tab.scroll_to_cursor = true;
+                tab.recompute_selected_bytes();
+                if self.config.show_preview {
+                    self.request_preview_for(target);
+                }
+            }
+        }
         if focus_address {
             shared_state(ctx).lock().unwrap().focus_address_pane = Some(pane_id);
         }
@@ -2201,6 +2694,9 @@ impl eframe::App for VeloApp {
 
         let mut actions = Vec::new();
         self.handle_global_shortcuts(ctx, &mut actions);
+        if let Some(msg) = self.status_message.take() {
+            self.push_toast(ctx, msg, crate::ui::ToastKind::Info);
+        }
 
         let snap = UiContextSnapshot {
             lang: self.config.language,
@@ -2243,6 +2739,23 @@ impl eframe::App for VeloApp {
                     &snap,
                 ));
             });
+
+        let shelf_open = {
+            let shared = shared_state(ctx);
+            let open = shared.lock().unwrap().shelf_open;
+            open
+        };
+        if shelf_open {
+            egui::TopBottomPanel::bottom("velofm_file_shelf")
+                .exact_height(38.0)
+                .show(ctx, |ui| {
+                    actions.extend(power_panels::render_file_shelf_bar(
+                        ui,
+                        self.active_pane,
+                        &snap,
+                    ));
+                });
+        }
 
         if self.terminal.open {
             let cwd = self.active_pane_ref().current_tab().path.clone();
@@ -2335,23 +2848,95 @@ impl eframe::App for VeloApp {
                     &snap,
                 ));
             }
-            if let Some(msg) = self.status_message.clone() {
+            // External OS drag-and-drop overlay & drop capture
+            let (hovered_os_files, dropped_os_files, shift_down) = ctx.input(|i| {
+                (
+                    !i.raw.hovered_files.is_empty(),
+                    i.raw.dropped_files.clone(),
+                    i.modifiers.shift,
+                )
+            });
+            if hovered_os_files {
+                let rect = ui.max_rect();
+                ui.painter().rect_filled(
+                    rect,
+                    6.0,
+                    egui::Color32::from_rgba_unmultiplied(
+                        snap.palette.accent.r(),
+                        snap.palette.accent.g(),
+                        snap.palette.accent.b(),
+                        32,
+                    ),
+                );
+                ui.painter().rect_stroke(
+                    rect,
+                    6.0,
+                    egui::Stroke::new(2.0_f32, snap.palette.accent),
+                    egui::StrokeKind::Inside,
+                );
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    tr(self.config.language, "drop.overlay"),
+                    egui::FontId::proportional(16.0),
+                    snap.palette.text_primary,
+                );
+            }
+            if !dropped_os_files.is_empty() {
+                let paths: Vec<PathBuf> = dropped_os_files
+                    .into_iter()
+                    .filter_map(|df| df.path)
+                    .collect();
+                if !paths.is_empty() {
+                    actions.push(UiAction::ExternalFilesDropped {
+                        pane_id: self.active_pane,
+                        paths,
+                        copy: !shift_down,
+                    });
+                }
+            }
+
+            // Floating auto-expiring toast stack
+            let active_toasts = {
+                let now = Instant::now();
+                let shared = shared_state(ctx);
+                let mut g = shared.lock().unwrap();
+                g.toasts
+                    .retain(|t| now.duration_since(t.created_at) < Duration::from_millis(3200));
+                g.toasts.clone()
+            };
+            if !active_toasts.is_empty() {
                 let p = snap.palette;
-                egui::Area::new(egui::Id::new("velofm_toast"))
+                egui::Area::new(egui::Id::new("velofm_toast_stack"))
                     .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -40.0))
                     .show(ctx, |ui| {
-                        egui::Frame::popup(ui.style())
-                            .fill(p.bg_elevated)
-                            .stroke(egui::Stroke::new(1.0_f32, p.accent))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new(msg).small().color(p.text_primary));
-                                    if ui.small_button("×").clicked() {
-                                        self.status_message = None;
-                                    }
-                                });
-                            });
+                        ui.vertical(|ui| {
+                            for (idx, t) in active_toasts.iter().enumerate() {
+                                let border_col = match t.kind {
+                                    crate::ui::ToastKind::Info => p.accent,
+                                    crate::ui::ToastKind::Success => p.success,
+                                    crate::ui::ToastKind::Warning => p.warning,
+                                    crate::ui::ToastKind::Error => p.error,
+                                };
+                                egui::Frame::popup(ui.style())
+                                    .fill(p.bg_elevated)
+                                    .stroke(egui::Stroke::new(1.0_f32, border_col))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(&t.message)
+                                                    .small()
+                                                    .color(p.text_primary),
+                                            );
+                                            if ui.small_button("×").clicked() {
+                                                shared_state(ctx).lock().unwrap().toasts.remove(idx);
+                                            }
+                                        });
+                                    });
+                            }
+                        });
                     });
+                ctx.request_repaint_after(Duration::from_millis(120));
             }
             let _ = tr(self.config.language, "app.title");
         });
@@ -2475,7 +3060,19 @@ fn sort_and_filter_tab(tab: &mut TabState, folders_first: bool, tag_filter: Opti
         }
         let ord = match col {
             SortColumn::Name => natural_cmp(&a.name, &b.name),
-            SortColumn::Size => a.size.cmp(&b.size),
+            SortColumn::Size => {
+                let sa = if a.is_dir() {
+                    tab.folder_sizes.get(&a.path).copied().unwrap_or(0)
+                } else {
+                    a.size
+                };
+                let sb = if b.is_dir() {
+                    tab.folder_sizes.get(&b.path).copied().unwrap_or(0)
+                } else {
+                    b.size
+                };
+                sa.cmp(&sb)
+            }
             SortColumn::Modified => a.modified.cmp(&b.modified),
             SortColumn::Type | SortColumn::Extension => a
                 .extension
@@ -2505,6 +3102,7 @@ fn sort_and_filter_tab(tab: &mut TabState, folders_first: bool, tag_filter: Opti
         }
         tab.filtered_indices = indices;
     }
+    tab.recompute_cached_stats();
 }
 
 fn save_screenshot_png(path: &Path, img: &egui::ColorImage) -> Result<(), String> {
@@ -2531,6 +3129,7 @@ fn _unused_map_guard(_m: &HashMap<PathBuf, TagColor>) {}
 mod tests {
     use super::*;
     use crate::model::{ThemeKind, ViewMode};
+    use egui::Modifiers;
 
     fn make_test_app() -> VeloApp {
         let config = AppConfig::default();
@@ -2638,5 +3237,165 @@ mod tests {
             app.handle_global_shortcuts(ctx, &mut actions);
         });
         assert!(shared_state(&ctx).lock().unwrap().inline_rename.is_none());
+    }
+
+    #[test]
+    fn shift_delete_semantic_cut_clipboard_and_shift_arrow_selection_work() {
+        use crate::model::{EntryKind, FileAttributes};
+
+        let ctx = egui::Context::default();
+        let mut app = make_test_app();
+        let entries: Vec<FileEntry> = (0..4)
+            .map(|i| FileEntry {
+                name: format!("item_{i}.txt"),
+                path: PathBuf::from(format!("C:\\item_{i}.txt")),
+                kind: EntryKind::File,
+                size: 100 * (i as u64 + 1),
+                modified: None,
+                created: None,
+                extension: "txt".to_string(),
+                attributes: FileAttributes::ARCHIVE,
+                git_status: None,
+                tag: None,
+            })
+            .collect();
+        {
+            let tab = app.left_pane.current_tab_mut();
+            tab.entries = entries;
+            tab.filtered_indices = vec![0, 1, 2, 3];
+            tab.selected.insert(PathBuf::from("C:\\item_0.txt"));
+            tab.anchor_index = Some(0);
+            tab.cursor_index = Some(0);
+            tab.recompute_cached_stats();
+        }
+        assert_eq!(app.left_pane.current_tab().file_count, 4);
+        assert_eq!(app.left_pane.current_tab().selected_bytes, 100);
+
+        // 1. Shift+Delete emitted as egui::Event::Cut + Modifiers::SHIFT (Windows egui-winit behavior)
+        let shift_mod = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let _ = ctx.run(
+            egui::RawInput {
+                modifiers: shift_mod,
+                events: vec![egui::Event::Cut],
+                ..Default::default()
+            },
+            |ctx| app.handle_global_shortcuts(ctx, &mut actions),
+        );
+        assert!(
+            matches!(
+                actions.first(),
+                Some(UiAction::RequestDelete { permanent: true, paths }) if paths.len() == 1
+            ),
+            "Shift+Delete via Event::Cut must trigger permanent delete, got {actions:?}"
+        );
+
+        // 2. Ctrl+X emitted as egui::Event::Cut + Modifiers::CTRL -> CutSelected
+        let ctrl_mod = Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        actions.clear();
+        let _ = ctx.run(
+            egui::RawInput {
+                modifiers: ctrl_mod,
+                events: vec![egui::Event::Cut],
+                ..Default::default()
+            },
+            |ctx| app.handle_global_shortcuts(ctx, &mut actions),
+        );
+        assert!(matches!(actions.first(), Some(UiAction::CutSelected(0))));
+
+        // 3. Ctrl+C / Ctrl+Shift+C / Ctrl+V via semantic Copy/Paste events
+        actions.clear();
+        let _ = ctx.run(
+            egui::RawInput {
+                modifiers: ctrl_mod,
+                events: vec![egui::Event::Copy],
+                ..Default::default()
+            },
+            |ctx| app.handle_global_shortcuts(ctx, &mut actions),
+        );
+        assert!(matches!(actions.first(), Some(UiAction::CopySelected(0))));
+
+        actions.clear();
+        let _ = ctx.run(
+            egui::RawInput {
+                modifiers: Modifiers {
+                    ctrl: true,
+                    command: true,
+                    shift: true,
+                    ..Default::default()
+                },
+                events: vec![egui::Event::Copy],
+                ..Default::default()
+            },
+            |ctx| app.handle_global_shortcuts(ctx, &mut actions),
+        );
+        assert!(matches!(actions.first(), Some(UiAction::CopyPathText(_))));
+
+        actions.clear();
+        let _ = ctx.run(
+            egui::RawInput {
+                modifiers: ctrl_mod,
+                events: vec![egui::Event::Paste(String::new())],
+                ..Default::default()
+            },
+            |ctx| app.handle_global_shortcuts(ctx, &mut actions),
+        );
+        assert!(matches!(actions.first(), Some(UiAction::PasteInto(0))));
+
+        // 4. Shift+ArrowDown twice extends selection across items 0, 1, 2
+        for _ in 0..2 {
+            let mut nav_actions = Vec::new();
+            let _ = ctx.run(
+                egui::RawInput {
+                    modifiers: shift_mod,
+                    events: vec![egui::Event::Key {
+                        key: Key::ArrowDown,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: shift_mod,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| app.handle_global_shortcuts(ctx, &mut nav_actions),
+            );
+            app.handle_actions(&ctx, nav_actions);
+        }
+        assert_eq!(app.left_pane.current_tab().selected.len(), 3);
+        assert_eq!(app.left_pane.current_tab().selected_bytes, 600);
+        assert_eq!(app.left_pane.current_tab().cursor_index, Some(2));
+
+        // 5. Invert Selection (Ctrl+I) selects only item_3.txt
+        app.handle_actions(&ctx, vec![UiAction::InvertSelection(0)]);
+        assert_eq!(app.left_pane.current_tab().selected.len(), 1);
+        assert!(app
+            .left_pane
+            .current_tab()
+            .selected
+            .contains(&PathBuf::from("C:\\item_3.txt")));
+
+        // 6. Type-Ahead text jumps to matching entry
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Text("item_1".to_string())],
+                ..Default::default()
+            },
+            |ctx| {
+                let mut dummy = Vec::new();
+                app.handle_global_shortcuts(ctx, &mut dummy);
+            },
+        );
+        assert!(app
+            .left_pane
+            .current_tab()
+            .selected
+            .contains(&PathBuf::from("C:\\item_1.txt")));
     }
 }

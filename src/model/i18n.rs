@@ -253,6 +253,23 @@ fn en(key: &'static str) -> &'static str {
         "status.selected" => "selected",
         "status.free" => "Free",
         "status.empty_dir" => "This folder is empty",
+        "status.cut" => "cut",
+        "status.copied" => "copied",
+
+        // Power Elevations (Quick Jump, File Shelf, Folder Sizes, Selection)
+        "tool.quick_jump" => "Quick Folder Jump",
+        "tool.shelf" => "Staging File Shelf",
+        "tool.folder_sizes" => "Calculate Folder Sizes",
+        "action.invert_selection" => "Invert Selection",
+        "action.open_new_tab" => "Open in New Tab",
+        "action.copy_name" => "Copy Name(s)",
+        "action.add_to_shelf" => "Add to File Shelf",
+        "shelf.copy_here" => "Copy All Here",
+        "shelf.move_here" => "Move All Here",
+        "shelf.zip_here" => "ZIP Here",
+        "shelf.clear" => "Clear",
+        "shelf.empty" => "Shelf is empty (Ctrl+Shift+B to stage files)",
+        "drop.overlay" => "Drop files to copy here (hold Shift to move)",
 
         // Errors
         "err.access_denied" => "Access denied",
@@ -507,6 +524,23 @@ fn tr_str(key: &'static str) -> &'static str {
         "status.selected" => "seçili",
         "status.free" => "Boş",
         "status.empty_dir" => "Bu klasör boş",
+        "status.cut" => "kesildi",
+        "status.copied" => "kopyalandı",
+
+        // Power Elevations (Quick Jump, File Shelf, Folder Sizes, Selection)
+        "tool.quick_jump" => "Hızlı Klasör Geçişi",
+        "tool.shelf" => "Dosya Rafı (Staging)",
+        "tool.folder_sizes" => "Klasör Boyutlarını Hesapla",
+        "action.invert_selection" => "Seçimi Tersine Çevir",
+        "action.open_new_tab" => "Yeni Sekmede Aç",
+        "action.copy_name" => "Adını Kopyala",
+        "action.add_to_shelf" => "Dosya Rafına Ekle",
+        "shelf.copy_here" => "Buraya Kopyala",
+        "shelf.move_here" => "Buraya Taşı",
+        "shelf.zip_here" => "Burada ZIP'le",
+        "shelf.clear" => "Temizle",
+        "shelf.empty" => "Raf boş (dosya eklemek için Ctrl+Shift+B)",
+        "drop.overlay" => "Kopyalamak için bırakın (taşımak için Shift basılı tutun)",
 
         // Errors
         "err.access_denied" => "Erişim engellendi",
