@@ -51,6 +51,7 @@ pub struct VeloApp {
     screenshot_path: Option<PathBuf>,
     screenshot_frames_left: u8,
     screenshot_requested: bool,
+    pending_select_file: Option<PathBuf>,
 }
 
 impl VeloApp {
@@ -94,7 +95,15 @@ impl VeloApp {
         };
         let mut modal = None;
         let mut next_id = 10u64;
-        if let Some(tool) = cli.open_tool {
+        if cli.open_recycle_bin {
+            modal = Some(ActiveModal::RecycleBin {
+                items: Vec::new(),
+                selected: HashSet::new(),
+                filter: String::new(),
+                loading: true,
+            });
+            let _ = workers.tx.send(WorkerRequest::ListRecycleBin);
+        } else if let Some(tool) = cli.open_tool {
             match tool {
                 ActiveTool::Settings => modal = Some(ActiveModal::Settings),
                 ActiveTool::Treemap => {
@@ -173,6 +182,7 @@ impl VeloApp {
             screenshot_path: cli.screenshot,
             screenshot_frames_left: 12,
             screenshot_requested: false,
+            pending_select_file: cli.select_file,
         }
     }
 
@@ -347,6 +357,8 @@ impl VeloApp {
                     let folders_first = self.config.folders_first;
                     let is_active_pane = pane_id == self.active_pane;
                     let mut first_preview_candidate: Option<PathBuf> = None;
+                    let mut selected_initial: Option<PathBuf> = None;
+                    let pending_sel = self.pending_select_file.clone();
 
                     {
                         let pane = self.pane_mut(pane_id);
@@ -361,9 +373,35 @@ impl VeloApp {
                             tab.loading = false;
                             tab.error = None;
                             sort_and_filter_tab(tab, folders_first, active_tag_filter);
+                            if let Some(ref target_sel) = pending_sel {
+                                if let Some(vis_pos) = tab
+                                    .filtered_indices
+                                    .iter()
+                                    .position(|&idx| tab.entries[idx].path == *target_sel)
+                                {
+                                    tab.selected.clear();
+                                    tab.selected.insert(target_sel.clone());
+                                    tab.anchor_index = Some(vis_pos);
+                                    tab.cursor_index = Some(vis_pos);
+                                    selected_initial = Some(target_sel.clone());
+                                }
+                            }
                             if let Some(&first_idx) = tab.filtered_indices.first() {
                                 first_preview_candidate = Some(tab.entries[first_idx].path.clone());
                             }
+                        }
+                    }
+
+                    if selected_initial.is_some() {
+                        self.pending_select_file = None;
+                        if is_active_pane && self.config.show_preview {
+                            if let Some(sel) = selected_initial {
+                                self.request_preview_for(sel);
+                            }
+                        }
+                    } else if is_active_pane && self.config.show_preview && self.preview.is_none() {
+                        if let Some(p) = first_preview_candidate {
+                            self.request_preview_for(p);
                         }
                     }
 
@@ -374,12 +412,6 @@ impl VeloApp {
                             &targets,
                             std::slice::from_ref(&self.tools.rename_rules),
                         );
-                    }
-
-                    if is_active_pane && self.config.show_preview && self.preview.is_none() {
-                        if let Some(p) = first_preview_candidate {
-                            self.request_preview_for(p);
-                        }
                     }
                 }
                 WorkerEvent::GitStatusUpdated {
@@ -1686,6 +1718,96 @@ impl VeloApp {
                         ctx_c.request_repaint();
                     });
                 }
+                UiAction::InstallDefaultFileManager => {
+                    match crate::platform::default_handler::install_default_file_manager() {
+                        Ok(st) => {
+                            ctx.data_mut(|d| {
+                                d.insert_temp(egui::Id::new("velofm_sys_status_cache"), st)
+                            });
+                            self.status_message = Some(match self.config.language {
+                                crate::model::Language::Tr => {
+                                    "VeloFM varsayılan Windows dosya gezgini olarak ayarlandı."
+                                        .to_string()
+                                }
+                                crate::model::Language::En => {
+                                    "VeloFM set as default Windows File Manager.".to_string()
+                                }
+                            });
+                        }
+                        Err(e) => self.status_message = Some(e),
+                    }
+                }
+                UiAction::UninstallDefaultFileManager => {
+                    match crate::platform::default_handler::uninstall_default_file_manager() {
+                        Ok(st) => {
+                            ctx.data_mut(|d| {
+                                d.insert_temp(egui::Id::new("velofm_sys_status_cache"), st)
+                            });
+                            self.status_message = Some(match self.config.language {
+                                crate::model::Language::Tr => {
+                                    "Windows varsayılan Dosya Gezgini geri yüklendi.".to_string()
+                                }
+                                crate::model::Language::En => {
+                                    "Restored Windows default File Explorer.".to_string()
+                                }
+                            });
+                        }
+                        Err(e) => self.status_message = Some(e),
+                    }
+                }
+                UiAction::ToggleContextMenu(enable) => {
+                    let res = if enable {
+                        let exe = crate::platform::default_handler::install_binary()
+                            .unwrap_or_else(|_| std::env::current_exe().unwrap_or_default());
+                        crate::platform::default_handler::install_context_menu(&exe)
+                    } else {
+                        crate::platform::default_handler::uninstall_context_menu()
+                    };
+                    match res {
+                        Ok(()) => {
+                            let st = crate::platform::default_handler::query_status();
+                            ctx.data_mut(|d| {
+                                d.insert_temp(egui::Id::new("velofm_sys_status_cache"), st)
+                            });
+                            self.status_message = Some(match (self.config.language, enable) {
+                                (crate::model::Language::Tr, true) => {
+                                    "Sağ tık 'VeloFM ile Aç' menüsü eklendi.".to_string()
+                                }
+                                (crate::model::Language::Tr, false) => {
+                                    "Sağ tık 'VeloFM ile Aç' menüsü kaldırıldı.".to_string()
+                                }
+                                (crate::model::Language::En, true) => {
+                                    "Added 'Open in VeloFM' Explorer context menu.".to_string()
+                                }
+                                (crate::model::Language::En, false) => {
+                                    "Removed 'Open in VeloFM' Explorer context menu.".to_string()
+                                }
+                            });
+                        }
+                        Err(e) => self.status_message = Some(e),
+                    }
+                }
+                UiAction::CreateStartMenuShortcut => {
+                    let exe = crate::platform::default_handler::install_binary()
+                        .unwrap_or_else(|_| std::env::current_exe().unwrap_or_default());
+                    match crate::platform::default_handler::create_start_menu_shortcut(&exe) {
+                        Ok(_) => {
+                            let st = crate::platform::default_handler::query_status();
+                            ctx.data_mut(|d| {
+                                d.insert_temp(egui::Id::new("velofm_sys_status_cache"), st)
+                            });
+                            self.status_message = Some(match self.config.language {
+                                crate::model::Language::Tr => {
+                                    "Başlat Menüsü kısayolu oluşturuldu.".to_string()
+                                }
+                                crate::model::Language::En => {
+                                    "Start Menu shortcut created.".to_string()
+                                }
+                            });
+                        }
+                        Err(e) => self.status_message = Some(e),
+                    }
+                }
             }
         }
     }
@@ -2444,6 +2566,7 @@ mod tests {
             screenshot_path: None,
             screenshot_frames_left: 0,
             screenshot_requested: false,
+            pending_select_file: None,
         }
     }
 

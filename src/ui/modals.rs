@@ -21,6 +21,7 @@ fn l10n(lang: Language, en: &'static str, tr_text: &'static str) -> &'static str
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
     Appearance,
+    System,
     Shortcuts,
     About,
 }
@@ -1018,6 +1019,11 @@ fn render_settings_modal(
                 );
                 ui.selectable_value(
                     &mut active_tab,
+                    SettingsTab::System,
+                    l10n(lang, "Windows Integration", "Windows Entegrasyonu"),
+                );
+                ui.selectable_value(
+                    &mut active_tab,
                     SettingsTab::Shortcuts,
                     tr(lang, "action.shortcuts"),
                 );
@@ -1036,6 +1042,9 @@ fn render_settings_modal(
                 .show(ui, |ui| match active_tab {
                     SettingsTab::Appearance => {
                         render_settings_appearance(ui, config, snap, actions);
+                    }
+                    SettingsTab::System => {
+                        render_settings_system(ctx, ui, snap, actions);
                     }
                     SettingsTab::Shortcuts => {
                         render_shortcuts_content(ui, snap);
@@ -1288,6 +1297,194 @@ fn render_shortcuts_content(ui: &mut Ui, snap: &UiContextSnapshot<'_>) {
             });
         ui.add_space(8.0);
     }
+}
+
+fn render_settings_system(
+    ctx: &egui::Context,
+    ui: &mut Ui,
+    snap: &UiContextSnapshot<'_>,
+    actions: &mut Vec<UiAction>,
+) {
+    let palette = snap.palette;
+    let lang = snap.lang;
+    let cache_id = Id::new("velofm_sys_status_cache");
+    let status = ctx.data_mut(|d| {
+        d.get_temp_mut_or_insert_with(cache_id, crate::platform::default_handler::query_status)
+            .clone()
+    });
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(l10n(
+                lang,
+                "Default Windows File Manager",
+                "Varsayılan Windows Dosya Gezgini",
+            ))
+            .strong()
+            .color(palette.accent),
+        );
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .small_button(l10n(lang, "Refresh Status", "Durumu Yenile"))
+                .clicked()
+            {
+                let fresh = crate::platform::default_handler::query_status();
+                ctx.data_mut(|d| d.insert_temp(cache_id, fresh));
+            }
+        });
+    });
+    ui.add_space(4.0);
+
+    egui::Frame::new()
+        .fill(palette.bg_secondary)
+        .stroke(Stroke::new(1.0_f32, palette.border))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::same(10))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(l10n(lang, "Current Handler:", "Aktif Gezgin:"))
+                        .strong()
+                        .color(palette.text_primary),
+                );
+                let (badge, col) = if status.is_default_explorer {
+                    (
+                        l10n(lang, "VeloFM (Default)", "VeloFM (Varsayılan)"),
+                        palette.success,
+                    )
+                } else {
+                    (
+                        l10n(lang, "Windows File Explorer", "Windows Dosya Gezgini"),
+                        palette.text_secondary,
+                    )
+                };
+                ui.label(RichText::new(badge).strong().color(col));
+            });
+
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(l10n(
+                    lang,
+                    "Installs a per-user (HKCU) shell override so Win+E, folders, drives, and 'Show in Folder' open VeloFM. Virtual Windows panels (Control Panel, Network) safely forward to explorer.exe. Fully reversible in 1 click without admin privileges.",
+                    "Kullanıcı bazlı (HKCU) kayıt defteri yönlendirmesiyle Win+E, klasörler, sürücüler ve 'Klasörde Göster' işlemlerinde VeloFM açılır. Denetim Masası ve Ağ gibi sanal sistem ekranları otomatik olarak explorer.exe'ye aktarılır. Yönetici izni gerekmez ve tek tıkla geri alınabilir.",
+                ))
+                .small()
+                .color(palette.text_secondary),
+            );
+            ui.add_space(8.0);
+
+            ui.horizontal(|ui| {
+                if !status.is_default_explorer {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(l10n(
+                                    lang,
+                                    "Set VeloFM as Default File Explorer",
+                                    "VeloFM'i Varsayılan Dosya Gezgini Yap",
+                                ))
+                                .strong()
+                                .color(Color32::WHITE),
+                            )
+                            .fill(palette.accent),
+                        )
+                        .clicked()
+                    {
+                        actions.push(UiAction::InstallDefaultFileManager);
+                    }
+                } else if ui
+                    .button(l10n(
+                        lang,
+                        "Restore Windows File Explorer",
+                        "Windows Dosya Gezgini'ne Geri Dön",
+                    ))
+                    .clicked()
+                {
+                    actions.push(UiAction::UninstallDefaultFileManager);
+                }
+            });
+        });
+
+    ui.add_space(10.0);
+
+    egui::Frame::new()
+        .fill(palette.bg_secondary)
+        .stroke(Stroke::new(1.0_f32, palette.border))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::same(10))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(l10n(
+                    lang,
+                    "Context Menu & App Installation",
+                    "Sağ Tık Menüsü ve Kurulum",
+                ))
+                .strong()
+                .color(palette.accent),
+            );
+            ui.add_space(6.0);
+
+            ui.horizontal(|ui| {
+                let ctx_lbl = if status.has_context_menu {
+                    l10n(
+                        lang,
+                        "Remove 'Open in VeloFM' from Context Menu",
+                        "Sağ Tık Menüsünden 'VeloFM ile Aç'ı Kaldır",
+                    )
+                } else {
+                    l10n(
+                        lang,
+                        "Add 'Open in VeloFM' to Context Menu",
+                        "Sağ Tık Menüsüne 'VeloFM ile Aç' Ekle",
+                    )
+                };
+                if ui.button(ctx_lbl).clicked() {
+                    actions.push(UiAction::ToggleContextMenu(!status.has_context_menu));
+                }
+
+                if ui
+                    .button(l10n(
+                        lang,
+                        "Create Start Menu Shortcut",
+                        "Başlat Menüsü Kısayolu Oluştur",
+                    ))
+                    .clicked()
+                {
+                    actions.push(UiAction::CreateStartMenuShortcut);
+                }
+            });
+
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!(
+                    "{}: {} ({})",
+                    l10n(lang, "Installed Binary", "Kurulu Program"),
+                    status.installed_exe.display(),
+                    if status.is_installed_binary_present {
+                        l10n(lang, "Ready", "Hazır")
+                    } else {
+                        l10n(lang, "Not copied yet", "Henüz kopyalanmadı")
+                    }
+                ))
+                .small()
+                .monospace()
+                .color(palette.text_muted),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "{}: {}",
+                    l10n(lang, "Start Menu Shortcut", "Başlat Menüsü Kısayolu"),
+                    if status.has_start_menu_shortcut {
+                        l10n(lang, "Present", "Mevcut")
+                    } else {
+                        l10n(lang, "Not created", "Oluşturulmadı")
+                    }
+                ))
+                .small()
+                .monospace()
+                .color(palette.text_muted),
+            );
+        });
 }
 
 fn render_about_content(ui: &mut Ui, snap: &UiContextSnapshot<'_>) {

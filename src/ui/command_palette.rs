@@ -490,6 +490,30 @@ fn build_commands(lang: Language, active_pane: usize) -> Vec<PaletteCommand> {
             shortcut: "F1",
             action: UiAction::OpenModal(ActiveModal::Shortcuts),
         },
+        PaletteCommand {
+            category: cat_ws,
+            label: l10n(
+                lang,
+                "Set VeloFM as Default File Explorer",
+                "VeloFM'i Varsayılan Dosya Gezgini Yap",
+            )
+            .to_string(),
+            keywords: "default windows explorer file manager varsayilan gezgin",
+            shortcut: "",
+            action: UiAction::InstallDefaultFileManager,
+        },
+        PaletteCommand {
+            category: cat_ws,
+            label: l10n(
+                lang,
+                "Restore Windows File Explorer",
+                "Windows Dosya Gezgini'ne Geri Dön",
+            )
+            .to_string(),
+            keywords: "restore uninstall windows explorer geri don kaldir",
+            shortcut: "",
+            action: UiAction::UninstallDefaultFileManager,
+        },
     ]
 }
 

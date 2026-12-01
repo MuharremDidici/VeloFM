@@ -330,6 +330,12 @@ pub enum UiAction {
     NextTab(usize),
     PrevTab(usize),
     ReopenClosedTab(usize),
+
+    // Windows Default Explorer & System Integration
+    InstallDefaultFileManager,
+    UninstallDefaultFileManager,
+    ToggleContextMenu(bool),
+    CreateStartMenuShortcut,
 }
 
 /// Read-only view context passed to UI components.

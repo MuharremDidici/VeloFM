@@ -38,12 +38,42 @@ impl ActiveTool {
 #[derive(Debug, Clone, Default)]
 pub struct CliOptions {
     pub dir: Option<PathBuf>,
+    pub select_file: Option<PathBuf>,
+    pub open_recycle_bin: bool,
+    pub explorer_fallback_args: Vec<String>,
     pub lang: Option<Language>,
     pub theme: Option<ThemeKind>,
     pub dual_pane: bool,
     pub preview: bool,
     pub open_tool: Option<ActiveTool>,
     pub screenshot: Option<PathBuf>,
+    pub install_default: bool,
+    pub uninstall_default: bool,
+    pub install_context_menu: bool,
+    pub uninstall_context_menu: bool,
+    pub status_default: bool,
+}
+
+fn clean_windows_path_arg(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"');
+    // Win32 `"%1"` on a drive root like `C:\` can escape the closing quote into `C:\"`,
+    // which after `trim_matches('"')` becomes `C:\` (already valid) or `C:` if quote was stripped.
+    if trimmed.len() == 2 && trimmed.as_bytes()[0].is_ascii_alphabetic() && trimmed.ends_with(':') {
+        format!("{trimmed}\\")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn is_this_pc_or_home_shell_target(lower: &str) -> bool {
+    lower.contains("{20d04fe0-3aea-1069-a2d8-08002b30309d}")
+        || lower.contains("{679f85cb-0220-4080-b29b-5540cc05aab6}")
+        || lower.contains("{f874310e-b6b7-47dc-bc84-b9e6b38f5903}")
+        || lower == "shell:mycomputerfolder"
+}
+
+fn is_recycle_bin_shell_target(lower: &str) -> bool {
+    lower.contains("{645ff040-5081-101b-9f08-00aa002f954e}") || lower == "shell:recyclebinfolder"
 }
 
 impl CliOptions {
@@ -56,46 +86,106 @@ impl CliOptions {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
+        let raw_args: Vec<String> = args.into_iter().map(Into::into).collect();
         let mut opts = Self::default();
-        let mut iter = args.into_iter().map(Into::into);
-        while let Some(arg) = iter.next() {
+        let mut i = 0usize;
+        while i < raw_args.len() {
+            let arg = &raw_args[i];
+            let lower = arg.to_ascii_lowercase();
             match arg.as_str() {
                 "--dir" => {
-                    if let Some(val) = iter.next() {
-                        opts.dir = Some(PathBuf::from(val));
+                    if let Some(val) = raw_args.get(i + 1) {
+                        opts.dir = Some(PathBuf::from(clean_windows_path_arg(val)));
+                        i += 1;
                     }
                 }
                 "--lang" => {
-                    if let Some(val) = iter.next() {
-                        opts.lang = Language::from_cli_str(&val);
+                    if let Some(val) = raw_args.get(i + 1) {
+                        opts.lang = Language::from_cli_str(val);
+                        i += 1;
                     }
                 }
                 "--theme" => {
-                    if let Some(val) = iter.next() {
-                        opts.theme = ThemeKind::from_cli_str(&val);
+                    if let Some(val) = raw_args.get(i + 1) {
+                        opts.theme = ThemeKind::from_cli_str(val);
+                        i += 1;
                     }
                 }
                 "--dual-pane" => opts.dual_pane = true,
                 "--preview" => opts.preview = true,
                 "--open-tool" => {
-                    if let Some(val) = iter.next() {
-                        opts.open_tool = ActiveTool::from_cli_str(&val);
+                    if let Some(val) = raw_args.get(i + 1) {
+                        opts.open_tool = ActiveTool::from_cli_str(val);
+                        i += 1;
                     }
                 }
                 "--screenshot" => {
-                    if let Some(val) = iter.next() {
+                    if let Some(val) = raw_args.get(i + 1) {
                         opts.screenshot = Some(PathBuf::from(val));
+                        i += 1;
                     }
                 }
+                "--open-recycle-bin" => opts.open_recycle_bin = true,
+                "--install-default" => opts.install_default = true,
+                "--uninstall-default" => opts.uninstall_default = true,
+                "--install-context-menu" => opts.install_context_menu = true,
+                "--uninstall-context-menu" => opts.uninstall_context_menu = true,
+                "--status-default" => opts.status_default = true,
+                _ if lower.starts_with("/select,") || lower == "/select" => {
+                    let target_raw = if lower == "/select" {
+                        i += 1;
+                        raw_args.get(i).map(String::as_str).unwrap_or("")
+                    } else {
+                        &arg["/select,".len()..]
+                    };
+                    let cleaned = clean_windows_path_arg(target_raw);
+                    if !cleaned.is_empty() {
+                        let p = PathBuf::from(&cleaned);
+                        if p.is_dir() {
+                            opts.dir = Some(p);
+                        } else {
+                            if let Some(parent) = p.parent() {
+                                if !parent.as_os_str().is_empty() {
+                                    opts.dir = Some(parent.to_path_buf());
+                                }
+                            }
+                            opts.select_file = Some(p);
+                        }
+                    }
+                }
+                _ if lower.starts_with("::") || lower.starts_with("shell:") => {
+                    if is_recycle_bin_shell_target(&lower) {
+                        opts.open_recycle_bin = true;
+                    } else if is_this_pc_or_home_shell_target(&lower) {
+                        // Open VeloFM natively (home/first drive)
+                    } else {
+                        // Control Panel, Network, Printers, etc. -> delegate safely to explorer.exe
+                        opts.explorer_fallback_args = raw_args;
+                        break;
+                    }
+                }
+                _ if lower.starts_with("/root,") || lower == "/n" || lower == "/e" => {
+                    opts.explorer_fallback_args = raw_args;
+                    break;
+                }
                 _ => {
-                    if !arg.starts_with('-') && opts.dir.is_none() {
-                        let candidate = PathBuf::from(&arg);
-                        if candidate.exists() {
+                    if !arg.starts_with('-') && !arg.starts_with('/') && opts.dir.is_none() {
+                        let cleaned = clean_windows_path_arg(arg);
+                        let candidate = PathBuf::from(&cleaned);
+                        if candidate.is_dir() {
                             opts.dir = Some(candidate);
+                        } else if candidate.exists() {
+                            if let Some(parent) = candidate.parent() {
+                                if !parent.as_os_str().is_empty() {
+                                    opts.dir = Some(parent.to_path_buf());
+                                }
+                            }
+                            opts.select_file = Some(candidate);
                         }
                     }
                 }
             }
+            i += 1;
         }
         opts
     }
@@ -637,5 +727,33 @@ mod tests {
         assert!(opts.preview);
         assert_eq!(opts.open_tool, Some(ActiveTool::Treemap));
         assert_eq!(opts.screenshot, Some(PathBuf::from("out.png")));
+    }
+
+    #[test]
+    fn cli_options_parses_windows_shell_and_select_args() {
+        let sel = CliOptions::parse_from(["/select,\"C:\\Windows\\notepad.exe\""]);
+        assert_eq!(sel.dir, Some(PathBuf::from("C:\\Windows")));
+        assert_eq!(sel.select_file, Some(PathBuf::from("C:\\Windows\\notepad.exe")));
+        assert!(sel.explorer_fallback_args.is_empty());
+
+        let ctrl = CliOptions::parse_from(["::{26EE0668-A00A-44D7-9371-BEB064C98683}"]);
+        assert_eq!(
+            ctrl.explorer_fallback_args,
+            vec!["::{26EE0668-A00A-44D7-9371-BEB064C98683}"]
+        );
+
+        let this_pc = CliOptions::parse_from(["::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"]);
+        assert!(this_pc.explorer_fallback_args.is_empty());
+        assert!(!this_pc.open_recycle_bin);
+
+        let recycle = CliOptions::parse_from(["::{645FF040-5081-101B-9F08-00AA002F954E}"]);
+        assert!(recycle.open_recycle_bin);
+        assert!(recycle.explorer_fallback_args.is_empty());
+
+        let inst = CliOptions::parse_from(["--install-default"]);
+        assert!(inst.install_default);
+
+        let drive_fix = CliOptions::parse_from(["C:\""]);
+        assert_eq!(drive_fix.dir, Some(PathBuf::from("C:\\")));
     }
 }
