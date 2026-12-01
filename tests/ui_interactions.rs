@@ -301,3 +301,213 @@ fn confirm_delete_modal_accepts_enter_key() {
         "Expected ConfirmDelete {{ permanent: true }} on Enter, got {actions:?}"
     );
 }
+
+#[test]
+fn terminal_drawer_never_overflows_at_min_or_narrow_sizes() {
+    use velofm::ui::terminal_drawer::render_terminal_drawer;
+    use velofm::ui::TerminalDrawerState;
+
+    let palette = ThemePalette::from_theme(ThemeKind::ObsidianDark);
+    let long_cwd = PathBuf::from(
+        r"C:\Users\Gaming\Documents\GitHub\very-long-project-folder-name\sub\nested",
+    );
+    let tags = HashMap::new();
+    let snap = UiContextSnapshot {
+        lang: Language::Tr,
+        theme: ThemeKind::ObsidianDark,
+        density: UiDensity::Default,
+        palette: &palette,
+        dual_pane: false,
+        show_preview: false,
+        show_hidden: false,
+        show_extensions: true,
+        active_pane: 0,
+        transfers: &[],
+        preview: None,
+        tags: &tags,
+    };
+
+    for (vw, vh, min_h, def_h) in [(860.0_f32, 600.0_f32, 200.0_f32, 200.0_f32), (1400.0, 800.0, 200.0, 280.0)] {
+        let ctx = egui::Context::default();
+        let mut state = TerminalDrawerState {
+            open: true,
+            height: def_h,
+            log: (1..=20)
+                .map(|i| (format!("echo line-{i}"), format!("output line {i}"), false))
+                .collect(),
+            ..Default::default()
+        };
+
+        let run_frame = |events: Vec<Event>, t: f64, st: &mut TerminalDrawerState| -> (Vec<UiAction>, Rect) {
+            let mut acts = Vec::new();
+            let mut rect = Rect::NOTHING;
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(vw, vh))),
+                time: Some(t),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                let frame = egui::Frame::side_top_panel(&ctx.style())
+                    .fill(palette.bg_secondary)
+                    .inner_margin(egui::Margin::symmetric(10, 8));
+                let resp = egui::TopBottomPanel::bottom("velofm_terminal_drawer_test")
+                    .frame(frame)
+                    .resizable(true)
+                    .default_height(def_h)
+                    .min_height(min_h)
+                    .max_height((vh * 0.65).max(320.0))
+                    .show(ctx, |ui| {
+                        acts = render_terminal_drawer(ui, &long_cwd, st, &snap);
+                    });
+                rect = resp.response.rect;
+            });
+            (acts, rect)
+        };
+
+        // Warmup layout
+        let (_, panel_rect) = run_frame(vec![], 0.1, &mut state);
+        assert!(
+            panel_rect.height() >= min_h - 1.0 && panel_rect.height() <= (vh * 0.65).max(320.0),
+            "Panel height {} out of bounds for viewport {vw}x{vh}",
+            panel_rect.height()
+        );
+        assert!(
+            panel_rect.max.x <= vw + 1.0 && panel_rect.max.y <= vh + 1.0,
+            "Panel rect {:?} overflowed viewport {vw}x{vh}",
+            panel_rect
+        );
+
+        // Click inside bottom input bar (must be inside panel_rect and focus TextEdit)
+        let input_click = Pos2::new(panel_rect.center().x, panel_rect.max.y - 24.0);
+        let click_events = vec![
+            Event::PointerMoved(input_click),
+            Event::PointerButton {
+                pos: input_click,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            Event::PointerButton {
+                pos: input_click,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ];
+        let _ = run_frame(click_events, 0.2, &mut state);
+
+        // Type "dir" and click the pinned right Run button
+        state.input = "dir".to_string();
+        let run_btn_pos = Pos2::new(panel_rect.max.x - 42.0, panel_rect.max.y - 24.0);
+        let run_events = vec![
+            Event::PointerMoved(run_btn_pos),
+            Event::PointerButton {
+                pos: run_btn_pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            Event::PointerButton {
+                pos: run_btn_pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ];
+        let (acts, _) = run_frame(run_events, 0.3, &mut state);
+        assert!(
+            acts.iter().any(|a| matches!(a, UiAction::RunTerminalCommand(c) if c == "dir")),
+            "Expected Run button inside panel bounds {panel_rect:?} to trigger dir at {vw}x{vh}, got {acts:?}"
+        );
+    }
+}
+
+#[test]
+fn terminal_drawer_submits_on_enter_and_supports_history() {
+    use velofm::ui::terminal_drawer::render_terminal_drawer;
+    use velofm::ui::TerminalDrawerState;
+
+    let palette = ThemePalette::from_theme(ThemeKind::ObsidianDark);
+    let ctx = egui::Context::default();
+    let cwd = PathBuf::from(r"C:\Users\Gaming\Downloads");
+    let tags = HashMap::new();
+    let snap = UiContextSnapshot {
+        lang: Language::Tr,
+        theme: ThemeKind::ObsidianDark,
+        density: UiDensity::Default,
+        palette: &palette,
+        dual_pane: false,
+        show_preview: false,
+        show_hidden: false,
+        show_extensions: true,
+        active_pane: 0,
+        transfers: &[],
+        preview: None,
+        tags: &tags,
+    };
+
+    let mut state = TerminalDrawerState {
+        open: true,
+        focus_input: true,
+        ..Default::default()
+    };
+
+    let run = |events: Vec<Event>, t: f64, st: &mut TerminalDrawerState| -> Vec<UiAction> {
+        let mut acts = Vec::new();
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, 700.0))),
+            time: Some(t),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::TopBottomPanel::bottom("velofm_terminal_drawer_enter_test")
+                .default_height(280.0)
+                .show(ctx, |ui| {
+                    acts = render_terminal_drawer(ui, &cwd, st, &snap);
+                });
+        });
+        acts
+    };
+
+    // Frame 1: consumes focus_input and focuses velofm_terminal_input
+    let _ = run(vec![], 0.1, &mut state);
+    assert!(!state.focus_input, "focus_input flag should be consumed");
+
+    // Frame 2: enter text and press Enter
+    let acts = run(
+        vec![
+            Event::Text("git status".to_string()),
+            Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        0.2,
+        &mut state,
+    );
+    assert!(
+        acts.iter().any(|a| matches!(a, UiAction::RunTerminalCommand(c) if c == "git status")),
+        "Expected Enter key to submit 'git status', got {acts:?}"
+    );
+    assert!(state.input.is_empty(), "Input should clear after submit");
+
+    // Simulate app.rs recording history and test ArrowUp recall
+    state.history.push("git status".to_string());
+    let _ = run(
+        vec![Event::Key {
+            key: egui::Key::ArrowUp,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+        0.3,
+        &mut state,
+    );
+    assert_eq!(state.input, "git status");
+}

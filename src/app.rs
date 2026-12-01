@@ -167,10 +167,7 @@ impl VeloApp {
             preview: None,
             tools,
             modal,
-            terminal: TerminalDrawerState {
-                height: 180.0,
-                ..Default::default()
-            },
+            terminal: TerminalDrawerState::default(),
             status_message: None,
             next_id,
             latest_preview_req: 0,
@@ -678,7 +675,14 @@ impl VeloApp {
                     ..
                 } => {
                     self.terminal.log.push((command, output, is_error));
+                    if self.terminal.log.len() > 200 {
+                        let excess = self.terminal.log.len() - 200;
+                        self.terminal.log.drain(..excess);
+                    }
                     self.terminal.running = false;
+                    if self.terminal.open {
+                        self.terminal.focus_input = true;
+                    }
                 }
                 WorkerEvent::Error { context, message } => {
                     self.status_message = Some(format!("{context}: {message}"));
@@ -946,14 +950,17 @@ impl VeloApp {
                 }
                 UiAction::OpenInTerminal(dir) => {
                     self.terminal.open = true;
-                    let cmd = format!("Set-Location -LiteralPath '{}'", dir.display());
-                    let req_id = self.alloc_id();
-                    self.terminal.running = true;
-                    let _ = self.workers.tx.send(WorkerRequest::RunTerminalCommand {
-                        request_id: req_id,
-                        cwd: dir,
-                        command: cmd,
-                    });
+                    self.terminal.focus_input = true;
+                    let active_cwd = self.active_pane_ref().current_tab().path.clone();
+                    if dir.is_dir() && dir != active_cwd {
+                        let resolved = normalize_win_path(&dir);
+                        self.navigate_pane(self.active_pane, resolved, true);
+                    }
+                }
+                UiAction::OpenExternalTerminal(dir) => {
+                    if let Err(err) = windows_api::open_external_terminal(&dir) {
+                        self.status_message = Some(err);
+                    }
                 }
                 UiAction::OpenInVsCode(path) => {
                     let _ = std::process::Command::new("cmd")
@@ -1779,19 +1786,28 @@ impl VeloApp {
                 }
                 UiAction::ToggleTerminal => {
                     self.terminal.open = !self.terminal.open;
+                    if self.terminal.open {
+                        self.terminal.focus_input = true;
+                    }
                 }
                 UiAction::RunTerminalCommand(command) => {
                     let trimmed = command.trim().to_string();
                     if !trimmed.is_empty() {
-                        let req_id = self.alloc_id();
-                        let cwd = self.active_pane_ref().current_tab().path.clone();
-                        self.terminal.history.push(trimmed.clone());
-                        self.terminal.running = true;
-                        let _ = self.workers.tx.send(WorkerRequest::RunTerminalCommand {
-                            request_id: req_id,
-                            cwd,
-                            command: trimmed,
-                        });
+                        if self.terminal.history.last().map(|s| s.as_str()) != Some(trimmed.as_str()) {
+                            self.terminal.history.push(trimmed.clone());
+                        }
+                        if handle_builtin_terminal_command(self, &trimmed) {
+                            self.terminal.focus_input = true;
+                        } else {
+                            let req_id = self.alloc_id();
+                            let cwd = self.active_pane_ref().current_tab().path.clone();
+                            self.terminal.running = true;
+                            let _ = self.workers.tx.send(WorkerRequest::RunTerminalCommand {
+                                request_id: req_id,
+                                cwd,
+                                command: trimmed,
+                            });
+                        }
                     }
                 }
                 UiAction::ClearTerminal => {
@@ -2638,6 +2654,12 @@ impl VeloApp {
                             pane_id,
                             text: String::new(),
                         });
+                    } else if self.terminal.open {
+                        if !self.terminal.input.is_empty() {
+                            self.terminal.input.clear();
+                        } else {
+                            actions.push(UiAction::ToggleTerminal);
+                        }
                     } else if !self.pane_ref(pane_id).current_tab().selected.is_empty() {
                         actions.push(UiAction::ClearSelection(pane_id));
                     }
@@ -2724,6 +2746,10 @@ impl eframe::App for VeloApp {
                 actions.extend(toolbar::render_toolbar(ui, pane_ref, &snap));
             });
 
+        {
+            shared_state(ctx).lock().unwrap().terminal_open = self.terminal.open;
+        }
+
         egui::TopBottomPanel::bottom("velofm_status_bar")
             .exact_height(28.0)
             .show(ctx, |ui| {
@@ -2759,9 +2785,30 @@ impl eframe::App for VeloApp {
 
         if self.terminal.open {
             let cwd = self.active_pane_ref().current_tab().path.clone();
-            egui::TopBottomPanel::bottom("velofm_terminal_drawer")
+            let vh = ctx.screen_rect().height().max(500.0);
+            let max_h = (vh * 0.65).max(320.0);
+            let (panel_id, default_h, min_h) = if self.terminal.expanded {
+                (
+                    "velofm_terminal_drawer_expanded",
+                    (vh * 0.46).clamp(340.0, max_h),
+                    240.0,
+                )
+            } else {
+                (
+                    "velofm_terminal_drawer",
+                    self.terminal.height.clamp(240.0, max_h),
+                    200.0,
+                )
+            };
+            let panel_frame = egui::Frame::side_top_panel(&ctx.style())
+                .fill(self.palette.bg_secondary)
+                .inner_margin(egui::Margin::symmetric(10, 8));
+            egui::TopBottomPanel::bottom(panel_id)
+                .frame(panel_frame)
                 .resizable(true)
-                .default_height(self.terminal.height)
+                .default_height(default_h)
+                .min_height(min_h)
+                .max_height(max_h)
                 .show(ctx, |ui| {
                     actions.extend(terminal_drawer::render_terminal_drawer(
                         ui,
@@ -3003,6 +3050,90 @@ fn normalize_win_path(path: &Path) -> PathBuf {
         }
         Err(_) => path.to_path_buf(),
     }
+}
+
+/// Handles instant built-in shell commands (`clear`/`cls`, `exit`/`quit`, and single `cd`/`sl`/`set-location`)
+/// so the Quick PowerShell drawer stays synchronized with the active file pane without spawning a child shell.
+fn handle_builtin_terminal_command(app: &mut VeloApp, trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "clear" | "cls") {
+        app.terminal.log.clear();
+        return true;
+    }
+    if matches!(lower.as_str(), "exit" | "quit") {
+        app.terminal.open = false;
+        return true;
+    }
+
+    // Only intercept standalone directory-change commands; leave pipelines/chains to PowerShell.
+    if trimmed.contains([';', '|', '&']) {
+        return false;
+    }
+
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let verb = parts.next().unwrap_or_default().to_ascii_lowercase();
+    if !matches!(verb.as_str(), "cd" | "sl" | "set-location") {
+        return false;
+    }
+
+    let Some(raw_arg) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+        let cwd = app.active_pane_ref().current_tab().path.clone();
+        app.terminal
+            .log
+            .push((trimmed.to_string(), cwd.display().to_string(), false));
+        return true;
+    };
+
+    let unquoted = raw_arg
+        .trim_matches(|c| c == '"' || c == '\'')
+        .trim();
+    if unquoted.is_empty() {
+        return false;
+    }
+
+    let cwd = app.active_pane_ref().current_tab().path.clone();
+    let candidate = if unquoted == "~" || unquoted.starts_with("~/") || unquoted.starts_with(r"~\") {
+        if let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+            let tail = unquoted
+                .trim_start_matches('~')
+                .trim_start_matches(['/', '\\']);
+            if tail.is_empty() {
+                home
+            } else {
+                home.join(tail)
+            }
+        } else {
+            cwd.join(unquoted)
+        }
+    } else {
+        let p = PathBuf::from(unquoted);
+        if p.is_absolute() {
+            p
+        } else {
+            cwd.join(p)
+        }
+    };
+
+    if candidate.is_dir() {
+        let resolved = normalize_win_path(&candidate);
+        app.navigate_pane(app.active_pane, resolved.clone(), true);
+        app.terminal.log.push((
+            trimmed.to_string(),
+            format!("→ {}", resolved.display()),
+            false,
+        ));
+    } else {
+        let msg = match app.config.language {
+            crate::model::Language::Tr => {
+                format!("Klasör bulunamadı: {}", candidate.display())
+            }
+            crate::model::Language::En => {
+                format!("Directory not found: {}", candidate.display())
+            }
+        };
+        app.terminal.log.push((trimmed.to_string(), msg, true));
+    }
+    true
 }
 
 fn selected_paths_for(pane: &PaneState) -> Vec<PathBuf> {

@@ -14,7 +14,7 @@ pub fn render_status_bar(
     let lang = snap.lang;
     let tab = active_pane.current_tab();
 
-    let (scan_ms, show_transfer_popup, shelf_count, shelf_open, clip_count, clip_is_cut) = {
+    let (scan_ms, show_transfer_popup, shelf_count, shelf_open, terminal_open, clip_count, clip_is_cut) = {
         let shared = shared_state(ui.ctx());
         let g = shared.lock().unwrap();
         let ms = g.scan_latency_ms.get(active_pane.id).copied().flatten();
@@ -23,6 +23,7 @@ pub fn render_status_bar(
             g.show_transfer_popup,
             g.shelf_items.len(),
             g.shelf_open,
+            g.terminal_open,
             g.clipboard_count,
             g.clipboard_is_cut,
         )
@@ -127,10 +128,17 @@ pub fn render_status_bar(
             let term_pill = egui::Button::new(
                 RichText::new(format!(">_ {}", tr(lang, "terminal.title")))
                     .small()
-                    .color(p.text_primary),
+                    .color(if terminal_open { p.accent } else { p.text_primary }),
             )
-            .fill(p.bg_elevated)
-            .stroke(Stroke::new(1.0_f32, p.border))
+            .fill(if terminal_open {
+                p.bg_selected
+            } else {
+                p.bg_elevated
+            })
+            .stroke(Stroke::new(
+                1.0_f32,
+                if terminal_open { p.accent } else { p.border },
+            ))
             .corner_radius(CornerRadius::same(10));
             if ui.add(term_pill).on_hover_text("Ctrl+`").clicked() {
                 actions.push(UiAction::ToggleTerminal);

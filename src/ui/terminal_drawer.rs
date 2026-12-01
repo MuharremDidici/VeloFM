@@ -1,6 +1,9 @@
 use crate::model::{tr, Language};
 use crate::ui::{TerminalDrawerState, UiAction, UiContextSnapshot};
-use egui::{Align, CornerRadius, Id, Key, Margin, RichText, ScrollArea, Stroke};
+use egui::{
+    Align, Color32, CornerRadius, FontId, Id, Key, Layout, Rect, RichText, ScrollArea, Stroke,
+    UiBuilder,
+};
 use std::path::Path;
 
 fn l10n(lang: Language, en: &'static str, tr_text: &'static str) -> &'static str {
@@ -10,7 +13,31 @@ fn l10n(lang: Language, en: &'static str, tr_text: &'static str) -> &'static str
     }
 }
 
-/// Renders the collapsible Quick PowerShell bottom drawer.
+/// Truncates a long path string from the left so the trailing directory segments remain readable.
+fn elide_left(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars || max_chars < 4 {
+        return text.to_string();
+    }
+    let skip = count - (max_chars - 1);
+    let tail: String = text.chars().skip(skip).collect();
+    format!("…{tail}")
+}
+
+/// Shortens a folder name from the right when used inside the compact prompt badge.
+fn elide_right(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars || max_chars < 4 {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(max_chars - 1).collect();
+    format!("{head}…")
+}
+
+/// Renders the collapsible Quick PowerShell bottom drawer in a non-overlapping 3-band layout:
+/// 1) Single-line header bar (fixed 28 px, right controls never pushed off-screen)
+/// 2) Scrollable console log viewport (stretches to fill middle space)
+/// 3) Pinned command input bar (fixed 38 px, never overflows or clips)
 pub fn render_terminal_drawer(
     ui: &mut egui::Ui,
     cwd: &Path,
@@ -20,206 +47,528 @@ pub fn render_terminal_drawer(
     let mut actions = Vec::new();
     let palette = snap.palette;
     let lang = snap.lang;
-    let mono_size = snap.density.mono_font_size();
+    let mono_size = snap.density.mono_font_size().max(13.0);
+    let is_dark = snap.theme.is_dark();
+
+    let console_bg = if is_dark {
+        Color32::from_rgb(10, 13, 18)
+    } else {
+        Color32::from_rgb(244, 246, 250)
+    };
+    let chip_bg = if is_dark {
+        Color32::from_rgb(24, 29, 38)
+    } else {
+        palette.bg_elevated
+    };
 
     let cursor_id = Id::new("velofm_terminal_history_cursor");
     let mut hist_cursor = ui.ctx().data(|d| d.get_temp::<Option<usize>>(cursor_id)).flatten();
 
-    ui.vertical(|ui| {
-        // Header Bar: Title, CWD badge, Preset chips, Copy/Clear/Close
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(tr(lang, "terminal.title"))
-                    .strong()
-                    .color(palette.accent),
-            );
+    let full_rect = ui.available_rect_before_wrap();
+    const HEADER_H: f32 = 28.0;
+    const GAP: f32 = 6.0;
+    const INPUT_H: f32 = 38.0;
 
-            egui::Frame::new()
-                .fill(palette.bg_secondary)
-                .stroke(Stroke::new(1.0_f32, palette.border))
-                .corner_radius(CornerRadius::same(4))
-                .inner_margin(Margin::symmetric(6, 2))
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(format!("PS {}", cwd.display()))
-                            .small()
-                            .monospace()
-                            .color(palette.text_secondary),
-                    );
-                });
+    let header_rect = Rect::from_min_max(
+        full_rect.min,
+        egui::pos2(full_rect.max.x, (full_rect.min.y + HEADER_H).min(full_rect.max.y)),
+    );
+    let input_top = (full_rect.max.y - INPUT_H).max(header_rect.max.y + GAP);
+    let input_rect = Rect::from_min_max(
+        egui::pos2(full_rect.min.x, input_top),
+        egui::pos2(full_rect.max.x, full_rect.max.y.max(input_top)),
+    );
+    let log_top = (header_rect.max.y + GAP).min(input_rect.min.y);
+    let log_bottom = (input_rect.min.y - GAP).max(log_top);
+    let log_rect = Rect::from_min_max(
+        egui::pos2(full_rect.min.x, log_top),
+        egui::pos2(full_rect.max.x, log_bottom),
+    );
 
-            ui.separator();
+    // Reserve full band bounds upfront so child UIs never alter outer panel sizing.
+    ui.advance_cursor_after_rect(full_rect);
 
-            for preset in ["git status", "dir", "cargo check"] {
-                if ui
-                    .small_button(RichText::new(preset).monospace())
-                    .clicked()
-                    && !state.running
-                {
-                    push_history(&mut state.history, preset);
-                    actions.push(UiAction::RunTerminalCommand(preset.to_string()));
-                    hist_cursor = None;
-                }
+    // =========================================================================
+    // Band 1: Single-line Header Bar
+    // =========================================================================
+    ui.allocate_new_ui(
+        UiBuilder::new()
+            .max_rect(header_rect)
+            .layout(Layout::right_to_left(Align::Center)),
+        |ui| {
+            ui.set_clip_rect(header_rect.intersect(ui.clip_rect()));
+            ui.spacing_mut().item_spacing.x = 6.0;
+
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("✕").color(palette.text_secondary))
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::new(1.0_f32, palette.border))
+                        .corner_radius(CornerRadius::same(4))
+                        .min_size(egui::vec2(24.0, 22.0)),
+                )
+                .on_hover_text(format!("{} (Ctrl+` / Esc)", tr(lang, "modal.close")))
+                .clicked()
+            {
+                actions.push(UiAction::ToggleTerminal);
             }
 
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .small_button("✕")
-                    .on_hover_text(tr(lang, "modal.close"))
-                    .clicked()
-                {
-                    actions.push(UiAction::ToggleTerminal);
-                }
-                if ui.small_button(tr(lang, "terminal.clear")).clicked() {
-                    state.log.clear();
-                    actions.push(UiAction::ClearTerminal);
-                }
-                if ui
-                    .small_button(l10n(lang, "Copy Output", "Çıktıyı Kopyala"))
-                    .clicked()
-                {
-                    let combined = state
-                        .log
-                        .iter()
-                        .map(|(cmd, out, _)| format!("PS> {cmd}\n{out}"))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    ui.ctx().copy_text(combined);
-                }
-                if state.running {
-                    ui.spinner();
-                }
-            });
-        });
+            let expand_icon = if state.expanded { "⬇" } else { "⬆" };
+            let expand_tip = if state.expanded {
+                tr(lang, "terminal.restore")
+            } else {
+                tr(lang, "terminal.expand")
+            };
+            if ui
+                .add(
+                    egui::Button::new(RichText::new(expand_icon).small().color(palette.text_primary))
+                        .fill(chip_bg)
+                        .stroke(Stroke::new(1.0_f32, palette.border))
+                        .corner_radius(CornerRadius::same(4))
+                        .min_size(egui::vec2(26.0, 22.0)),
+                )
+                .on_hover_text(expand_tip)
+                .clicked()
+            {
+                state.expanded = !state.expanded;
+            }
 
-        ui.add_space(4.0);
+            if ui
+                .add_enabled(
+                    !state.log.is_empty(),
+                    egui::Button::new(
+                        RichText::new(tr(lang, "terminal.clear"))
+                            .small()
+                            .color(palette.text_primary),
+                    )
+                    .fill(chip_bg)
+                    .stroke(Stroke::new(1.0_f32, palette.border))
+                    .corner_radius(CornerRadius::same(4)),
+                )
+                .on_hover_text("Ctrl+L")
+                .clicked()
+            {
+                state.log.clear();
+                actions.push(UiAction::ClearTerminal);
+            }
 
-        // Scrollable output log
-        let log_height = (ui.available_height() - 34.0).max(70.0);
-        egui::Frame::new()
-            .fill(palette.bg_primary)
-            .stroke(Stroke::new(1.0_f32, palette.border))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(Margin::same(6))
-            .show(ui, |ui| {
-                ScrollArea::vertical()
-                    .id_salt("velofm_terminal_log_scroll")
-                    .max_height(log_height)
-                    .auto_shrink([false, false])
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        if state.log.is_empty() {
-                            ui.label(
-                                RichText::new(l10n(
-                                    lang,
-                                    "Ready. Enter a PowerShell command below or click a preset chip.",
-                                    "Hazır. Aşağıya bir PowerShell komutu yazın veya hazır kısayollara tıklayın.",
-                                ))
-                                .small()
-                                .monospace()
-                                .color(palette.text_muted),
-                            );
+            if ui
+                .add_enabled(
+                    !state.log.is_empty(),
+                    egui::Button::new(
+                        RichText::new(tr(lang, "terminal.copy"))
+                            .small()
+                            .color(palette.text_primary),
+                    )
+                    .fill(chip_bg)
+                    .stroke(Stroke::new(1.0_f32, palette.border))
+                    .corner_radius(CornerRadius::same(4)),
+                )
+                .on_hover_text(l10n(lang, "Copy terminal output", "Terminal çıktısını kopyala"))
+                .clicked()
+            {
+                let combined = state
+                    .log
+                    .iter()
+                    .map(|(cmd, out, _)| {
+                        if out.trim().is_empty() {
+                            format!("PS> {cmd}")
                         } else {
-                            for (cmd, output, is_err) in &state.log {
-                                ui.label(
-                                    RichText::new(format!("PS> {cmd}"))
+                            format!("PS> {cmd}\n{}", out.trim_end())
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                ui.ctx().copy_text(combined);
+            }
+
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(format!("↗ {}", tr(lang, "terminal.external")))
+                            .small()
+                            .color(palette.text_primary),
+                    )
+                    .fill(chip_bg)
+                    .stroke(Stroke::new(1.0_f32, palette.border))
+                    .corner_radius(CornerRadius::same(4)),
+                )
+                .on_hover_text(l10n(
+                    lang,
+                    "Open folder in Windows Terminal / PowerShell window",
+                    "Klasörü Windows Terminal / PowerShell penceresinde aç",
+                ))
+                .clicked()
+            {
+                actions.push(UiAction::OpenExternalTerminal(cwd.to_path_buf()));
+            }
+
+            if state.running {
+                ui.label(
+                    RichText::new(tr(lang, "terminal.running"))
+                        .small()
+                        .color(palette.accent),
+                );
+                ui.spinner();
+            }
+
+            // Remaining left portion of header bar
+            let left_header_rect = ui.available_rect_before_wrap();
+            if left_header_rect.width() > 40.0 {
+                ui.allocate_new_ui(
+                    UiBuilder::new()
+                        .max_rect(left_header_rect)
+                        .layout(Layout::left_to_right(Align::Center)),
+                    |ui| {
+                        ui.set_clip_rect(left_header_rect.intersect(ui.clip_rect()));
+                        ui.spacing_mut().item_spacing.x = 8.0;
+
+                        ui.label(
+                            RichText::new(format!(">_ {}", tr(lang, "terminal.title")))
+                                .strong()
+                                .color(palette.accent),
+                        );
+
+                        let full_cwd = cwd.display().to_string();
+                        let short_cwd = elide_left(&full_cwd, 36);
+                        let cwd_resp = ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(short_cwd)
+                                        .small()
                                         .monospace()
-                                        .size(mono_size)
-                                        .strong()
-                                        .color(palette.accent),
-                                );
-                                if !output.trim().is_empty() {
-                                    ui.label(
-                                        RichText::new(output.trim_end())
-                                            .monospace()
-                                            .size(mono_size)
-                                            .color(if *is_err {
-                                                palette.error
-                                            } else {
-                                                palette.text_primary
-                                            }),
-                                    );
+                                        .color(palette.text_secondary),
+                                )
+                                .fill(chip_bg)
+                                .stroke(Stroke::new(1.0_f32, palette.border))
+                                .corner_radius(CornerRadius::same(4)),
+                            )
+                            .on_hover_text(format!(
+                                "{full_cwd}\n({})",
+                                l10n(lang, "Click to copy path", "Yolu kopyalamak için tıklayın")
+                            ));
+                        if cwd_resp.clicked() {
+                            ui.ctx().copy_text(full_cwd);
+                        }
+
+                        if ui.available_width() > 95.0 {
+                            ui.separator();
+                            for preset in ["git status", "ls", "pwd"] {
+                                if ui.available_width() < 64.0 {
+                                    break;
                                 }
-                                ui.add_space(4.0);
+                                let chip = egui::Button::new(
+                                    RichText::new(preset)
+                                        .small()
+                                        .monospace()
+                                        .color(palette.text_secondary),
+                                )
+                                .fill(chip_bg)
+                                .stroke(Stroke::new(1.0_f32, palette.border))
+                                .corner_radius(CornerRadius::same(4));
+                                if ui.add_enabled(!state.running, chip).clicked() {
+                                    actions.push(UiAction::RunTerminalCommand(preset.to_string()));
+                                    hist_cursor = None;
+                                }
                             }
                         }
-                    });
-            });
+                    },
+                );
+            }
+        },
+    );
 
-        ui.add_space(4.0);
+    // =========================================================================
+    // Band 2: Console Output Viewport
+    // =========================================================================
+    if log_rect.height() > 8.0 {
+        ui.painter().rect(
+            log_rect,
+            CornerRadius::same(6),
+            console_bg,
+            Stroke::new(1.0_f32, palette.border),
+            egui::StrokeKind::Inside,
+        );
+        let log_inner = log_rect.shrink2(egui::vec2(10.0, 8.0));
+        if log_inner.height() > 4.0 && log_inner.width() > 4.0 {
+            ui.allocate_new_ui(
+                UiBuilder::new()
+                    .max_rect(log_inner)
+                    .layout(Layout::top_down(Align::Min)),
+                |ui| {
+                    ui.set_clip_rect(log_inner.intersect(ui.clip_rect()));
+                    ScrollArea::both()
+                        .id_salt("velofm_terminal_log_scroll")
+                        .auto_shrink([false, false])
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            if state.log.is_empty() {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(l10n(
+                                        lang,
+                                        "Ready. Run PowerShell commands in the active folder.",
+                                        "Hazır. Aktif klasörde PowerShell komutları çalıştırabilirsiniz.",
+                                    ))
+                                    .monospace()
+                                    .size(mono_size)
+                                    .color(palette.text_secondary),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}: {}",
+                                        l10n(lang, "Working directory", "Çalışma dizini"),
+                                        cwd.display()
+                                    ))
+                                    .small()
+                                    .monospace()
+                                    .color(palette.text_muted),
+                                );
+                                ui.label(
+                                    RichText::new(l10n(
+                                        lang,
+                                        "Tips: `cd <dir>` syncs the pane • ↑/↓ history • Ctrl+L clear • Esc close",
+                                        "İpucu: `cd <klasör>` paneli gezdirir • ↑/↓ geçmiş • Ctrl+L temizle • Esc kapat",
+                                    ))
+                                    .small()
+                                    .monospace()
+                                    .color(palette.text_muted),
+                                );
+                            } else {
+                                for (cmd, output, is_err) in &state.log {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        let (badge, badge_col) = if *is_err {
+                                            ("✗", palette.error)
+                                        } else {
+                                            ("✓", palette.success)
+                                        };
+                                        ui.label(
+                                            RichText::new(badge)
+                                                .monospace()
+                                                .size(mono_size)
+                                                .strong()
+                                                .color(badge_col),
+                                        );
+                                        ui.label(
+                                            RichText::new("PS>")
+                                                .monospace()
+                                                .size(mono_size)
+                                                .strong()
+                                                .color(palette.accent),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(cmd)
+                                                    .monospace()
+                                                    .size(mono_size)
+                                                    .strong()
+                                                    .color(palette.text_primary),
+                                            )
+                                            .selectable(true),
+                                        );
+                                    });
 
-        // Input row with Up/Down history recall
-        ui.horizontal(|ui| {
+                                    let trimmed_out = output.trim_end();
+                                    if !trimmed_out.is_empty() {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(trimmed_out)
+                                                    .monospace()
+                                                    .size(mono_size)
+                                                    .color(if *is_err {
+                                                        palette.error
+                                                    } else {
+                                                        palette.text_secondary
+                                                    }),
+                                            )
+                                            .selectable(true),
+                                        );
+                                    }
+                                    ui.add_space(6.0);
+                                }
+                            }
+
+                            if state.running {
+                                ui.label(
+                                    RichText::new(format!("⏳ {}", tr(lang, "terminal.running")))
+                                        .small()
+                                        .monospace()
+                                        .color(palette.accent),
+                                );
+                            }
+                        });
+                },
+            );
+        }
+    }
+
+    // =========================================================================
+    // Band 3: Pinned Command Input Bar (Exact Split — Never Overflows)
+    // =========================================================================
+    let input_id = Id::new("velofm_terminal_input");
+    let has_input_focus = ui.ctx().memory(|m| m.has_focus(input_id));
+    let bar_stroke = if has_input_focus {
+        Stroke::new(1.5_f32, palette.accent)
+    } else {
+        Stroke::new(1.0_f32, palette.border)
+    };
+    ui.painter().rect(
+        input_rect,
+        CornerRadius::same(6),
+        console_bg,
+        bar_stroke,
+        egui::StrokeKind::Inside,
+    );
+
+    let bar_inner = input_rect.shrink2(egui::vec2(8.0, 5.0));
+    let btn_w = 96.0_f32.min((bar_inner.width() * 0.30).max(72.0));
+    let btn_rect = Rect::from_min_max(
+        egui::pos2((bar_inner.max.x - btn_w).max(bar_inner.min.x), bar_inner.min.y),
+        bar_inner.max,
+    );
+    let left_input_rect = Rect::from_min_max(
+        bar_inner.min,
+        egui::pos2((btn_rect.min.x - 8.0).max(bar_inner.min.x + 40.0), bar_inner.max.y),
+    );
+
+    let mut enter_submit = false;
+    ui.allocate_new_ui(
+        UiBuilder::new()
+            .max_rect(left_input_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
+            ui.set_clip_rect(left_input_rect.intersect(ui.clip_rect()));
+            ui.spacing_mut().item_spacing.x = 8.0;
+
+            let folder_label = cwd
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| elide_right(s, 18))
+                .unwrap_or_else(|| elide_right(&cwd.display().to_string(), 18));
+
             ui.label(
-                RichText::new("PS>")
+                RichText::new(format!("PS {folder_label}>"))
                     .monospace()
+                    .size(mono_size)
                     .strong()
                     .color(palette.accent),
-            );
+            )
+            .on_hover_text(cwd.display().to_string());
 
-            let input_id = Id::new("velofm_terminal_input");
-            let input_w = (ui.available_width() - 80.0).max(160.0);
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut state.input)
-                    .id(input_id)
-                    .font(egui::FontId::monospace(mono_size))
-                    .desired_width(input_w)
-                    .hint_text(tr(lang, "terminal.placeholder")),
-            );
+            let edit_w = ui.available_width().max(60.0);
+            let mut te_out = egui::TextEdit::singleline(&mut state.input)
+                .id(input_id)
+                .frame(false)
+                .font(FontId::monospace(mono_size))
+                .desired_width(edit_w)
+                .hint_text(tr(lang, "terminal.placeholder"))
+                .show(ui);
+            let resp = te_out.response.clone();
 
-            if resp.has_focus() && !state.history.is_empty() {
-                let (up, down) = ui.input(|i| {
-                    (i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown))
+            if state.focus_input {
+                resp.request_focus();
+                state.focus_input = false;
+            }
+
+            if resp.has_focus() {
+                let (ctrl_l, up, down) = ui.input(|i| {
+                    (
+                        i.modifiers.ctrl && i.key_pressed(Key::L),
+                        i.key_pressed(Key::ArrowUp),
+                        i.key_pressed(Key::ArrowDown),
+                    )
                 });
-                if up {
-                    let next = match hist_cursor {
-                        None => state.history.len() - 1,
-                        Some(0) => 0,
-                        Some(i) => i - 1,
-                    };
-                    hist_cursor = Some(next);
-                    state.input = state.history[next].clone();
-                } else if down {
-                    match hist_cursor {
-                        Some(i) if i + 1 < state.history.len() => {
-                            let next = i + 1;
-                            hist_cursor = Some(next);
-                            state.input = state.history[next].clone();
+                if ctrl_l {
+                    state.log.clear();
+                    actions.push(UiAction::ClearTerminal);
+                } else if !state.history.is_empty() && (up || down) {
+                    let mut changed = false;
+                    if up {
+                        let next = match hist_cursor {
+                            None => state.history.len() - 1,
+                            Some(0) => 0,
+                            Some(i) => i - 1,
+                        };
+                        hist_cursor = Some(next);
+                        state.input = state.history[next].clone();
+                        changed = true;
+                    } else if down {
+                        match hist_cursor {
+                            Some(i) if i + 1 < state.history.len() => {
+                                let next = i + 1;
+                                hist_cursor = Some(next);
+                                state.input = state.history[next].clone();
+                                changed = true;
+                            }
+                            Some(_) => {
+                                hist_cursor = None;
+                                state.input.clear();
+                                changed = true;
+                            }
+                            None => {}
                         }
-                        Some(_) => {
-                            hist_cursor = None;
-                            state.input.clear();
-                        }
-                        None => {}
+                    }
+                    if changed {
+                        let len = state.input.chars().count();
+                        te_out.state.cursor.set_char_range(Some(
+                            egui::text::CCursorRange::one(egui::text::CCursor::new(len)),
+                        ));
+                        te_out.state.store(ui.ctx(), input_id);
                     }
                 }
             }
 
-            let enter_submit =
-                resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            let run_clicked = ui
-                .add_enabled(!state.running, egui::Button::new(tr(lang, "terminal.run")))
-                .clicked();
+            enter_submit = (resp.has_focus() || resp.lost_focus())
+                && ui.input(|i| i.key_pressed(Key::Enter));
+        },
+    );
 
-            if (enter_submit || run_clicked) && !state.running {
-                let cmd = state.input.trim().to_string();
-                if !cmd.is_empty() {
-                    push_history(&mut state.history, &cmd);
-                    actions.push(UiAction::RunTerminalCommand(cmd));
-                    state.input.clear();
-                    hist_cursor = None;
-                    resp.request_focus();
-                }
-            }
-        });
-    });
+    let mut run_clicked = false;
+    ui.allocate_new_ui(
+        UiBuilder::new()
+            .max_rect(btn_rect)
+            .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
+        |ui| {
+            ui.set_clip_rect(btn_rect.intersect(ui.clip_rect()));
+            let run_btn = egui::Button::new(
+                RichText::new(format!("▶ {}", tr(lang, "terminal.run")))
+                    .small()
+                    .strong()
+                    .color(if state.running {
+                        palette.text_muted
+                    } else {
+                        Color32::WHITE
+                    }),
+            )
+            .fill(if state.running {
+                chip_bg
+            } else {
+                palette.accent
+            })
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(5))
+            .min_size(btn_rect.size());
+            run_clicked = ui.add_enabled(!state.running, run_btn).clicked();
+        },
+    );
+
+    if (enter_submit || run_clicked) && !state.running {
+        let cmd = state.input.trim().to_string();
+        if !cmd.is_empty() {
+            actions.push(UiAction::RunTerminalCommand(cmd));
+            state.input.clear();
+            hist_cursor = None;
+            state.focus_input = true;
+            ui.ctx().memory_mut(|m| m.request_focus(input_id));
+        } else if enter_submit {
+            state.focus_input = true;
+            ui.ctx().memory_mut(|m| m.request_focus(input_id));
+        }
+    }
 
     ui.ctx().data_mut(|d| d.insert_temp(cursor_id, hist_cursor));
     actions
-}
-
-fn push_history(history: &mut Vec<String>, cmd: &str) {
-    if history.last().map(|s| s.as_str()) != Some(cmd) {
-        history.push(cmd.to_string());
-    }
 }

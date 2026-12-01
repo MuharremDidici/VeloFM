@@ -720,6 +720,31 @@ pub fn run_powershell_command(cwd: &Path, command: &str) -> Result<String, Strin
     }
 }
 
+/// Launches an interactive external terminal window (Windows Terminal if installed,
+/// falling back to standard `powershell.exe`) opened at `cwd`.
+pub fn open_external_terminal(cwd: &Path) -> Result<(), String> {
+    let working_dir = if cwd.is_dir() { cwd } else { Path::new(".") };
+    if Command::new("wt.exe")
+        .args(["-d", &working_dir.to_string_lossy()])
+        .spawn()
+        .is_ok()
+    {
+        return Ok(());
+    }
+
+    let escaped = working_dir.to_string_lossy().replace('\'', "''");
+    Command::new("powershell.exe")
+        .args([
+            "-NoExit",
+            "-Command",
+            &format!("Set-Location -LiteralPath '{escaped}'"),
+        ])
+        .current_dir(working_dir)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Failed to open external PowerShell: {e}"))
+}
+
 /// Returns the current VeloFM process resident memory in MiB using `sysinfo`.
 pub fn current_process_memory_mb() -> Option<f64> {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};

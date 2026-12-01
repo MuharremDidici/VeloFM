@@ -245,14 +245,31 @@ pub enum ActiveModal {
 }
 
 /// State of the collapsible Quick PowerShell drawer.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct TerminalDrawerState {
     pub open: bool,
+    pub expanded: bool,
     pub height: f32,
     pub input: String,
     pub history: Vec<String>,
     pub log: Vec<(String, String, bool)>,
     pub running: bool,
+    pub focus_input: bool,
+}
+
+impl Default for TerminalDrawerState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            expanded: false,
+            height: 280.0,
+            input: String::new(),
+            history: Vec::new(),
+            log: Vec::new(),
+            running: false,
+            focus_input: false,
+        }
+    }
 }
 
 /// High-level actions emitted by UI widgets and dispatched by `VeloApp`.
@@ -369,6 +386,7 @@ pub enum UiAction {
     ToggleTerminal,
     RunTerminalCommand(String),
     ClearTerminal,
+    OpenExternalTerminal(PathBuf),
 
     // Extended UI-Core actions
     DeleteWorkspace(String),
@@ -491,6 +509,7 @@ pub struct UiSharedState {
     pub clipboard_is_cut: bool,
     pub shelf_items: Vec<PathBuf>,
     pub shelf_open: bool,
+    pub terminal_open: bool,
     pub typeahead_query: String,
     pub typeahead_pane: Option<usize>,
     pub typeahead_at: Option<Instant>,

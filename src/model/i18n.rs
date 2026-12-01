@@ -247,6 +247,11 @@ fn en(key: &'static str) -> &'static str {
         "terminal.placeholder" => "Enter PowerShell command and press Enter...",
         "terminal.clear" => "Clear",
         "terminal.run" => "Run",
+        "terminal.external" => "External Terminal",
+        "terminal.expand" => "Expand panel",
+        "terminal.restore" => "Restore panel size",
+        "terminal.copy" => "Copy",
+        "terminal.running" => "Running...",
 
         // Status Bar
         "status.items" => "items",
@@ -518,6 +523,11 @@ fn tr_str(key: &'static str) -> &'static str {
         "terminal.placeholder" => "PowerShell komutu yazın ve Enter'a basın...",
         "terminal.clear" => "Temizle",
         "terminal.run" => "Çalıştır",
+        "terminal.external" => "Harici Terminal",
+        "terminal.expand" => "Paneli büyüt",
+        "terminal.restore" => "Normal boyuta dön",
+        "terminal.copy" => "Kopyala",
+        "terminal.running" => "Çalışıyor...",
 
         // Status Bar
         "status.items" => "öğe",
