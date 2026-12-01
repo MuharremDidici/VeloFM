@@ -1,5 +1,5 @@
 use crate::model::config::{Language, ThemeKind};
-use crate::model::entry::{DiffStatus, DriveInfo, FileEntry, GitFileStatus};
+use crate::model::entry::{DiffStatus, DriveInfo, FileAttributes, FileEntry, GitFileStatus};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -471,6 +471,20 @@ pub enum WorkerRequest {
         request_id: u64,
         path: PathBuf,
     },
+    SetFileAttributes {
+        pane_id: usize,
+        path: PathBuf,
+        attributes: FileAttributes,
+    },
+    ComputeDirSize {
+        request_id: u64,
+        path: PathBuf,
+    },
+    ListRecycleBin,
+    RestoreRecycleItems {
+        pane_id: usize,
+        paths: Vec<PathBuf>,
+    },
     RunTerminalCommand {
         request_id: u64,
         cwd: PathBuf,
@@ -524,6 +538,26 @@ pub enum WorkerEvent {
         pane_id: usize,
         message: String,
         undo_action: Option<UndoAction>,
+    },
+    UndoComplete {
+        pane_id: usize,
+        message: String,
+        redo_action: Option<UndoAction>,
+    },
+    RedoComplete {
+        pane_id: usize,
+        message: String,
+        undo_action: Option<UndoAction>,
+    },
+    DirSizeComputed {
+        request_id: u64,
+        path: PathBuf,
+        total_bytes: u64,
+        file_count: usize,
+        dir_count: usize,
+    },
+    RecycleBinLoaded {
+        items: Vec<RecycleItem>,
     },
     SearchHit {
         job_id: u64,

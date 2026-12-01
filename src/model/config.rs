@@ -275,10 +275,12 @@ mod tests {
 
     #[test]
     fn config_roundtrip_toml() {
-        let mut cfg = AppConfig::default();
-        cfg.theme = ThemeKind::CatppuccinMocha;
-        cfg.language = Language::Tr;
-        cfg.density = UiDensity::Compact;
+        let cfg = AppConfig {
+            theme: ThemeKind::CatppuccinMocha,
+            language: Language::Tr,
+            density: UiDensity::Compact,
+            ..Default::default()
+        };
         let raw = toml::to_string_pretty(&cfg).expect("serialize");
         let parsed: AppConfig = toml::from_str(&raw).expect("deserialize");
         assert_eq!(parsed.theme, ThemeKind::CatppuccinMocha);

@@ -13,12 +13,13 @@ pub mod toolbar;
 
 use crate::model::{
     ActiveTool, ArchiveEntry, BatchRenamePreview, BatchRenameRule, ConflictAction, DirDiffItem,
-    DiskNode, DuplicateGroup, FileEntry, FileHashes, Language, PreviewData, SearchHit, SearchQuery,
-    SortColumn, SortDirection, TagColor, ThemeKind, TransferConflict, TransferJob, UiDensity,
-    ViewMode,
+    DiskNode, DuplicateGroup, FileAttributes, FileEntry, FileHashes, Language, PreviewData,
+    RecycleItem, SearchHit, SearchQuery, SortColumn, SortDirection, TagColor, ThemeKind,
+    TransferConflict, TransferJob, UiDensity, ViewMode,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 /// State of an individual browser tab inside a pane.
 #[derive(Debug, Clone)]
@@ -151,6 +152,14 @@ pub enum ActiveModal {
         entry: FileEntry,
         hashes: Option<FileHashes>,
         computing_hashes: bool,
+        dir_stats: Option<(u64, usize, usize)>,
+        computing_dir_size: bool,
+    },
+    RecycleBin {
+        items: Vec<RecycleItem>,
+        selected: HashSet<PathBuf>,
+        filter: String,
+        loading: bool,
     },
     ConfirmDelete {
         paths: Vec<PathBuf>,
@@ -234,7 +243,12 @@ pub enum UiAction {
     // Properties, Preview, Tags, Workspaces
     ShowProperties(PathBuf),
     ComputeHashes(PathBuf),
+    ComputeDirSize(PathBuf),
+    SetFileAttributes { path: PathBuf, attributes: FileAttributes },
+    OpenNativeProperties(PathBuf),
     ToggleQuickLook(Option<PathBuf>),
+    QuickLookNext,
+    QuickLookPrev,
     ToggleDualPane,
     TogglePreview,
     ToggleHidden,
@@ -298,6 +312,23 @@ pub enum UiAction {
     ToggleTerminal,
     RunTerminalCommand(String),
     ClearTerminal,
+
+    // Extended UI-Core actions
+    DeleteWorkspace(String),
+    OpenInTerminal(PathBuf),
+    OpenInVsCode(PathBuf),
+    RevealInExplorer(PathBuf),
+    OpenRecycleBin,
+    RefreshRecycleBin,
+    RestoreRecycleItems(Vec<PathBuf>),
+    EmptyRecycleBin,
+    MoveItems { pane_id: usize, sources: Vec<PathBuf>, dest_dir: PathBuf },
+    CopyItems { pane_id: usize, sources: Vec<PathBuf>, dest_dir: PathBuf },
+    RequestPreview(PathBuf),
+    LoadTreeChildren(PathBuf),
+    NextTab(usize),
+    PrevTab(usize),
+    ReopenClosedTab(usize),
 }
 
 /// Read-only view context passed to UI components.
@@ -314,4 +345,57 @@ pub struct UiContextSnapshot<'a> {
     pub transfers: &'a [TransferJob],
     pub preview: Option<&'a PreviewData>,
     pub tags: &'a HashMap<PathBuf, TagColor>,
+}
+
+/// Inline rename state for `F2` in-place editing with smart stem selection.
+#[derive(Debug, Clone)]
+pub struct InlineRenameState {
+    pub pane_id: usize,
+    pub path: PathBuf,
+    pub text: String,
+    pub select_stem_pending: bool,
+}
+
+/// Inline creation state for quick in-pane new folder / new file entry.
+#[derive(Debug, Clone)]
+pub struct InlineCreateState {
+    pub pane_id: usize,
+    pub parent: PathBuf,
+    pub is_dir: bool,
+    pub text: String,
+    pub focus_pending: bool,
+}
+
+/// Drag-and-drop payload carried when dragging files/folders across views, folders, tabs, or panes.
+#[derive(Debug, Clone)]
+pub struct DragPathsPayload {
+    pub source_pane_id: usize,
+    pub paths: Vec<PathBuf>,
+}
+
+/// Shared UI runtime metadata stored in `egui` context memory so widget signatures remain stable.
+#[derive(Debug, Default)]
+pub struct UiSharedState {
+    pub focus_address_pane: Option<usize>,
+    pub focus_filter_pane: Option<usize>,
+    pub active_tag_filter: Option<TagColor>,
+    pub scan_latency_ms: [Option<f32>; 2],
+    pub tree_expanded: HashSet<PathBuf>,
+    pub tree_children: HashMap<PathBuf, Vec<PathBuf>>,
+    pub tree_loading: HashSet<PathBuf>,
+    pub autocomplete_paths: Vec<PathBuf>,
+    pub inline_rename: Option<InlineRenameState>,
+    pub inline_create: Option<InlineCreateState>,
+    pub sidebar_collapsed: bool,
+    pub show_transfer_popup: bool,
+    pub marquee_start: Option<(usize, egui::Pos2)>,
+    pub marquee_rect: Option<(usize, egui::Rect)>,
+}
+
+pub fn shared_state(ctx: &egui::Context) -> Arc<Mutex<UiSharedState>> {
+    let id = egui::Id::new("velofm_ui_shared_state");
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_insert_with(id, || Arc::new(Mutex::new(UiSharedState::default())))
+            .clone()
+    })
 }
