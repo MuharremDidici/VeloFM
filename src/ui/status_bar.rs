@@ -1,8 +1,13 @@
 use crate::model::{format_bytes, tr, ActiveTool, DriveInfo, TransferState};
+use crate::ui::icons::{
+    paint_copy_icon, paint_cut_icon, paint_diff_icon, paint_pin_icon, paint_terminal_icon,
+    paint_transfer_icon,
+};
+use crate::ui::theme::ThemePalette;
 use crate::ui::{shared_state, PaneState, UiAction, UiContextSnapshot};
-use egui::{Align, Color32, CornerRadius, Frame, Id, Layout, Margin, RichText, Stroke};
+use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
-/// Renders the bottom status bar (item counts, selection summary, free space, git branch, scan latency, transfer pill, terminal toggle).
+/// Renders the bottom status bar (item counts, selection summary, free space, Commander quick actions, and right-side status pills).
 pub fn render_status_bar(
     ui: &mut egui::Ui,
     active_pane: &PaneState,
@@ -29,15 +34,27 @@ pub fn render_status_bar(
         )
     };
 
+    let avail_w = ui.available_width();
+    let compact_pills = avail_w < 980.0;
+    let show_commander_labels = avail_w >= 1140.0;
+    let show_commander_bar = snap.dual_pane && avail_w >= 780.0;
+    let show_free_space = avail_w >= 640.0;
+
     ui.horizontal_centered(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.spacing_mut().item_spacing.x = if compact_pills { 5.0 } else { 8.0 };
 
         // 1. O(1) Cached Item count
         let total = tab.entries.len();
         let shown = tab.filtered_indices.len();
         let dir_count = tab.dir_count;
         let file_count = tab.file_count;
-        let item_summary = if shown == total {
+        let item_summary = if compact_pills {
+            if shown == total {
+                format!("{total} {}", tr(lang, "status.items"))
+            } else {
+                format!("{shown}/{total} {}", tr(lang, "status.items"))
+            }
+        } else if shown == total {
             format!(
                 "{total} {} ({dir_count} {}, {file_count} {})",
                 tr(lang, "status.items"),
@@ -47,7 +64,10 @@ pub fn render_status_bar(
         } else {
             format!("{shown} / {total} {}", tr(lang, "status.items"))
         };
-        ui.label(RichText::new(item_summary).small().color(p.text_secondary));
+        let item_lbl = ui.label(RichText::new(item_summary).small().color(p.text_secondary));
+        if let Some(ms) = scan_ms {
+            item_lbl.on_hover_text(format!("{ms:.1} ms"));
+        }
 
         ui.separator();
 
@@ -56,11 +76,15 @@ pub fn render_status_bar(
         if sel_count > 0 {
             let sel_bytes = tab.selected_bytes;
             let sel_text = if sel_bytes > 0 {
-                format!("{sel_count} {} ({})", tr(lang, "status.selected"), format_bytes(sel_bytes))
+                format!(
+                    "{sel_count} {} ({})",
+                    tr(lang, "status.selected"),
+                    format_bytes(sel_bytes)
+                )
             } else {
                 format!("{sel_count} {}", tr(lang, "status.selected"))
             };
-            ui.label(RichText::new(sel_text).small().strong().color(p.accent));
+            ui.label(RichText::new(sel_text).small().strong().color(p.text_primary));
         } else {
             ui.label(
                 RichText::new(format!("0 {}", tr(lang, "status.selected")))
@@ -73,101 +97,144 @@ pub fn render_status_bar(
         if clip_count > 0 {
             ui.separator();
             let (clip_txt, clip_col) = if clip_is_cut {
-                (format!("✂ {clip_count} {}", tr(lang, "status.cut")), p.warning)
+                (format!("{clip_count} {}", tr(lang, "status.cut")), p.warning)
             } else {
-                (format!("📋 {clip_count} {}", tr(lang, "status.copied")), p.info)
+                (format!("{clip_count} {}", tr(lang, "status.copied")), p.info)
             };
-            ui.label(RichText::new(clip_txt).small().color(clip_col));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let (ir, _) = ui.allocate_exact_size(Vec2::splat(11.0), Sense::hover());
+                if clip_is_cut {
+                    paint_cut_icon(ui.painter(), ir, clip_col);
+                } else {
+                    paint_copy_icon(ui.painter(), ir, clip_col);
+                }
+                ui.label(RichText::new(clip_txt).small().color(clip_col));
+            });
         }
 
         // 3. Active drive free space
-        let cur_str = tab.path.to_string_lossy().to_ascii_lowercase();
-        if let Some(drive) = drives.iter().find(|d| {
-            let dp = d.path.to_string_lossy().to_ascii_lowercase();
-            cur_str.starts_with(&dp)
-        }) {
-            ui.separator();
-            ui.label(
-                RichText::new(format!(
-                    "{} ({}): {}",
-                    tr(lang, "status.free"),
-                    drive.letter,
-                    format_bytes(drive.free_bytes)
-                ))
-                .small()
-                .color(p.text_secondary),
-            );
+        if show_free_space {
+            let cur_str = tab.path.to_string_lossy().to_ascii_lowercase();
+            if let Some(drive) = drives.iter().find(|d| {
+                let dp = d.path.to_string_lossy().to_ascii_lowercase();
+                cur_str.starts_with(&dp)
+            }) {
+                ui.separator();
+                ui.label(
+                    RichText::new(format!(
+                        "{} ({}): {}",
+                        tr(lang, "status.free"),
+                        drive.letter,
+                        format_bytes(drive.free_bytes)
+                    ))
+                    .small()
+                    .color(p.text_secondary),
+                );
+            }
         }
 
-        // 4. Dual-Pane Commander quick buttons
-        if snap.dual_pane {
+        // 4. Dual-Pane Commander quick buttons (collapse gracefully on narrow viewports)
+        if show_commander_bar {
             ui.separator();
+            let copy_lbl = if show_commander_labels {
+                format!("F5 {}", tr(lang, "action.copy_to_other"))
+            } else {
+                "F5".to_string()
+            };
             if ui
-                .small_button(format!("F5 {}", tr(lang, "action.copy_to_other")))
+                .small_button(copy_lbl)
+                .on_hover_text(format!("{} (F5)", tr(lang, "action.copy_to_other")))
                 .clicked()
             {
                 actions.push(UiAction::CopyToOtherPane);
             }
+            let move_lbl = if show_commander_labels {
+                format!("Shift+F6 {}", tr(lang, "action.move_to_other"))
+            } else {
+                "Shift+F6".to_string()
+            };
             if ui
-                .small_button(format!("Shift+F6 {}", tr(lang, "action.move_to_other")))
+                .small_button(move_lbl)
+                .on_hover_text(format!("{} (Shift+F6)", tr(lang, "action.move_to_other")))
                 .clicked()
             {
                 actions.push(UiAction::MoveToOtherPane);
             }
-            if ui
-                .small_button(format!("⇄ {}", tr(lang, "tool.dir_diff")))
+            let diff_text = if show_commander_labels {
+                Some(tr(lang, "tool.dir_diff"))
+            } else {
+                None
+            };
+            if status_pill_button(ui, diff_text, false, p.text_secondary, p, paint_diff_icon)
+                .on_hover_text(format!("{} (Ctrl+D)", tr(lang, "tool.dir_diff")))
                 .clicked()
             {
                 actions.push(UiAction::OpenTool(ActiveTool::DirDiff));
             }
         }
 
-        // Right-aligned pills: Terminal toggle, Shelf toggle, Transfer progress pill, Scan latency, Git branch
+        // 5. Right-aligned pills: Terminal toggle, Shelf toggle, Transfer progress pill, optional Scan latency
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             // Terminal toggle pill
-            let term_pill = egui::Button::new(
-                RichText::new(format!(">_ {}", tr(lang, "terminal.title")))
-                    .small()
-                    .color(if terminal_open { p.accent } else { p.text_primary }),
-            )
-            .fill(if terminal_open {
-                p.bg_selected
+            let term_text = if compact_pills {
+                None
             } else {
-                p.bg_elevated
-            })
-            .stroke(Stroke::new(
-                1.0_f32,
-                if terminal_open { p.accent } else { p.border },
-            ))
-            .corner_radius(CornerRadius::same(10));
-            if ui.add(term_pill).on_hover_text("Ctrl+`").clicked() {
-                actions.push(UiAction::ToggleTerminal);
-            }
-
-            // Staging File Shelf pill
-            let shelf_lbl = if shelf_count > 0 {
-                format!("📌 {} ({shelf_count})", tr(lang, "tool.shelf"))
-            } else {
-                format!("📌 {}", tr(lang, "tool.shelf"))
+                Some(tr(lang, "terminal.title"))
             };
-            let shelf_pill = egui::Button::new(RichText::new(shelf_lbl).small().color(
-                if shelf_open || shelf_count > 0 {
+            if status_pill_button(
+                ui,
+                term_text,
+                terminal_open,
+                if terminal_open {
                     p.accent
                 } else {
                     p.text_secondary
                 },
-            ))
-            .fill(if shelf_open { p.bg_selected } else { p.bg_elevated })
-            .stroke(Stroke::new(
-                1.0_f32,
-                if shelf_open || shelf_count > 0 { p.accent } else { p.border },
-            ))
-            .corner_radius(CornerRadius::same(10));
-            if ui.add(shelf_pill).on_hover_text("Ctrl+B / Ctrl+Shift+B").clicked() {
+                p,
+                paint_terminal_icon,
+            )
+            .on_hover_text(format!("{} (Ctrl+`)", tr(lang, "terminal.title")))
+            .clicked()
+            {
+                actions.push(UiAction::ToggleTerminal);
+            }
+
+            // Staging File Shelf pill
+            let shelf_text_owned;
+            let shelf_text = if compact_pills {
+                if shelf_count > 0 {
+                    shelf_text_owned = format!("{shelf_count}");
+                    Some(shelf_text_owned.as_str())
+                } else {
+                    None
+                }
+            } else if shelf_count > 0 {
+                shelf_text_owned = format!("{} ({shelf_count})", tr(lang, "tool.shelf"));
+                Some(shelf_text_owned.as_str())
+            } else {
+                Some(tr(lang, "tool.shelf"))
+            };
+            let shelf_active = shelf_open || shelf_count > 0;
+            if status_pill_button(
+                ui,
+                shelf_text,
+                shelf_open,
+                if shelf_active {
+                    p.accent
+                } else {
+                    p.text_secondary
+                },
+                p,
+                paint_pin_icon,
+            )
+            .on_hover_text(format!("{} (Ctrl+B / Ctrl+Shift+B)", tr(lang, "tool.shelf")))
+            .clicked()
+            {
                 actions.push(UiAction::ShelfToggle);
             }
 
-            // Active transfer progress pill (clickable)
+            // Single Transfer Queue pill (toggles `velofm_transfer_queue_window` in `modals.rs`)
             let active_job = snap.transfers.iter().find(|j| {
                 matches!(
                     j.state,
@@ -177,7 +244,7 @@ pub fn render_status_bar(
                         | TransferState::Queued
                 )
             });
-            let (pill_label, pill_color) = if let Some(job) = active_job {
+            let (pill_text, pill_icon_col, tooltip) = if let Some(job) = active_job {
                 let pct = if job.bytes_total > 0 {
                     ((job.bytes_done as f64 / job.bytes_total as f64) * 100.0).clamp(0.0, 100.0)
                 } else {
@@ -188,153 +255,139 @@ pub fn render_status_bar(
                     .eta_seconds
                     .map(|s| format!(" • {s}s"))
                     .unwrap_or_default();
-                (
-                    format!("{}: {pct:.0}% ({mb_s:.1} MB/s{eta})", tr(lang, "transfer.queue")),
-                    p.accent,
-                )
+                let full = format!("{}: {pct:.0}% ({mb_s:.1} MB/s{eta})", tr(lang, "transfer.queue"));
+                let text = if compact_pills {
+                    format!("{pct:.0}%")
+                } else {
+                    full.clone()
+                };
+                (Some(text), p.accent, full)
             } else if !snap.transfers.is_empty() {
-                (
-                    format!("{}: {}", tr(lang, "transfer.queue"), snap.transfers.len()),
-                    p.success,
-                )
+                let has_failures = snap
+                    .transfers
+                    .iter()
+                    .any(|j| j.state == TransferState::Failed);
+                let col = if has_failures { p.error } else { p.success };
+                let full = format!("{}: {}", tr(lang, "transfer.queue"), snap.transfers.len());
+                let text = if compact_pills {
+                    format!("{}", snap.transfers.len())
+                } else {
+                    full.clone()
+                };
+                (Some(text), col, full)
             } else {
-                (
-                    format!("{}: {}", tr(lang, "transfer.queue"), tr(lang, "transfer.idle")),
-                    p.text_muted,
-                )
+                // Collapsed compact icon-only pill when transfers are idle
+                let full = format!("{}: {}", tr(lang, "transfer.queue"), tr(lang, "transfer.idle"));
+                (None, p.text_muted, full)
             };
 
-            let tr_btn = egui::Button::new(RichText::new(pill_label).small().color(pill_color))
-                .fill(p.bg_elevated)
-                .stroke(Stroke::new(
-                    1.0_f32,
-                    if active_job.is_some() { p.accent } else { p.border },
-                ))
-                .corner_radius(CornerRadius::same(10));
-            let tr_resp = ui.add(tr_btn);
+            let tr_resp = status_pill_button(
+                ui,
+                pill_text.as_deref(),
+                show_transfer_popup || active_job.is_some(),
+                pill_icon_col,
+                p,
+                paint_transfer_icon,
+            )
+            .on_hover_text(tooltip);
             if tr_resp.clicked() {
                 let shared = shared_state(ui.ctx());
                 let mut g = shared.lock().unwrap();
                 g.show_transfer_popup = !g.show_transfer_popup;
             }
 
-            if show_transfer_popup {
-                let popup_pos = tr_resp.rect.left_top() - egui::vec2(260.0, 210.0);
-                egui::Area::new(Id::new("velofm_transfer_popup"))
-                    .order(egui::Order::Foreground)
-                    .fixed_pos(egui::pos2(popup_pos.x.max(12.0), popup_pos.y.max(48.0)))
-                    .show(ui.ctx(), |ui| {
-                        Frame::popup(ui.style())
-                            .fill(p.bg_elevated)
-                            .stroke(Stroke::new(1.0_f32, p.border))
-                            .inner_margin(Margin::same(10))
-                            .show(ui, |ui| {
-                                ui.set_min_width(340.0);
-                                ui.set_max_height(200.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(tr(lang, "transfer.queue"))
-                                            .strong()
-                                            .color(p.text_primary),
-                                    );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if ui.small_button("×").clicked() {
-                                            let shared = shared_state(ui.ctx());
-                                            shared.lock().unwrap().show_transfer_popup = false;
-                                        }
-                                    });
-                                });
-                                ui.separator();
-                                if snap.transfers.is_empty() {
-                                    ui.label(
-                                        RichText::new(tr(lang, "transfer.idle"))
-                                            .small()
-                                            .color(p.text_muted),
-                                    );
-                                } else {
-                                    egui::ScrollArea::vertical().show(ui, |ui| {
-                                        for job in snap.transfers.iter().rev().take(8) {
-                                            let frac = if job.bytes_total > 0 {
-                                                (job.bytes_done as f32 / job.bytes_total as f32)
-                                                    .clamp(0.0, 1.0)
-                                            } else if job.state == TransferState::Completed {
-                                                1.0
-                                            } else {
-                                                0.0
-                                            };
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "#{} {:?} ({:?})",
-                                                        job.id, job.kind, job.state
-                                                    ))
-                                                    .small()
-                                                    .color(p.text_primary),
-                                                );
-                                                if job.state == TransferState::Running {
-                                                    if ui.small_button(tr(lang, "transfer.pause")).clicked() {
-                                                        actions.push(UiAction::PauseTransfer(job.id));
-                                                    }
-                                                    if ui.small_button(tr(lang, "transfer.cancel")).clicked() {
-                                                        actions.push(UiAction::CancelTransfer(job.id));
-                                                    }
-                                                } else if job.state == TransferState::Paused {
-                                                    if ui.small_button(tr(lang, "transfer.resume")).clicked() {
-                                                        actions.push(UiAction::ResumeTransfer(job.id));
-                                                    }
-                                                    if ui.small_button(tr(lang, "transfer.cancel")).clicked() {
-                                                        actions.push(UiAction::CancelTransfer(job.id));
-                                                    }
-                                                }
-                                            });
-                                            ui.add(egui::ProgressBar::new(frac).show_percentage());
-                                            ui.add_space(4.0);
-                                        }
-                                    });
-                                }
-                            });
-                    });
-            }
-
-            // Scan latency badge
-            if let Some(ms) = scan_ms {
-                Frame::new()
-                    .fill(p.bg_secondary)
-                    .stroke(Stroke::new(1.0_f32, p.border))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(6, 1))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(format!("{ms:.1} ms"))
-                                .small()
-                                .monospace()
-                                .color(p.success),
-                        );
-                    });
-            }
-
-            // Git branch pill
-            if let Some(branch) = &tab.git_branch {
-                Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(
-                        p.accent.r(),
-                        p.accent.g(),
-                        p.accent.b(),
-                        28,
-                    ))
-                    .stroke(Stroke::new(1.0_f32, p.accent))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(6, 1))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(format!("⎇ {branch}"))
-                                .small()
-                                .color(p.accent),
-                        );
-                    });
+            // Optional Scan latency badge (gated on `snap.config.show_status_latency`)
+            if snap.config.show_status_latency {
+                if let Some(ms) = scan_ms {
+                    Frame::new()
+                        .fill(p.bg_elevated)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(6, 1))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!("{ms:.1} ms"))
+                                    .small()
+                                    .monospace()
+                                    .color(p.success),
+                            );
+                        });
+                }
             }
         });
     });
 
     actions
+}
+
+fn status_pill_button(
+    ui: &mut egui::Ui,
+    label: Option<&str>,
+    active: bool,
+    icon_color: Color32,
+    p: &ThemePalette,
+    paint_icon: impl FnOnce(&egui::Painter, Rect, Color32),
+) -> egui::Response {
+    let font_id = egui::TextStyle::Small.resolve(ui.style());
+    let text_w = label
+        .map(|s| {
+            ui.fonts(|f| {
+                f.layout_no_wrap(s.to_owned(), font_id.clone(), p.text_primary)
+                    .size()
+                    .x
+            })
+        })
+        .unwrap_or(0.0);
+
+    let icon_sz = 11.0_f32;
+    let h = 20.0_f32;
+    let w = if label.is_some() {
+        7.0 + icon_sz + 4.0 + text_w + 7.0
+    } else {
+        24.0
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+
+    let fill = if active {
+        p.bg_selected
+    } else if resp.hovered() {
+        p.bg_hover
+    } else {
+        p.bg_elevated
+    };
+    let stroke_col = if active { p.accent } else { p.border };
+    ui.painter().rect_filled(rect, CornerRadius::same(9), fill);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(9),
+        Stroke::new(1.0_f32, stroke_col),
+        egui::StrokeKind::Inside,
+    );
+
+    let icon_rect = if label.is_some() {
+        Rect::from_min_size(
+            Pos2::new(rect.left() + 7.0, rect.center().y - icon_sz * 0.5),
+            Vec2::splat(icon_sz),
+        )
+    } else {
+        Rect::from_center_size(rect.center(), Vec2::splat(icon_sz))
+    };
+    paint_icon(ui.painter(), icon_rect, icon_color);
+
+    if let Some(s) = label {
+        let text_col = if active || resp.hovered() {
+            p.text_primary
+        } else {
+            p.text_secondary
+        };
+        ui.painter().text(
+            Pos2::new(icon_rect.right() + 4.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            s,
+            font_id,
+            text_col,
+        );
+    }
+
+    resp
 }
