@@ -3,12 +3,20 @@ use crate::ui::file_views::render_file_view;
 use crate::ui::icons::{
     icon_button, paint_branch_icon, paint_folder_icon, paint_nav_icon, paint_tag_dot, NavIconKind,
 };
+use crate::ui::theme::with_alpha;
+use crate::ui::widgets::{modern_button_small, modern_text_edit, ButtonVariant};
 use crate::ui::{shared_state, DragPathsPayload, PaneState, UiAction, UiContextSnapshot};
 use egui::{
     Align, Color32, CornerRadius, DragAndDrop, Frame, Id, Key, Layout, Margin, Pos2, Rect,
-    RichText, Sense, Stroke, TextEdit, Vec2,
+    RichText, Sense, Stroke, Vec2,
 };
 use std::path::{Component, Path, PathBuf};
+
+#[derive(Clone, Copy)]
+struct DragTabPayload {
+    pane_id: usize,
+    tab_idx: usize,
+}
 
 /// Returns `true` when `a` and `b` reside on the same Windows drive/UNC root or POSIX root.
 pub fn paths_share_volume(a: &Path, b: &Path) -> bool {
@@ -118,6 +126,7 @@ pub fn render_pane(
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 2.0;
+                                    let mut tab_rects: Vec<(usize, Rect)> = Vec::with_capacity(tab_count);
                                     for idx in 0..tab_count {
                                         let is_tab_active = idx == pane.active_tab;
                                         let tab_title = pane.tabs[idx].title.clone();
@@ -215,8 +224,17 @@ pub fn render_pane(
                                                         );
                                                     })
                                                     .response
-                                                    .interact(Sense::click());
+                                                    .interact(Sense::click_and_drag());
 
+                                                if tab_count > 1 && body_resp.drag_started() {
+                                                    DragAndDrop::set_payload(
+                                                        ui.ctx(),
+                                                        DragTabPayload {
+                                                            pane_id,
+                                                            tab_idx: idx,
+                                                        },
+                                                    );
+                                                }
                                                 if body_resp.clicked() {
                                                     select_tab_clicked = true;
                                                 }
@@ -277,7 +295,7 @@ pub fn render_pane(
                                         }
 
                                         // Flat top-attached active tab: single 2px top accent bar + seamless bottom into bg_primary
-                                        if is_tab_active {
+                                        if is_tab_active && !p.floating_tabs() {
                                             let top_accent = Rect::from_min_max(
                                                 Pos2::new(resp.rect.left() + 4.0, resp.rect.top()),
                                                 Pos2::new(
@@ -404,6 +422,7 @@ pub fn render_pane(
                                         });
 
                                         resp.clone().on_hover_text(tab_path.display().to_string());
+                                        tab_rects.push((idx, resp.rect));
 
                                         // Drop-onto-tab support using DragDropPolicy + volume logic
                                         if let Some(payload) =
@@ -436,6 +455,50 @@ pub fn render_pane(
                                                             dest_dir: tab_path,
                                                         });
                                                     }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    // Tab drag-to-reorder insertion indicator & drop commit
+                                    if let Some(drag_tab) =
+                                        DragAndDrop::payload::<DragTabPayload>(ui.ctx())
+                                    {
+                                        if drag_tab.pane_id == pane_id && tab_rects.len() > 1 {
+                                            if let Some(pos) = ui.ctx().pointer_interact_pos() {
+                                                let mut insert_idx = tab_rects.len();
+                                                let mut bar_x = tab_rects
+                                                    .last()
+                                                    .map(|(_, r)| r.right() + 1.0)
+                                                    .unwrap_or(pos.x);
+                                                let top = tab_rects[0].1.top() + 2.0;
+                                                let bottom = tab_rects[0].1.bottom() - 2.0;
+                                                for (t_idx, r) in &tab_rects {
+                                                    if pos.x < r.center().x {
+                                                        insert_idx = *t_idx;
+                                                        bar_x = r.left() - 1.0;
+                                                        break;
+                                                    }
+                                                }
+                                                ui.painter().line_segment(
+                                                    [Pos2::new(bar_x, top), Pos2::new(bar_x, bottom)],
+                                                    Stroke::new(2.5_f32, p.accent),
+                                                );
+                                                if ui.input(|i| i.pointer.any_released()) {
+                                                    let to_idx = if insert_idx > drag_tab.tab_idx {
+                                                        insert_idx.saturating_sub(1)
+                                                    } else {
+                                                        insert_idx
+                                                    };
+                                                    if to_idx != drag_tab.tab_idx
+                                                        && to_idx < tab_count
+                                                    {
+                                                        actions.push(UiAction::ReorderTab {
+                                                            pane_id,
+                                                            from_idx: drag_tab.tab_idx,
+                                                            to_idx,
+                                                        });
+                                                    }
+                                                    DragAndDrop::clear_payload(ui.ctx());
                                                 }
                                             }
                                         }
@@ -531,52 +594,106 @@ pub fn render_pane(
                 };
                 if let Some(mut ic) = inline_create {
                     let mut close_ic = false;
+                    let trimmed = ic.text.trim();
+                    let has_invalid_chars = trimmed
+                        .chars()
+                        .any(|c| matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+                        || matches!(trimmed, "." | "..");
+                    let can_commit = !trimmed.is_empty() && !has_invalid_chars;
+                    let border_col = if has_invalid_chars { p.error } else { p.accent };
                     Frame::new()
                         .fill(p.bg_elevated)
-                        .stroke(Stroke::new(1.0_f32, p.accent))
-                        .corner_radius(CornerRadius::same(4))
-                        .inner_margin(Margin::symmetric(8, 4))
+                        .stroke(Stroke::new(1.0_f32, border_col))
+                        .corner_radius(CornerRadius::same(p.card_radius().min(6)))
+                        .inner_margin(Margin::symmetric(8, 5))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
                                 let prompt = if ic.is_dir {
                                     tr(lang, "modal.new_folder_prompt")
                                 } else {
                                     tr(lang, "modal.new_file_prompt")
                                 };
                                 ui.label(RichText::new(prompt).strong().color(p.text_primary));
-                                let edit_id = Id::new(("velofm_inline_create", pane_id));
-                                let resp = ui.add(
-                                    TextEdit::singleline(&mut ic.text)
-                                        .id(edit_id)
-                                        .desired_width(220.0),
+                                let resp = modern_text_edit(
+                                    ui,
+                                    &mut ic.text,
+                                    prompt,
+                                    220.0,
+                                    false,
+                                    p,
                                 );
                                 if ic.focus_pending {
                                     resp.request_focus();
+                                    if !ic.is_dir {
+                                        let stem_chars = if let Some(dot) = ic.text.rfind('.') {
+                                            if dot > 0 {
+                                                ic.text[..dot].chars().count()
+                                            } else {
+                                                ic.text.chars().count()
+                                            }
+                                        } else {
+                                            ic.text.chars().count()
+                                        };
+                                        if let Some(mut state) =
+                                            egui::TextEdit::load_state(ui.ctx(), resp.id)
+                                        {
+                                            state.cursor.set_char_range(Some(
+                                                egui::text::CCursorRange::two(
+                                                    egui::text::CCursor::new(0),
+                                                    egui::text::CCursor::new(stem_chars),
+                                                ),
+                                            ));
+                                            state.store(ui.ctx(), resp.id);
+                                        }
+                                    }
                                     ic.focus_pending = false;
                                 }
                                 let enter = ui.input(|i| i.key_pressed(Key::Enter));
                                 let esc = ui.input(|i| i.key_pressed(Key::Escape));
-                                if ui.button(tr(lang, "modal.create")).clicked()
-                                    || (enter && resp.has_focus())
+                                if (modern_button_small(
+                                    ui,
+                                    tr(lang, "modal.create"),
+                                    ButtonVariant::Primary,
+                                    can_commit,
+                                    p,
+                                )
+                                .clicked()
+                                    || (enter && resp.has_focus()))
+                                    && can_commit
                                 {
-                                    let trimmed = ic.text.trim().to_string();
-                                    if !trimmed.is_empty() {
-                                        if ic.is_dir {
-                                            actions.push(UiAction::CreateFolder {
-                                                parent: ic.parent.clone(),
-                                                name: trimmed,
-                                            });
-                                        } else {
-                                            actions.push(UiAction::CreateFile {
-                                                parent: ic.parent.clone(),
-                                                name: trimmed,
-                                            });
-                                        }
+                                    let name = ic.text.trim().to_string();
+                                    if ic.is_dir {
+                                        actions.push(UiAction::CreateFolder {
+                                            parent: ic.parent.clone(),
+                                            name,
+                                        });
+                                    } else {
+                                        actions.push(UiAction::CreateFile {
+                                            parent: ic.parent.clone(),
+                                            name,
+                                        });
                                     }
                                     close_ic = true;
                                 }
-                                if ui.button(tr(lang, "modal.cancel")).clicked() || esc {
+                                if modern_button_small(
+                                    ui,
+                                    tr(lang, "modal.cancel"),
+                                    ButtonVariant::Secondary,
+                                    true,
+                                    p,
+                                )
+                                .clicked()
+                                    || esc
+                                {
                                     close_ic = true;
+                                }
+                                if has_invalid_chars {
+                                    ui.label(
+                                        RichText::new(tr(lang, "rename.invalid_char"))
+                                            .small()
+                                            .color(p.error),
+                                    );
                                 }
                             });
                         });
@@ -749,32 +866,44 @@ pub fn render_pane(
 
     // Drop onto pane background (using DragDropPolicy + volume logic)
     if let Some(payload) = DragAndDrop::payload::<DragPathsPayload>(ui.ctx()) {
-        if payload.source_pane_id != pane_id
-            && frame_resp.response.hovered()
-            && ui.input(|i| i.pointer.any_released())
-            && !actions
-                .iter()
-                .any(|a| matches!(a, UiAction::MoveItems { .. } | UiAction::CopyItems { .. }))
-        {
-            let dest_dir = pane.current_tab().path.clone();
-            let is_copy = resolve_drop_is_copy(
-                ui.ctx(),
-                snap.config.drag_drop_policy,
-                &payload.paths,
-                &dest_dir,
+        if payload.source_pane_id != pane_id && frame_resp.response.hovered() {
+            let drop_r = frame_resp.response.rect;
+            ui.painter().rect_filled(
+                drop_r,
+                CornerRadius::same(p.card_radius()),
+                with_alpha(p.accent, 18),
             );
-            if is_copy {
-                actions.push(UiAction::CopyItems {
-                    pane_id,
-                    sources: payload.paths.clone(),
-                    dest_dir,
-                });
-            } else {
-                actions.push(UiAction::MoveItems {
-                    pane_id,
-                    sources: payload.paths.clone(),
-                    dest_dir,
-                });
+            ui.painter().rect_stroke(
+                drop_r,
+                CornerRadius::same(p.card_radius()),
+                Stroke::new(2.0_f32, p.accent),
+                egui::StrokeKind::Inside,
+            );
+            if ui.input(|i| i.pointer.any_released())
+                && !actions
+                    .iter()
+                    .any(|a| matches!(a, UiAction::MoveItems { .. } | UiAction::CopyItems { .. }))
+            {
+                let dest_dir = pane.current_tab().path.clone();
+                let is_copy = resolve_drop_is_copy(
+                    ui.ctx(),
+                    snap.config.drag_drop_policy,
+                    &payload.paths,
+                    &dest_dir,
+                );
+                if is_copy {
+                    actions.push(UiAction::CopyItems {
+                        pane_id,
+                        sources: payload.paths.clone(),
+                        dest_dir,
+                    });
+                } else {
+                    actions.push(UiAction::MoveItems {
+                        pane_id,
+                        sources: payload.paths.clone(),
+                        dest_dir,
+                    });
+                }
             }
         }
     }

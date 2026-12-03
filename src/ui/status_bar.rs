@@ -1,11 +1,16 @@
-use crate::model::{format_bytes, tr, tr_fmt, ActiveTool, DriveInfo, TransferState, UpdateState};
+use crate::model::{
+    format_bytes, tr, tr_fmt, ActiveTool, DriveInfo, TransferState, UpdateState, ViewMode,
+};
 use crate::ui::icons::{
     paint_copy_icon, paint_cut_icon, paint_diff_icon, paint_nav_icon, paint_pin_icon,
-    paint_terminal_icon, paint_transfer_icon, paint_update_icon, NavIconKind,
+    paint_search_icon, paint_terminal_icon, paint_transfer_icon, paint_update_icon, NavIconKind,
 };
-use crate::ui::theme::ThemePalette;
+use crate::ui::theme::{with_alpha, ThemePalette};
 use crate::ui::{shared_state, PaneState, UiAction, UiContextSnapshot};
-use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use egui::{
+    Align, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, Pos2, Rect, RichText, Sense,
+    Stroke, Vec2,
+};
 
 /// Renders the bottom status bar (item counts, selection summary, free space, Commander quick actions, and right-side status pills).
 pub fn render_status_bar(
@@ -45,10 +50,12 @@ pub fn render_status_bar(
     };
 
     let avail_w = ui.available_width();
-    let compact_pills = avail_w < 980.0;
-    let show_commander_labels = avail_w >= 1140.0;
-    let show_commander_bar = snap.dual_pane && avail_w >= 780.0;
-    let show_free_space = avail_w >= 640.0;
+    let compact_pills = avail_w < 960.0;
+    let show_commander_labels = avail_w >= 1180.0;
+    let show_commander_bar = snap.dual_pane && avail_w >= 860.0;
+    let show_free_space = avail_w >= 620.0;
+    let show_filter_chip = !tab.filter_text.is_empty() && avail_w >= 540.0;
+    let show_grid_zoom = tab.view_mode == ViewMode::Grid && avail_w >= 700.0;
 
     ui.horizontal_centered(|ui| {
         ui.spacing_mut().item_spacing.x = if compact_pills { 5.0 } else { 8.0 };
@@ -121,6 +128,38 @@ pub fn render_status_bar(
                 }
                 ui.label(RichText::new(clip_txt).small().color(clip_col));
             });
+        }
+
+        // 2b. Clickable Active Filter Chip
+        if show_filter_chip {
+            ui.separator();
+            let chip_resp = Frame::new()
+                .fill(with_alpha(p.accent, 28))
+                .stroke(Stroke::new(1.0_f32, with_alpha(p.accent, 110)))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(6, 1))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let (sr, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                        paint_search_icon(ui.painter(), sr, p.accent);
+                        let mut f_lbl = tab.filter_text.clone();
+                        if f_lbl.chars().count() > 14 {
+                            f_lbl = format!("{}…", f_lbl.chars().take(13).collect::<String>());
+                        }
+                        ui.label(RichText::new(format!("{f_lbl} ×")).small().color(p.accent));
+                    });
+                })
+                .response
+                .interact(Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(tr(lang, "action.clear_filter"));
+            if chip_resp.clicked() {
+                actions.push(UiAction::SetFilter {
+                    pane_id: active_pane.id,
+                    text: String::new(),
+                });
+            }
         }
 
         // 3. Active drive free space
@@ -434,17 +473,46 @@ pub fn render_status_bar(
                 }
                 actions.push(UiAction::OpenUpdateModal);
             }
+
+            // Grid Tile Zoom slider when Grid view is active
+            if show_grid_zoom {
+                let mut zoom_val = {
+                    let shared = shared_state(ui.ctx());
+                    let z = shared.lock().unwrap().grid_zoom;
+                    z
+                };
+                ui.add_space(4.0);
+                let slider = ui
+                    .add(
+                        egui::Slider::new(&mut zoom_val, 0.75_f32..=1.60_f32)
+                            .show_value(false)
+                            .trailing_fill(true),
+                    )
+                    .on_hover_text(tr(lang, "status.tile_zoom"));
+                if slider.changed() {
+                    let shared = shared_state(ui.ctx());
+                    shared.lock().unwrap().grid_zoom = zoom_val;
+                }
+                ui.label(
+                    RichText::new(format!("{:.0}%", zoom_val * 100.0))
+                        .small()
+                        .monospace()
+                        .color(p.text_muted),
+                );
+            }
         });
     });
 
-    let bar_rect = ui.max_rect();
-    ui.painter().line_segment(
-        [
-            Pos2::new(bar_rect.left() - 8.0, bar_rect.top() - 1.0),
-            Pos2::new(bar_rect.right() + 8.0, bar_rect.top() - 1.0),
-        ],
-        Stroke::new(1.0_f32, p.border_subtle),
-    );
+    if !p.floating_islands() {
+        let bar_rect = ui.max_rect();
+        ui.painter().line_segment(
+            [
+                Pos2::new(bar_rect.left() - 8.0, bar_rect.top() - 1.0),
+                Pos2::new(bar_rect.right() + 8.0, bar_rect.top() - 1.0),
+            ],
+            Stroke::new(1.0_f32, p.border_subtle),
+        );
+    }
 
     actions
 }
@@ -458,15 +526,11 @@ fn status_pill_button(
     paint_icon: impl FnOnce(&egui::Painter, Rect, Color32),
 ) -> egui::Response {
     let font_id = egui::TextStyle::Small.resolve(ui.style());
-    let text_w = label
-        .map(|s| {
-            ui.fonts(|f| {
-                f.layout_no_wrap(s.to_owned(), font_id.clone(), p.text_primary)
-                    .size()
-                    .x
-            })
-        })
-        .unwrap_or(0.0);
+    let galley = label.map(|s| {
+        ui.painter()
+            .layout_no_wrap(s.to_owned(), font_id, Color32::PLACEHOLDER)
+    });
+    let text_w = galley.as_ref().map_or(0.0, |g| g.size().x);
 
     let icon_sz = 11.0_f32;
     let h = 20.0_f32;
@@ -504,17 +568,15 @@ fn status_pill_button(
     };
     paint_icon(ui.painter(), icon_rect, icon_color);
 
-    if let Some(s) = label {
+    if let Some(g) = galley {
         let text_col = if active || resp.hovered() {
             p.text_primary
         } else {
             p.text_secondary
         };
-        ui.painter().text(
-            Pos2::new(icon_rect.right() + 4.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            s,
-            font_id,
+        ui.painter().galley(
+            Pos2::new(icon_rect.right() + 4.0, rect.center().y - g.size().y * 0.5),
+            g,
             text_col,
         );
     }

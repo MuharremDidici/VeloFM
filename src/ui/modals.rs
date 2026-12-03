@@ -9,14 +9,15 @@ use crate::model::{
 };
 use crate::tools::preview::{available_syntax_themes, is_syntax_assets_ready, warm_syntax_assets};
 use crate::ui::icons::{
-    paint_entry_icon, paint_folder_icon, paint_linux_icon, paint_network_icon,
-    paint_server_icon, paint_settings_icon, paint_trash_icon, paint_update_icon,
+    paint_copy_icon, paint_entry_icon, paint_folder_icon, paint_linux_icon, paint_nav_icon,
+    paint_network_icon, paint_search_icon, paint_server_icon, paint_settings_icon,
+    paint_transfer_icon, paint_trash_icon, paint_update_icon, NavIconKind,
 };
 use crate::ui::theme::ThemePalette;
 use crate::ui::widgets::{
     attribute_toggle_card, full_width_card, modal_footer_bar, modal_hero_header, modern_button,
     modern_button_small, modern_text_edit, segmented_control, tag_pill_chip, toggle_switch,
-    ButtonVariant,
+    toggle_switch_only, ButtonVariant,
 };
 use crate::ui::{
     shared_state, ActiveModal, NetworkHubState, NetworkHubTab, UiAction, UiContextSnapshot,
@@ -97,14 +98,6 @@ fn format_local_datetime(dt: Option<DateTime<Utc>>) -> String {
             .to_string()
     })
     .unwrap_or_else(|| "--".to_string())
-}
-
-fn modal_frame(ctx: &egui::Context, palette: &ThemePalette) -> egui::Frame {
-    egui::Frame::window(&ctx.style())
-        .fill(palette.bg_elevated)
-        .stroke(Stroke::new(1.0_f32, with_alpha(palette.border, 165)))
-        .corner_radius(CornerRadius::same(palette.modal_radius()))
-        .inner_margin(Margin::same(14))
 }
 
 fn modern_modal_frame(ctx: &egui::Context, palette: &ThemePalette) -> egui::Frame {
@@ -434,9 +427,9 @@ fn render_properties_modal(
     let lang = snap.lang;
     let screen = ctx.screen_rect();
     let modal_w = 580.0_f32.min((screen.width() - 32.0).max(400.0));
-    let target_h: f32 = if entry.is_dir() { 555.0 } else { 640.0 };
-    let modal_h = target_h.min((screen.height() - 40.0).max(380.0));
-    let scroll_max_h = (modal_h - 148.0).max(200.0);
+    let target_h: f32 = if entry.is_dir() { 590.0 } else { 680.0 };
+    let modal_h = target_h.min((screen.height() - 32.0).max(380.0));
+    let scroll_max_h = (modal_h - 156.0).max(200.0);
     let mut open = true;
 
     if rename_input.is_empty() && !entry.name.is_empty() {
@@ -538,11 +531,21 @@ fn render_properties_modal(
                                 ui.add_space(3.0);
                                 ui.horizontal(|ui| {
                                     let p = entry.path.display().to_string();
-                                    ui.label(
-                                        RichText::new(&p)
-                                            .small()
-                                            .monospace()
-                                            .color(palette.text_primary),
+                                    let btn_reserve = 112.0;
+                                    ui.allocate_ui(
+                                        Vec2::new((ui.available_width() - btn_reserve).max(120.0), 18.0),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&p)
+                                                        .small()
+                                                        .monospace()
+                                                        .color(palette.text_primary),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(&p);
+                                        },
                                     );
                                     ui.with_layout(
                                         egui::Layout::right_to_left(Align::Center),
@@ -575,23 +578,37 @@ fn render_properties_modal(
                                     );
                                     ui.horizontal(|ui| {
                                         let t = target.display().to_string();
-                                        ui.label(
-                                            RichText::new(&t)
-                                                .small()
-                                                .monospace()
-                                                .color(palette.info),
+                                        ui.allocate_ui(
+                                            Vec2::new((ui.available_width() - 78.0).max(120.0), 18.0),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&t)
+                                                            .small()
+                                                            .monospace()
+                                                            .color(palette.info),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(&t);
+                                            },
                                         );
-                                        if modern_button_small(
-                                            ui,
-                                            tr(lang, "action.copy"),
-                                            ButtonVariant::Ghost,
-                                            true,
-                                            palette,
-                                        )
-                                        .clicked()
-                                        {
-                                            ui.ctx().copy_text(t);
-                                        }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if modern_button_small(
+                                                    ui,
+                                                    tr(lang, "action.copy"),
+                                                    ButtonVariant::Ghost,
+                                                    true,
+                                                    palette,
+                                                )
+                                                .clicked()
+                                                {
+                                                    ui.ctx().copy_text(t);
+                                                }
+                                            },
+                                        );
                                     });
                                 }
                             });
@@ -606,6 +623,7 @@ fn render_properties_modal(
 
                                 tile_frame.show(&mut cols[0], |ui| {
                                     ui.set_width(ui.available_width());
+                                    ui.set_min_height(64.0);
                                     ui.label(
                                         RichText::new(tr(lang, "props.size"))
                                             .small()
@@ -664,6 +682,7 @@ fn render_properties_modal(
 
                                 tile_frame.show(&mut cols[1], |ui| {
                                     ui.set_width(ui.available_width());
+                                    ui.set_min_height(64.0);
                                     ui.label(
                                         RichText::new(tr(lang, "props.created"))
                                             .small()
@@ -680,6 +699,7 @@ fn render_properties_modal(
 
                                 tile_frame.show(&mut cols[2], |ui| {
                                     ui.set_width(ui.available_width());
+                                    ui.set_min_height(64.0);
                                     ui.label(
                                         RichText::new(tr(lang, "props.modified"))
                                             .small()
@@ -977,15 +997,34 @@ fn render_hash_row(
 ) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(format!("{label}:")).strong().small());
-        ui.label(
-            RichText::new(digest)
-                .small()
-                .monospace()
-                .color(palette.text_secondary),
+        ui.allocate_ui(
+            Vec2::new((ui.available_width() - 78.0).max(120.0), 18.0),
+            |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(digest)
+                            .small()
+                            .monospace()
+                            .color(palette.text_secondary),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(digest);
+            },
         );
-        if ui.small_button(tr(lang, "action.copy")).clicked() {
-            ui.ctx().copy_text(digest.to_string());
-        }
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            if modern_button_small(
+                ui,
+                tr(lang, "action.copy"),
+                ButtonVariant::Ghost,
+                true,
+                palette,
+            )
+            .clicked()
+            {
+                ui.ctx().copy_text(digest.to_string());
+            }
+        });
     });
 }
 
@@ -1000,89 +1039,125 @@ fn render_properties_multi_modal(
     let lang = snap.lang;
     let mut open = true;
 
+    let screen = ctx.screen_rect();
+    let modal_w = 520.0_f32.min((screen.width() - 32.0).max(380.0));
+    let modal_h = 440.0_f32.min((screen.height() - 40.0).max(320.0));
+    let scroll_max_h = (modal_h - 240.0).max(130.0);
+
     egui::Window::new(tr(lang, "props.multi_title"))
         .id(Id::new("velofm_modal_properties_multi"))
         .order(egui::Order::Foreground)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-        .resizable(true)
+        .title_bar(false)
+        .resizable(false)
         .collapsible(false)
         .open(&mut open)
-        .default_size(Vec2::new(500.0, 420.0))
-        .frame(modal_frame(ctx, palette))
+        .fixed_size(Vec2::new(modal_w, modal_h))
+        .frame(modern_modal_frame(ctx, palette))
         .show(ctx, |ui| {
-            subcard_frame(palette).show(ui, |ui| {
-                let total_cnt_s = agg.total_count.to_string();
-                let files_s = agg.file_count.to_string();
-                let dirs_s = agg.dir_count.to_string();
+            ui.set_width(modal_w);
+            let total_cnt_s = agg.total_count.to_string();
+            let sub = tr_fmt(lang, "props.selected_count", &[("count", &total_cnt_s)]);
+            modal_hero_header(
+                ui,
+                tr(lang, "props.multi_title"),
+                Some(&sub),
+                |painter, r, col| {
+                    paint_copy_icon(painter, r, col);
+                },
+                |_| {},
+                palette,
+                close_now,
+            );
 
-                ui.label(
-                    RichText::new(tr_fmt(
-                        lang,
-                        "props.selected_count",
-                        &[("count", &total_cnt_s)],
-                    ))
-                    .strong()
-                    .color(palette.accent),
-                );
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(tr_fmt(
-                        lang,
-                        "props.files_dirs_count",
-                        &[("files", &files_s), ("dirs", &dirs_s)],
-                    ))
-                    .color(palette.text_secondary),
-                );
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("{}:", tr(lang, "props.total_size"))).strong());
-                    if agg.computing_size {
-                        ui.spinner();
-                    }
-                    ui.label(format!(
-                        "{} ({} B)",
-                        format_bytes(agg.total_bytes),
-                        agg.total_bytes
-                    ));
-                });
-            });
-
-            ui.add_space(8.0);
-            subcard_frame(palette).show(ui, |ui| {
-                ScrollArea::vertical()
-                    .max_height(210.0)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for path in &agg.paths {
-                            ui.label(
-                                RichText::new(path.display().to_string())
-                                    .small()
-                                    .monospace()
-                                    .color(palette.text_primary),
-                            );
-                        }
+            egui::Frame::new()
+                .inner_margin(Margin::symmetric(18, 12))
+                .show(ui, |ui| {
+                    ui.set_width((modal_w - 36.0).max(200.0));
+                    full_width_card(ui, None, palette, |ui| {
+                        let files_s = agg.file_count.to_string();
+                        let dirs_s = agg.dir_count.to_string();
+                        ui.label(
+                            RichText::new(tr_fmt(
+                                lang,
+                                "props.files_dirs_count",
+                                &[("files", &files_s), ("dirs", &dirs_s)],
+                            ))
+                            .color(palette.text_secondary),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("{}:", tr(lang, "props.total_size"))).strong());
+                            if agg.computing_size {
+                                ui.spinner();
+                            }
+                            ui.label(format!(
+                                "{} ({} B)",
+                                format_bytes(agg.total_bytes),
+                                agg.total_bytes
+                            ));
+                        });
                     });
-            });
 
-            ui.add_space(8.0);
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.button(tr(lang, "action.copy_path")).clicked() {
-                    let joined = agg
-                        .paths
-                        .iter()
-                        .map(|p| p.display().to_string())
-                        .collect::<Vec<_>>()
-                        .join("\r\n");
-                    ui.ctx().copy_text(joined);
-                    actions.push(UiAction::CopyPathText(agg.paths.clone()));
-                }
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button(tr(lang, "modal.close")).clicked() {
+                    ui.add_space(8.0);
+                    full_width_card(ui, None, palette, |ui| {
+                        ScrollArea::vertical()
+                            .max_height(scroll_max_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                for path in &agg.paths {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(path.display().to_string())
+                                                .small()
+                                                .monospace()
+                                                .color(palette.text_primary),
+                                        )
+                                        .truncate(),
+                                    );
+                                }
+                            });
+                    });
+                });
+
+            modal_footer_bar(
+                ui,
+                palette,
+                |ui| {
+                    if modern_button(
+                        ui,
+                        tr(lang, "action.copy_path"),
+                        ButtonVariant::Secondary,
+                        true,
+                        palette,
+                    )
+                    .clicked()
+                    {
+                        let joined = agg
+                            .paths
+                            .iter()
+                            .map(|p| p.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join("\r\n");
+                        ui.ctx().copy_text(joined);
+                        actions.push(UiAction::CopyPathText(agg.paths.clone()));
+                    }
+                },
+                |ui| {
+                    if modern_button(
+                        ui,
+                        tr(lang, "modal.close"),
+                        ButtonVariant::Primary,
+                        true,
+                        palette,
+                    )
+                    .clicked()
+                    {
                         *close_now = true;
                     }
-                });
-            });
+                },
+            );
         });
 
     if !open {
@@ -1337,69 +1412,112 @@ fn render_create_archive_modal(
     let mut open = true;
     let mut submit = false;
 
+    let modal_w = 480.0_f32;
     egui::Window::new(tr(lang, "archive.create_title"))
         .id(Id::new("velofm_modal_create_archive"))
         .order(egui::Order::Foreground)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .title_bar(false)
         .resizable(false)
         .collapsible(false)
         .open(&mut open)
-        .fixed_size(Vec2::new(460.0, 210.0))
-        .frame(modal_frame(ctx, palette))
+        .default_width(modal_w)
+        .frame(modern_modal_frame(ctx, palette))
         .show(ctx, |ui| {
+            ui.set_width(modal_w);
             let cnt_s = sources.len().to_string();
-            subcard_frame(palette).show(ui, |ui| {
-                ui.label(
-                    RichText::new(tr_fmt(lang, "props.selected_count", &[("count", &cnt_s)]))
-                        .strong()
-                        .color(palette.accent),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "{}: {}",
-                        tr(lang, "props.location"),
-                        dest_dir.display()
-                    ))
-                    .small()
-                    .monospace()
-                    .color(palette.text_secondary),
-                );
-            });
-
-            ui.add_space(8.0);
-            ui.label(RichText::new(tr(lang, "archive.filename_prompt")).color(palette.text_primary));
-            ui.add_space(4.0);
-            let focus_init_id = Id::new("velofm_create_archive_focus_init");
-            let resp = ui.add(
-                egui::TextEdit::singleline(filename)
-                    .id(Id::new("velofm_create_archive_input"))
-                    .desired_width(f32::INFINITY),
+            let sub = tr_fmt(lang, "props.selected_count", &[("count", &cnt_s)]);
+            modal_hero_header(
+                ui,
+                tr(lang, "archive.create_title"),
+                Some(&sub),
+                |painter, r, col| {
+                    paint_folder_icon(painter, r, col, palette.border);
+                },
+                |_| {},
+                palette,
+                close_now,
             );
-            let did_init = ctx.data(|d| d.get_temp::<bool>(focus_init_id)).unwrap_or(false);
-            if !did_init {
-                resp.request_focus();
-                ctx.data_mut(|d| d.insert_temp(focus_init_id, true));
-            }
-            if (resp.lost_focus() || resp.has_focus()) && ui.input(|i| i.key_pressed(Key::Enter)) {
-                submit = true;
-            }
 
-            ui.add_space(10.0);
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                let valid = !filename.trim().is_empty();
-                if ui
-                    .add_enabled(
+            egui::Frame::new()
+                .inner_margin(Margin::symmetric(18, 14))
+                .show(ui, |ui| {
+                    ui.set_width((modal_w - 36.0).max(200.0));
+                    full_width_card(ui, None, palette, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "{}: {}",
+                                    tr(lang, "props.location"),
+                                    dest_dir.display()
+                                ))
+                                .small()
+                                .monospace()
+                                .color(palette.text_secondary),
+                            )
+                            .truncate(),
+                        );
+                    });
+
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(tr(lang, "archive.filename_prompt"))
+                            .small()
+                            .strong()
+                            .color(palette.text_primary),
+                    );
+                    ui.add_space(4.0);
+                    let focus_init_id = Id::new("velofm_create_archive_focus_init");
+                    let resp = modern_text_edit(
+                        ui,
+                        filename,
+                        "archive.zip",
+                        (modal_w - 36.0).max(200.0),
+                        false,
+                        palette,
+                    );
+                    let did_init = ctx.data(|d| d.get_temp::<bool>(focus_init_id)).unwrap_or(false);
+                    if !did_init {
+                        resp.request_focus();
+                        ctx.data_mut(|d| d.insert_temp(focus_init_id, true));
+                    }
+                    if (resp.lost_focus() || resp.has_focus())
+                        && ui.input(|i| i.key_pressed(Key::Enter))
+                    {
+                        submit = true;
+                    }
+                });
+
+            let valid = !filename.trim().is_empty();
+            modal_footer_bar(
+                ui,
+                palette,
+                |_| {},
+                |ui| {
+                    if modern_button(
+                        ui,
+                        tr(lang, "archive.create"),
+                        ButtonVariant::Primary,
                         valid,
-                        primary_button(tr(lang, "archive.create"), palette.accent),
+                        palette,
                     )
                     .clicked()
-                {
-                    submit = true;
-                }
-                if ui.button(tr(lang, "modal.cancel")).clicked() {
-                    *close_now = true;
-                }
-            });
+                    {
+                        submit = true;
+                    }
+                    if modern_button(
+                        ui,
+                        tr(lang, "modal.cancel"),
+                        ButtonVariant::Ghost,
+                        true,
+                        palette,
+                    )
+                    .clicked()
+                    {
+                        *close_now = true;
+                    }
+                },
+            );
         });
 
     if submit && !filename.trim().is_empty() {
@@ -1488,133 +1606,168 @@ fn render_undo_history_modal(
         .data(|d| d.get_temp::<(Vec<UndoAction>, Vec<UndoAction>)>(Id::new(UNDO_REDO_SNAPSHOT_ID)))
         .unwrap_or_default();
 
+    let screen = ctx.screen_rect();
+    let modal_w = 560.0_f32.min((screen.width() - 32.0).max(380.0));
+    let modal_h = 440.0_f32.min((screen.height() - 40.0).max(320.0));
+    let scroll_max_h = (modal_h - 170.0).max(160.0);
+
     egui::Window::new(tr(lang, "undo.history"))
         .id(Id::new("velofm_modal_undo_history"))
         .order(egui::Order::Foreground)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-        .resizable(true)
+        .title_bar(false)
+        .resizable(false)
         .collapsible(false)
         .open(&mut open)
-        .default_size(Vec2::new(540.0, 400.0))
-        .frame(modal_frame(ctx, palette))
+        .fixed_size(Vec2::new(modal_w, modal_h))
+        .frame(modern_modal_frame(ctx, palette))
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
+            ui.set_width(modal_w);
+            modal_hero_header(
+                ui,
+                tr(lang, "undo.history"),
+                None,
+                |painter, r, col| {
+                    paint_nav_icon(painter, r, NavIconKind::Back, col);
+                },
+                |ui| {
+                    if modern_button_small(
+                        ui,
+                        &format!("{} ({})", tr(lang, "action.undo"), undo_stack.len()),
+                        ButtonVariant::Primary,
                         !undo_stack.is_empty(),
-                        primary_button(
-                            format!("{} ({})", tr(lang, "action.undo"), undo_stack.len()),
-                            palette.accent,
-                        ),
+                        palette,
                     )
                     .clicked()
-                {
-                    actions.push(UiAction::Undo);
-                }
-                if ui
-                    .add_enabled(
+                    {
+                        actions.push(UiAction::Undo);
+                    }
+                    if modern_button_small(
+                        ui,
+                        &format!("{} ({})", tr(lang, "action.redo"), redo_stack.len()),
+                        ButtonVariant::Secondary,
                         !redo_stack.is_empty(),
-                        egui::Button::new(format!(
-                            "{} ({})",
-                            tr(lang, "action.redo"),
-                            redo_stack.len()
-                        )),
+                        palette,
                     )
                     .clicked()
-                {
-                    actions.push(UiAction::Redo);
-                }
-            });
+                    {
+                        actions.push(UiAction::Redo);
+                    }
+                },
+                palette,
+                close_now,
+            );
 
-            ui.add_space(6.0);
-            ui.separator();
+            egui::Frame::new()
+                .inner_margin(Margin::symmetric(18, 12))
+                .show(ui, |ui| {
+                    ui.set_width((modal_w - 36.0).max(200.0));
+                    ui.set_min_height(scroll_max_h);
+                    if undo_stack.is_empty() && redo_stack.is_empty() {
+                        ui.add_space(40.0);
+                        ui.centered_and_justified(|ui| {
+                            ui.label(
+                                RichText::new(tr(lang, "undo.empty")).color(palette.text_muted),
+                            );
+                        });
+                    } else {
+                        ScrollArea::vertical()
+                            .max_height(scroll_max_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                if !undo_stack.is_empty() {
+                                    ui.label(
+                                        RichText::new(tr(lang, "action.undo"))
+                                            .strong()
+                                            .color(palette.accent),
+                                    );
+                                    ui.add_space(4.0);
+                                    for act in undo_stack.iter().rev() {
+                                        let (kind, detail) = format_undo_entry(lang, act);
+                                        full_width_card(ui, None, palette, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(kind)
+                                                        .small()
+                                                        .strong()
+                                                        .color(palette.info),
+                                                );
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(detail)
+                                                            .small()
+                                                            .monospace()
+                                                            .color(palette.text_primary),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            });
+                                        });
+                                        ui.add_space(4.0);
+                                    }
+                                } else {
+                                    ui.label(
+                                        RichText::new(tr(lang, "undo.none_left"))
+                                            .small()
+                                            .color(palette.text_muted),
+                                    );
+                                }
 
-            if undo_stack.is_empty() && redo_stack.is_empty() {
-                ui.add_space(32.0);
-                ui.centered_and_justified(|ui| {
-                    ui.label(
-                        RichText::new(tr(lang, "undo.empty")).color(palette.text_muted),
-                    );
+                                if !redo_stack.is_empty() {
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        RichText::new(tr(lang, "action.redo"))
+                                            .strong()
+                                            .color(palette.warning),
+                                    );
+                                    ui.add_space(4.0);
+                                    for act in redo_stack.iter().rev() {
+                                        let (kind, detail) = format_undo_entry(lang, act);
+                                        full_width_card(ui, None, palette, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(kind)
+                                                        .small()
+                                                        .strong()
+                                                        .color(palette.warning),
+                                                );
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(detail)
+                                                            .small()
+                                                            .monospace()
+                                                            .color(palette.text_secondary),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            });
+                                        });
+                                        ui.add_space(4.0);
+                                    }
+                                }
+                            });
+                    }
                 });
-            } else {
-                ScrollArea::vertical()
-                    .max_height(280.0)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if !undo_stack.is_empty() {
-                            ui.label(
-                                RichText::new(tr(lang, "action.undo"))
-                                    .strong()
-                                    .color(palette.accent),
-                            );
-                            ui.add_space(4.0);
-                            for act in undo_stack.iter().rev() {
-                                let (kind, detail) = format_undo_entry(lang, act);
-                                subcard_frame(palette).show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(kind)
-                                                .small()
-                                                .strong()
-                                                .color(palette.info),
-                                        );
-                                        ui.label(
-                                            RichText::new(detail)
-                                                .small()
-                                                .monospace()
-                                                .color(palette.text_primary),
-                                        );
-                                    });
-                                });
-                                ui.add_space(4.0);
-                            }
-                        } else {
-                            ui.label(
-                                RichText::new(tr(lang, "undo.none_left"))
-                                    .small()
-                                    .color(palette.text_muted),
-                            );
-                        }
 
-                        if !redo_stack.is_empty() {
-                            ui.add_space(8.0);
-                            ui.label(
-                                RichText::new(tr(lang, "action.redo"))
-                                    .strong()
-                                    .color(palette.warning),
-                            );
-                            ui.add_space(4.0);
-                            for act in redo_stack.iter().rev() {
-                                let (kind, detail) = format_undo_entry(lang, act);
-                                subcard_frame(palette).show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(kind)
-                                                .small()
-                                                .strong()
-                                                .color(palette.warning),
-                                        );
-                                        ui.label(
-                                            RichText::new(detail)
-                                                .small()
-                                                .monospace()
-                                                .color(palette.text_secondary),
-                                        );
-                                    });
-                                });
-                                ui.add_space(4.0);
-                            }
-                        }
-                    });
-            }
-
-            ui.add_space(6.0);
-            ui.separator();
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if ui.button(tr(lang, "modal.close")).clicked() {
-                    *close_now = true;
-                }
-            });
+            modal_footer_bar(
+                ui,
+                palette,
+                |_| {},
+                |ui| {
+                    if modern_button(
+                        ui,
+                        tr(lang, "modal.close"),
+                        ButtonVariant::Primary,
+                        true,
+                        palette,
+                    )
+                    .clicked()
+                    {
+                        *close_now = true;
+                    }
+                },
+            );
         });
 
     if !open {
@@ -1633,37 +1786,74 @@ fn render_confirm_reset_settings_modal(
     let lang = snap.lang;
     let mut open = true;
 
+    let modal_w = 450.0_f32;
     egui::Window::new(tr(lang, "settings.reset_all"))
         .id(Id::new("velofm_modal_confirm_reset_settings"))
         .order(egui::Order::Foreground)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .title_bar(false)
         .resizable(false)
         .collapsible(false)
         .open(&mut open)
-        .fixed_size(Vec2::new(430.0, 145.0))
-        .frame(modal_frame(ctx, palette))
+        .default_width(modal_w)
+        .frame(modern_modal_frame(ctx, palette))
         .show(ctx, |ui| {
-            ui.label(
-                RichText::new(tr(lang, "settings.reset_confirm"))
-                    .strong()
-                    .color(palette.warning),
+            ui.set_width(modal_w);
+            modal_hero_header(
+                ui,
+                tr(lang, "settings.reset_all"),
+                None,
+                |painter, r, col| {
+                    paint_settings_icon(painter, r, col);
+                },
+                |_| {},
+                palette,
+                close_now,
             );
-            ui.add_space(14.0);
+
+            egui::Frame::new()
+                .inner_margin(Margin::symmetric(18, 14))
+                .show(ui, |ui| {
+                    ui.set_width((modal_w - 36.0).max(200.0));
+                    ui.label(
+                        RichText::new(tr(lang, "settings.reset_confirm"))
+                            .strong()
+                            .color(palette.warning),
+                    );
+                });
 
             let enter_confirm = ctx.input(|i| i.key_pressed(Key::Enter));
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .add(primary_button(tr(lang, "modal.confirm"), palette.error))
+            modal_footer_bar(
+                ui,
+                palette,
+                |_| {},
+                |ui| {
+                    if modern_button(
+                        ui,
+                        tr(lang, "modal.confirm"),
+                        ButtonVariant::Danger,
+                        true,
+                        palette,
+                    )
                     .clicked()
-                    || enter_confirm
-                {
-                    actions.push(UiAction::ResetConfig);
-                    *close_now = true;
-                }
-                if ui.button(tr(lang, "modal.cancel")).clicked() {
-                    *close_now = true;
-                }
-            });
+                        || enter_confirm
+                    {
+                        actions.push(UiAction::ResetConfig);
+                        *close_now = true;
+                    }
+                    if modern_button(
+                        ui,
+                        tr(lang, "modal.cancel"),
+                        ButtonVariant::Ghost,
+                        true,
+                        palette,
+                    )
+                    .clicked()
+                    {
+                        *close_now = true;
+                    }
+                },
+            );
         });
 
     if !open {
@@ -1689,143 +1879,177 @@ fn render_conflict_modal(
     let lang = snap.lang;
     let mut open = true;
 
+    let modal_w = 560.0_f32;
+    let cnt_s = remaining_pending.to_string();
+    let sub = if remaining_pending > 0 {
+        Some(tr_fmt(lang, "conflict.pending_count", &[("count", &cnt_s)]))
+    } else {
+        None
+    };
+
     egui::Window::new(tr(lang, "conflict.title"))
         .id(Id::new("velofm_modal_conflict"))
         .order(egui::Order::Foreground)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .title_bar(false)
         .resizable(false)
         .collapsible(false)
         .open(&mut open)
-        .fixed_size(Vec2::new(540.0, 310.0))
-        .frame(modal_frame(ctx, palette))
+        .default_width(modal_w)
+        .frame(modern_modal_frame(ctx, palette))
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(tr(lang, "conflict.message"))
-                        .strong()
-                        .color(palette.warning),
-                );
-                if remaining_pending > 0 {
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        let cnt_s = remaining_pending.to_string();
-                        ui.label(
-                            RichText::new(tr_fmt(
-                                lang,
-                                "conflict.pending_count",
-                                &[("count", &cnt_s)],
-                            ))
-                            .small()
-                            .strong()
-                            .color(palette.info),
-                        );
-                    });
-                }
-            });
-            ui.add_space(6.0);
+            ui.set_width(modal_w);
+            modal_hero_header(
+                ui,
+                tr(lang, "conflict.title"),
+                sub.as_deref(),
+                |painter, r, col| {
+                    paint_transfer_icon(painter, r, col);
+                },
+                |_| {},
+                palette,
+                close_now,
+            );
 
-            subcard_frame(palette).show(ui, |ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "{}: {}",
-                        tr(lang, "conflict.source"),
-                        conflict.source_path.display()
-                    ))
-                    .small()
-                    .monospace(),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "  {} • {}",
-                        format_bytes(conflict.source_size),
-                        format_local_datetime(conflict.source_modified)
-                    ))
-                    .small()
-                    .color(palette.text_secondary),
-                );
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(format!(
-                        "{}: {}",
-                        tr(lang, "conflict.destination"),
-                        conflict.dest_path.display()
-                    ))
-                    .small()
-                    .monospace(),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "  {} • {}",
-                        format_bytes(conflict.dest_size),
-                        format_local_datetime(conflict.dest_modified)
-                    ))
-                    .small()
-                    .color(palette.text_secondary),
-                );
-            });
-
-            ui.add_space(8.0);
-            ui.checkbox(apply_to_all, tr(lang, "conflict.apply_all"));
-            ui.add_space(8.0);
-
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .button(
-                        RichText::new(tr(lang, "conflict.overwrite"))
+            egui::Frame::new()
+                .inner_margin(Margin::symmetric(18, 12))
+                .show(ui, |ui| {
+                    ui.set_width((modal_w - 36.0).max(200.0));
+                    ui.label(
+                        RichText::new(tr(lang, "conflict.message"))
                             .strong()
                             .color(palette.warning),
+                    );
+                    ui.add_space(8.0);
+
+                    full_width_card(ui, None, palette, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "{}: {}",
+                                    tr(lang, "conflict.source"),
+                                    conflict.source_path.display()
+                                ))
+                                .small()
+                                .monospace(),
+                            )
+                            .truncate(),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "  {} • {}",
+                                format_bytes(conflict.source_size),
+                                format_local_datetime(conflict.source_modified)
+                            ))
+                            .small()
+                            .color(palette.text_secondary),
+                        );
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "{}: {}",
+                                    tr(lang, "conflict.destination"),
+                                    conflict.dest_path.display()
+                                ))
+                                .small()
+                                .monospace(),
+                            )
+                            .truncate(),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "  {} • {}",
+                                format_bytes(conflict.dest_size),
+                                format_local_datetime(conflict.dest_modified)
+                            ))
+                            .small()
+                            .color(palette.text_secondary),
+                        );
+                    });
+
+                    ui.add_space(8.0);
+                    toggle_switch(ui, apply_to_all, tr(lang, "conflict.apply_all"), palette);
+                });
+
+            let mut picked_left: Option<ConflictAction> = None;
+            let mut picked_right: Option<ConflictAction> = None;
+            modal_footer_bar(
+                ui,
+                palette,
+                |ui| {
+                    if modern_button_small(
+                        ui,
+                        tr(lang, "conflict.overwrite"),
+                        ButtonVariant::Primary,
+                        true,
+                        palette,
                     )
                     .clicked()
-                {
-                    actions.push(UiAction::ResolveConflict {
-                        conflict_id: conflict.conflict_id,
-                        action: ConflictAction::Overwrite,
-                        apply_to_all: *apply_to_all,
-                    });
-                    *close_now = true;
-                }
-                if ui.button(tr(lang, "conflict.skip")).clicked() {
-                    actions.push(UiAction::ResolveConflict {
-                        conflict_id: conflict.conflict_id,
-                        action: ConflictAction::Skip,
-                        apply_to_all: *apply_to_all,
-                    });
-                    *close_now = true;
-                }
-                if ui.button(tr(lang, "conflict.rename_auto")).clicked() {
-                    actions.push(UiAction::ResolveConflict {
-                        conflict_id: conflict.conflict_id,
-                        action: ConflictAction::RenameAuto,
-                        apply_to_all: *apply_to_all,
-                    });
-                    *close_now = true;
-                }
-                if ui
-                    .button(tr(lang, "settings.conflict.overwrite_newer"))
+                    {
+                        picked_left = Some(ConflictAction::Overwrite);
+                    }
+                    if modern_button_small(
+                        ui,
+                        tr(lang, "conflict.skip"),
+                        ButtonVariant::Secondary,
+                        true,
+                        palette,
+                    )
                     .clicked()
-                {
-                    let action = match (conflict.source_modified, conflict.dest_modified) {
-                        (Some(src), Some(dst)) if src > dst => ConflictAction::Overwrite,
-                        _ => ConflictAction::Skip,
-                    };
-                    actions.push(UiAction::ResolveConflict {
-                        conflict_id: conflict.conflict_id,
-                        action,
-                        apply_to_all: *apply_to_all,
-                    });
-                    *close_now = true;
-                }
-                if ui
-                    .button(RichText::new(tr(lang, "modal.cancel")).color(palette.error))
+                    {
+                        picked_left = Some(ConflictAction::Skip);
+                    }
+                    if modern_button_small(
+                        ui,
+                        tr(lang, "conflict.rename_auto"),
+                        ButtonVariant::Secondary,
+                        true,
+                        palette,
+                    )
                     .clicked()
-                {
-                    actions.push(UiAction::ResolveConflict {
-                        conflict_id: conflict.conflict_id,
-                        action: ConflictAction::Cancel,
-                        apply_to_all: *apply_to_all,
-                    });
-                    *close_now = true;
-                }
-            });
+                    {
+                        picked_left = Some(ConflictAction::RenameAuto);
+                    }
+                    if modern_button_small(
+                        ui,
+                        tr(lang, "settings.conflict.overwrite_newer"),
+                        ButtonVariant::Secondary,
+                        true,
+                        palette,
+                    )
+                    .clicked()
+                    {
+                        picked_left = Some(
+                            match (conflict.source_modified, conflict.dest_modified) {
+                                (Some(src), Some(dst)) if src > dst => ConflictAction::Overwrite,
+                                _ => ConflictAction::Skip,
+                            },
+                        );
+                    }
+                },
+                |ui| {
+                    if modern_button_small(
+                        ui,
+                        tr(lang, "modal.cancel"),
+                        ButtonVariant::Danger,
+                        true,
+                        palette,
+                    )
+                    .clicked()
+                    {
+                        picked_right = Some(ConflictAction::Cancel);
+                    }
+                },
+            );
+            if let Some(action) = picked_left.or(picked_right) {
+                actions.push(UiAction::ResolveConflict {
+                    conflict_id: conflict.conflict_id,
+                    action,
+                    apply_to_all: *apply_to_all,
+                });
+                *close_now = true;
+            }
         });
 
     if !open {
@@ -1882,158 +2106,201 @@ fn render_transfer_queue(
         .id(Id::new("velofm_transfer_queue_window"))
         .order(egui::Order::Foreground)
         .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-14.0, -34.0))
+        .title_bar(false)
         .resizable(false)
-        .collapsible(true)
-        .open(&mut open)
-        .default_width(390.0)
-        .frame(modal_frame(ctx, palette))
+        .collapsible(false)
+        .default_width(400.0)
+        .frame(modern_modal_frame(ctx, palette))
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                let active_s = active_count.to_string();
-                ui.label(
-                    RichText::new(format!(
-                        "{} • {}",
-                        tr_fmt(lang, "transfer.active_count", &[("count", &active_s)]),
-                        transfers.len()
-                    ))
-                    .small()
-                    .color(palette.text_secondary),
-                );
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .small_button(if collapsed { "+" } else { "–" })
-                        .clicked()
-                    {
-                        collapsed = !collapsed;
-                        ctx.data_mut(|d| d.insert_temp(collapsed_id, collapsed));
-                    }
-                    if has_completed
-                        && ui
-                            .small_button(tr(lang, "transfer.clear_completed"))
-                            .clicked()
-                    {
-                        actions.push(UiAction::ClearCompletedTransfers);
-                    }
-                });
-            });
-
-            if collapsed {
-                return;
-            }
-            if transfers.is_empty() {
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(tr(lang, "transfer.empty"))
-                        .small()
-                        .color(palette.text_muted),
-                );
-                return;
-            }
-
-            ScrollArea::vertical()
-                .max_height(260.0)
-                .auto_shrink([false, true])
+            ui.set_width(400.0);
+            egui::Frame::new()
+                .inner_margin(Margin::symmetric(14, 10))
                 .show(ui, |ui| {
-                    for job in transfers.iter().rev().take(12) {
-                        let kind_lbl = tr(lang, job.kind.i18n_key());
-                        let state_lbl = tr(lang, job.state.i18n_key());
-                        let state_col = match job.state {
-                            TransferState::Failed => palette.error,
-                            TransferState::Completed => palette.success,
-                            TransferState::Paused | TransferState::WaitingConflict => palette.warning,
-                            TransferState::Cancelled => palette.text_muted,
-                            TransferState::Running | TransferState::Queued => palette.accent,
-                        };
-                        let progress = if job.bytes_total > 0 {
-                            (job.bytes_done as f32 / job.bytes_total as f32).clamp(0.0, 1.0)
-                        } else if job.items_total > 0 {
-                            (job.items_done as f32 / job.items_total as f32).clamp(0.0, 1.0)
-                        } else if job.state == TransferState::Completed {
-                            1.0
-                        } else {
-                            0.0
-                        };
-
-                        subcard_frame(palette).show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(kind_lbl).strong().small());
-                                ui.label(
-                                    RichText::new(state_lbl)
-                                        .small()
-                                        .strong()
-                                        .color(state_col),
-                                );
-                                ui.label(
-                                    RichText::new(&job.current_item)
-                                        .small()
-                                        .color(palette.text_secondary),
-                                );
-                            });
-                            ui.add(
-                                egui::ProgressBar::new(progress)
-                                    .show_percentage()
-                                    .fill(state_col),
-                            );
-                            if let Some(err) = transfer_errors.get(&job.id) {
-                                ui.label(RichText::new(err).small().color(palette.error));
+                    ui.horizontal(|ui| {
+                        let (ir, _) = ui.allocate_exact_size(Vec2::splat(15.0), egui::Sense::hover());
+                        paint_transfer_icon(ui.painter(), ir, palette.accent);
+                        let active_s = active_count.to_string();
+                        ui.label(
+                            RichText::new(format!(
+                                "{} • {}",
+                                tr_fmt(lang, "transfer.active_count", &[("count", &active_s)]),
+                                transfers.len()
+                            ))
+                            .strong()
+                            .color(palette.text_primary),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if modern_button_small(ui, "×", ButtonVariant::Ghost, true, palette).clicked() {
+                                open = false;
                             }
-                            ui.horizontal(|ui| {
-                                let speed_mb = job.bytes_per_sec / (1024.0 * 1024.0);
-                                let eta = job
-                                    .eta_seconds
-                                    .map(|s| format!("{:02}:{:02}", s / 60, s % 60))
-                                    .unwrap_or_else(|| "--:--".to_string());
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} / {} • {speed_mb:.1} MB/s • {eta}",
-                                        format_bytes(job.bytes_done),
-                                        format_bytes(job.bytes_total)
-                                    ))
-                                    .small()
-                                    .color(palette.text_muted),
-                                );
-                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                    if matches!(
-                                        job.state,
-                                        TransferState::Running
-                                            | TransferState::Paused
-                                            | TransferState::Queued
-                                            | TransferState::WaitingConflict
-                                    ) {
-                                        if ui
-                                            .small_button(tr(lang, "transfer.cancel"))
-                                            .clicked()
-                                        {
-                                            actions.push(UiAction::CancelTransfer(job.id));
-                                        }
-                                        if job.state == TransferState::Paused {
-                                            if ui
-                                                .small_button(tr(lang, "transfer.resume"))
+                            if modern_button_small(
+                                ui,
+                                if collapsed { "+" } else { "–" },
+                                ButtonVariant::Ghost,
+                                true,
+                                palette,
+                            )
+                            .clicked()
+                            {
+                                collapsed = !collapsed;
+                                ctx.data_mut(|d| d.insert_temp(collapsed_id, collapsed));
+                            }
+                            if has_completed
+                                && modern_button_small(
+                                    ui,
+                                    tr(lang, "transfer.clear_completed"),
+                                    ButtonVariant::Secondary,
+                                    true,
+                                    palette,
+                                )
+                                .clicked()
+                            {
+                                actions.push(UiAction::ClearCompletedTransfers);
+                            }
+                        });
+                    });
+
+                    if collapsed {
+                        return;
+                    }
+                    ui.add_space(6.0);
+                    if transfers.is_empty() {
+                        ui.label(
+                            RichText::new(tr(lang, "transfer.empty"))
+                                .small()
+                                .color(palette.text_muted),
+                        );
+                        return;
+                    }
+
+                    ScrollArea::vertical()
+                        .max_height(260.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for job in transfers.iter().rev().take(12) {
+                                let kind_lbl = tr(lang, job.kind.i18n_key());
+                                let state_lbl = tr(lang, job.state.i18n_key());
+                                let state_col = match job.state {
+                                    TransferState::Failed => palette.error,
+                                    TransferState::Completed => palette.success,
+                                    TransferState::Paused | TransferState::WaitingConflict => palette.warning,
+                                    TransferState::Cancelled => palette.text_muted,
+                                    TransferState::Running | TransferState::Queued => palette.accent,
+                                };
+                                let progress = if job.bytes_total > 0 {
+                                    (job.bytes_done as f32 / job.bytes_total as f32).clamp(0.0, 1.0)
+                                } else if job.items_total > 0 {
+                                    (job.items_done as f32 / job.items_total as f32).clamp(0.0, 1.0)
+                                } else if job.state == TransferState::Completed {
+                                    1.0
+                                } else {
+                                    0.0
+                                };
+
+                                subcard_frame(palette).show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(kind_lbl).strong().small());
+                                        ui.label(
+                                            RichText::new(state_lbl)
+                                                .small()
+                                                .strong()
+                                                .color(state_col),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&job.current_item)
+                                                    .small()
+                                                    .color(palette.text_secondary),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                                    ui.add(
+                                        egui::ProgressBar::new(progress)
+                                            .show_percentage()
+                                            .fill(state_col),
+                                    );
+                                    if let Some(err) = transfer_errors.get(&job.id) {
+                                        ui.label(RichText::new(err).small().color(palette.error));
+                                    }
+                                    ui.horizontal(|ui| {
+                                        let speed_mb = job.bytes_per_sec / (1024.0 * 1024.0);
+                                        let eta = job
+                                            .eta_seconds
+                                            .map(|s| format!("{:02}:{:02}", s / 60, s % 60))
+                                            .unwrap_or_else(|| "--:--".to_string());
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} / {} • {speed_mb:.1} MB/s • {eta}",
+                                                format_bytes(job.bytes_done),
+                                                format_bytes(job.bytes_total)
+                                            ))
+                                            .small()
+                                            .color(palette.text_muted),
+                                        );
+                                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                            if matches!(
+                                                job.state,
+                                                TransferState::Running
+                                                    | TransferState::Paused
+                                                    | TransferState::Queued
+                                                    | TransferState::WaitingConflict
+                                            ) {
+                                                if modern_button_small(
+                                                    ui,
+                                                    tr(lang, "transfer.cancel"),
+                                                    ButtonVariant::Danger,
+                                                    true,
+                                                    palette,
+                                                )
+                                                .clicked()
+                                                {
+                                                    actions.push(UiAction::CancelTransfer(job.id));
+                                                }
+                                                if job.state == TransferState::Paused {
+                                                    if modern_button_small(
+                                                        ui,
+                                                        tr(lang, "transfer.resume"),
+                                                        ButtonVariant::Primary,
+                                                        true,
+                                                        palette,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        actions.push(UiAction::ResumeTransfer(job.id));
+                                                    }
+                                                } else if job.state != TransferState::WaitingConflict
+                                                    && modern_button_small(
+                                                        ui,
+                                                        tr(lang, "transfer.pause"),
+                                                        ButtonVariant::Secondary,
+                                                        true,
+                                                        palette,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    actions.push(UiAction::PauseTransfer(job.id));
+                                                }
+                                            } else if !job.destination.as_os_str().is_empty()
+                                                && modern_button_small(
+                                                    ui,
+                                                    tr(lang, "transfer.open_dest"),
+                                                    ButtonVariant::Ghost,
+                                                    true,
+                                                    palette,
+                                                )
                                                 .clicked()
                                             {
-                                                actions.push(UiAction::ResumeTransfer(job.id));
+                                                actions.push(UiAction::OpenTransferDestination(
+                                                    job.destination.clone(),
+                                                ));
                                             }
-                                        } else if job.state != TransferState::WaitingConflict
-                                            && ui
-                                                .small_button(tr(lang, "transfer.pause"))
-                                                .clicked()
-                                        {
-                                            actions.push(UiAction::PauseTransfer(job.id));
-                                        }
-                                    } else if !job.destination.as_os_str().is_empty()
-                                        && ui
-                                            .small_button(tr(lang, "transfer.open_dest"))
-                                            .clicked()
-                                    {
-                                        actions.push(UiAction::OpenTransferDestination(
-                                            job.destination.clone(),
-                                        ));
-                                    }
+                                        });
+                                    });
                                 });
-                            });
+                                ui.add_space(4.0);
+                            }
                         });
-                        ui.add_space(4.0);
-                    }
                 });
         });
 
@@ -2212,11 +2479,27 @@ fn render_settings_modal(
                                                         palette.accent,
                                                     );
                                                 }
-                                                ui.painter().text(
-                                                    rect.left_center() + egui::vec2(13.0, 0.0),
-                                                    egui::Align2::LEFT_CENTER,
-                                                    label,
-                                                    egui::TextStyle::Body.resolve(ui.style()),
+                                                let mut rail_job = egui::text::LayoutJob::single_section(
+                                                    label.to_string(),
+                                                    egui::TextFormat {
+                                                        font_id: egui::TextStyle::Body.resolve(ui.style()),
+                                                        color: text_col,
+                                                        ..Default::default()
+                                                    },
+                                                );
+                                                rail_job.wrap = egui::text::TextWrapping {
+                                                    max_width: (rect.width() - 18.0).max(40.0),
+                                                    max_rows: 1,
+                                                    break_anywhere: true,
+                                                    overflow_character: Some('…'),
+                                                };
+                                                let rail_galley = ui.painter().layout_job(rail_job);
+                                                ui.painter().galley(
+                                                    Pos2::new(
+                                                        rect.left() + 13.0,
+                                                        rect.center().y - rail_galley.size().y * 0.5,
+                                                    ),
+                                                    rail_galley,
                                                     text_col,
                                                 );
                                                 if resp.clicked() {
@@ -2238,20 +2521,6 @@ fn render_settings_modal(
                                             ui.separator();
                                             ui.add_space(6.0);
 
-                                            if is_resettable_section(active_section)
-                                                && modern_button_small(
-                                                    ui,
-                                                    tr(lang, "settings.reset_section"),
-                                                    ButtonVariant::Secondary,
-                                                    true,
-                                                    palette,
-                                                )
-                                                .clicked()
-                                            {
-                                                actions.push(UiAction::ResetConfigSection(
-                                                    active_section,
-                                                ));
-                                            }
                                             if modern_button_small(
                                                 ui,
                                                 tr(lang, "settings.export"),
@@ -2997,7 +3266,7 @@ fn render_settings_appearance(
                                     .color(palette.text_secondary),
                             );
                             ui.label(
-                                RichText::new("Desktop")
+                                RichText::new(tr(lang, "folder.desktop"))
                                     .small()
                                     .strong()
                                     .color(palette.accent),
@@ -3040,7 +3309,11 @@ fn render_settings_appearance(
                                     .small()
                                     .color(palette.text_secondary),
                             );
-                            ui.label(RichText::new("Synced").small().color(palette.success));
+                            ui.label(
+                                RichText::new(tr(lang, "settings.preview.synced"))
+                                    .small()
+                                    .color(palette.success),
+                            );
                         });
                     });
                 });
@@ -3122,6 +3395,9 @@ fn render_settings_appearance(
                     );
                 }
                 if resp.on_hover_text(hex).clicked() {
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(Id::new("velofm_settings_hex_accent_input"), hex.to_string());
+                    });
                     actions.push(UiAction::SetCustomAccent(Some(rgb)));
                 }
             }
@@ -3134,6 +3410,9 @@ fn render_settings_appearance(
             )
             .clicked()
             {
+                ui.ctx().data_mut(|d| {
+                    d.remove_temp::<String>(Id::new("velofm_settings_hex_accent_input"));
+                });
                 actions.push(UiAction::SetCustomAccent(None));
             }
         });
@@ -3276,111 +3555,117 @@ fn render_settings_browsing(
     let palette = snap.palette;
     let lang = snap.lang;
 
-    card_frame(palette).show(ui, |ui| {
-        egui::Grid::new("velofm_browsing_grid")
-            .num_columns(2)
-            .spacing([18.0, 8.0])
-            .show(ui, |ui| {
-                ui.label(tr(lang, "settings.default_view"));
-                ui.horizontal(|ui| {
-                    for (mode, key) in [
-                        (ViewMode::Details, "view.details"),
-                        (ViewMode::Grid, "view.grid"),
-                        (ViewMode::CompactList, "view.compact"),
-                    ] {
-                        if ui
-                            .selectable_label(config.default_view_mode == mode, tr(lang, key))
-                            .clicked()
-                        {
-                            actions.push(UiAction::SetDefaultViewMode(mode));
-                        }
-                    }
-                });
-                ui.end_row();
+    full_width_card(ui, None, palette, |ui| {
+        let mut active_vm = config.default_view_mode;
+        let vm_opts = [
+            (ViewMode::Details, tr(lang, "view.details")),
+            (ViewMode::Grid, tr(lang, "view.grid")),
+            (ViewMode::CompactList, tr(lang, "view.compact")),
+        ];
+        ui.label(
+            RichText::new(tr(lang, "settings.default_view"))
+                .small()
+                .strong()
+                .color(palette.text_secondary),
+        );
+        ui.add_space(4.0);
+        if segmented_control(ui, &vm_opts, &mut active_vm, true, palette) {
+            actions.push(UiAction::SetDefaultViewMode(active_vm));
+        }
 
-                ui.label(tr(lang, "settings.click_mode"));
-                ui.horizontal(|ui| {
-                    for mode in ClickMode::ALL {
-                        if ui
-                            .selectable_label(config.click_mode == mode, tr(lang, mode.i18n_key()))
-                            .clicked()
-                        {
-                            actions.push(UiAction::SetClickMode(mode));
-                        }
-                    }
-                });
-                ui.end_row();
+        ui.add_space(10.0);
+        let mut active_cm = config.click_mode;
+        let cm_opts = [
+            (ClickMode::DoubleClick, tr(lang, ClickMode::DoubleClick.i18n_key())),
+            (ClickMode::SingleClick, tr(lang, ClickMode::SingleClick.i18n_key())),
+        ];
+        ui.label(
+            RichText::new(tr(lang, "settings.click_mode"))
+                .small()
+                .strong()
+                .color(palette.text_secondary),
+        );
+        ui.add_space(4.0);
+        if segmented_control(ui, &cm_opts, &mut active_cm, true, palette) {
+            actions.push(UiAction::SetClickMode(active_cm));
+        }
 
-                ui.label(tr(lang, "settings.backspace_action"));
-                ui.horizontal(|ui| {
-                    for act in BackspaceAction::ALL {
-                        if ui
-                            .selectable_label(
-                                config.backspace_action == act,
-                                tr(lang, act.i18n_key()),
-                            )
-                            .clicked()
-                        {
-                            actions.push(UiAction::SetBackspaceAction(act));
-                        }
-                    }
-                });
-                ui.end_row();
+        ui.add_space(10.0);
+        let mut active_bs = config.backspace_action;
+        let bs_opts: Vec<(BackspaceAction, &str)> = BackspaceAction::ALL
+            .iter()
+            .map(|&act| (act, tr(lang, act.i18n_key())))
+            .collect();
+        ui.label(
+            RichText::new(tr(lang, "settings.backspace_action"))
+                .small()
+                .strong()
+                .color(palette.text_secondary),
+        );
+        ui.add_space(4.0);
+        if segmented_control(ui, &bs_opts, &mut active_bs, true, palette) {
+            actions.push(UiAction::SetBackspaceAction(active_bs));
+        }
 
-                ui.label(tr(lang, "settings.default_sort_col"));
-                ui.horizontal(|ui| {
-                    for (col, key) in [
-                        (SortColumn::Name, "col.name"),
-                        (SortColumn::Size, "col.size"),
-                        (SortColumn::Modified, "col.modified"),
-                        (SortColumn::Type, "col.type"),
-                        (SortColumn::Extension, "col.ext"),
-                    ] {
-                        if ui
-                            .selectable_label(config.default_sort_col == col, tr(lang, key))
-                            .clicked()
-                        {
-                            actions.push(UiAction::SetDefaultSort {
-                                col,
-                                dir: config.default_sort_dir,
-                            });
-                        }
-                    }
-                });
-                ui.end_row();
-
-                ui.label(tr(lang, "settings.default_sort_dir"));
-                ui.horizontal(|ui| {
-                    for (dir, key) in [
-                        (SortDirection::Ascending, "settings.sort_asc"),
-                        (SortDirection::Descending, "settings.sort_desc"),
-                    ] {
-                        if ui
-                            .selectable_label(config.default_sort_dir == dir, tr(lang, key))
-                            .clicked()
-                        {
-                            actions.push(UiAction::SetDefaultSort {
-                                col: config.default_sort_col,
-                                dir,
-                            });
-                        }
-                    }
-                });
-                ui.end_row();
-
-                ui.label(tr(lang, "settings.date_format"));
-                ui.horizontal(|ui| {
-                    for fmt in DateFormat::ALL {
-                        if ui
-                            .selectable_label(config.date_format == fmt, tr(lang, fmt.i18n_key()))
-                            .clicked()
-                        {
-                            actions.push(UiAction::SetDateFormat(fmt));
-                        }
-                    }
-                });
-                ui.end_row();
+        ui.add_space(10.0);
+        let mut active_sc = config.default_sort_col;
+        let sc_opts = [
+            (SortColumn::Name, tr(lang, "col.name")),
+            (SortColumn::Size, tr(lang, "col.size")),
+            (SortColumn::Modified, tr(lang, "col.modified")),
+            (SortColumn::Type, tr(lang, "col.type")),
+            (SortColumn::Extension, tr(lang, "col.ext")),
+        ];
+        ui.label(
+            RichText::new(tr(lang, "settings.default_sort_col"))
+                .small()
+                .strong()
+                .color(palette.text_secondary),
+        );
+        ui.add_space(4.0);
+        if segmented_control(ui, &sc_opts, &mut active_sc, true, palette) {
+            actions.push(UiAction::SetDefaultSort {
+                col: active_sc,
+                dir: config.default_sort_dir,
             });
+        }
+
+        ui.add_space(10.0);
+        let mut active_dir = config.default_sort_dir;
+        let dir_opts = [
+            (SortDirection::Ascending, tr(lang, "settings.sort_asc")),
+            (SortDirection::Descending, tr(lang, "settings.sort_desc")),
+        ];
+        ui.label(
+            RichText::new(tr(lang, "settings.default_sort_dir"))
+                .small()
+                .strong()
+                .color(palette.text_secondary),
+        );
+        ui.add_space(4.0);
+        if segmented_control(ui, &dir_opts, &mut active_dir, true, palette) {
+            actions.push(UiAction::SetDefaultSort {
+                col: config.default_sort_col,
+                dir: active_dir,
+            });
+        }
+
+        ui.add_space(10.0);
+        let mut active_df = config.date_format;
+        let df_opts: Vec<(DateFormat, &str)> = DateFormat::ALL
+            .iter()
+            .map(|&fmt| (fmt, tr(lang, fmt.i18n_key())))
+            .collect();
+        ui.label(
+            RichText::new(tr(lang, "settings.date_format"))
+                .small()
+                .strong()
+                .color(palette.text_secondary),
+        );
+        ui.add_space(4.0);
+        if segmented_control(ui, &df_opts, &mut active_df, true, palette) {
+            actions.push(UiAction::SetDateFormat(active_df));
+        }
     });
 
     ui.add_space(8.0);
@@ -3456,19 +3741,16 @@ fn render_settings_browsing(
 
     ui.add_space(8.0);
 
-    card_frame(palette).show(ui, |ui| {
-        ui.label(
-            RichText::new(tr(lang, "settings.visible_columns"))
-                .strong()
-                .color(palette.accent),
-        );
-        ui.add_space(4.0);
+    full_width_card(ui, Some(tr(lang, "settings.visible_columns")), palette, |ui| {
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(6.0);
             for col in DetailsColumn::ALL {
                 let mut vis = config.visible_columns.is_visible(col);
-                if ui.checkbox(&mut vis, tr(lang, col.i18n_key())).changed() {
+                if toggle_switch_only(ui, &mut vis, palette).clicked() {
                     actions.push(UiAction::ToggleColumn(col));
                 }
+                ui.label(RichText::new(tr(lang, col.i18n_key())).color(palette.text_primary));
+                ui.add_space(8.0);
             }
         });
     });
@@ -3483,11 +3765,15 @@ fn render_settings_file_ops(
     let palette = snap.palette;
     let lang = snap.lang;
 
-    card_frame(palette).show(ui, |ui| {
+    full_width_card(ui, None, palette, |ui| {
         let mut confirm_del = config.confirm_delete;
-        if ui
-            .checkbox(&mut confirm_del, tr(lang, "settings.confirm_delete"))
-            .changed()
+        if toggle_switch(
+            ui,
+            &mut confirm_del,
+            tr(lang, "settings.confirm_delete"),
+            palette,
+        )
+        .clicked()
         {
             actions.push(UiAction::SetConfirmDelete(confirm_del));
         }
@@ -3528,7 +3814,7 @@ fn render_settings_file_ops(
 
     ui.add_space(8.0);
 
-    card_frame(palette).show(ui, |ui| {
+    full_width_card(ui, None, palette, |ui| {
         ui.label(tr(lang, "settings.default_conflict_policy"));
         ui.add_space(4.0);
         egui::ComboBox::from_id_salt("velofm_cfg_conflict_policy")
@@ -3741,7 +4027,7 @@ fn render_settings_preview_terminal(
         defaults
     };
 
-    card_frame(palette).show(ui, |ui| {
+    full_width_card(ui, None, palette, |ui| {
         let mut max_kb = config.preview_max_kb.clamp(64, 4096);
         ui.horizontal(|ui| {
             ui.label(tr(lang, "settings.preview_max_kb"));
@@ -3794,7 +4080,7 @@ fn render_settings_preview_terminal(
 
     ui.add_space(8.0);
 
-    card_frame(palette).show(ui, |ui| {
+    full_width_card(ui, None, palette, |ui| {
         ui.label(tr(lang, "settings.external_terminal"));
         ui.add_space(4.0);
         egui::ComboBox::from_id_salt("velofm_cfg_ext_terminal")
@@ -3818,9 +4104,15 @@ fn render_settings_preview_terminal(
                 &config.custom_terminal_command,
             );
             ui.label(RichText::new(tr(lang, "settings.custom_terminal_cmd")).small());
-            if ui
-                .add(egui::TextEdit::singleline(&mut cmd_buf).desired_width(f32::INFINITY))
-                .changed()
+            if modern_text_edit(
+                ui,
+                &mut cmd_buf,
+                "wt.exe -d {dir}",
+                ui.available_width().max(180.0),
+                false,
+                palette,
+            )
+            .changed()
             {
                 ctx.data_mut(|d| d.insert_temp(cmd_buf_id, cmd_buf.clone()));
                 actions.push(UiAction::SetCustomTerminalCommand(cmd_buf));
@@ -3831,9 +4123,15 @@ fn render_settings_preview_terminal(
         let (mut editor_buf, editor_buf_id, _) =
             synced_text_buffer(ctx, "velofm_cfg_ext_editor", &config.external_editor);
         ui.label(RichText::new(tr(lang, "settings.external_editor")).small());
-        if ui
-            .add(egui::TextEdit::singleline(&mut editor_buf).desired_width(f32::INFINITY))
-            .changed()
+        if modern_text_edit(
+            ui,
+            &mut editor_buf,
+            "code.exe {path}",
+            ui.available_width().max(180.0),
+            false,
+            palette,
+        )
+        .changed()
         {
             ctx.data_mut(|d| d.insert_temp(editor_buf_id, editor_buf.clone()));
             actions.push(UiAction::SetExternalEditor(editor_buf));
@@ -3865,37 +4163,69 @@ fn render_shortcuts_modal(
     let palette = snap.palette;
     let lang = snap.lang;
     let mut open = true;
+    let screen = ctx.screen_rect();
+    let modal_w = 680.0_f32.min((screen.width() - 32.0).max(400.0));
+    let modal_h = 540.0_f32.min((screen.height() - 40.0).max(340.0));
+    let scroll_h = (modal_h - 150.0).max(180.0);
 
     egui::Window::new(tr(lang, "action.shortcuts"))
         .id(Id::new("velofm_modal_shortcuts"))
         .order(egui::Order::Foreground)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-        .resizable(true)
+        .title_bar(false)
+        .resizable(false)
         .collapsible(false)
         .open(&mut open)
-        .default_size(Vec2::new(660.0, 500.0))
-        .frame(modal_frame(ctx, palette))
+        .fixed_size(Vec2::new(modal_w, modal_h))
+        .frame(modern_modal_frame(ctx, palette))
         .show(ctx, |ui| {
-            ScrollArea::vertical()
-                .max_height(420.0)
-                .auto_shrink([false, false])
+            ui.set_width(modal_w);
+            modal_hero_header(
+                ui,
+                tr(lang, "action.shortcuts"),
+                None,
+                |painter, r, col| {
+                    paint_search_icon(painter, r, col);
+                },
+                |_| {},
+                palette,
+                close_now,
+            );
+            egui::Frame::new()
+                .inner_margin(Margin::symmetric(18, 12))
                 .show(ui, |ui| {
-                    render_shortcuts_content(ui, snap);
+                    ui.set_width((modal_w - 36.0).max(200.0));
+                    ScrollArea::vertical()
+                        .max_height(scroll_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            render_shortcuts_content(ui, snap);
+                        });
                 });
-            ui.add_space(6.0);
-            ui.separator();
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if ui.button(tr(lang, "modal.close")).clicked() {
-                    *close_now = true;
-                }
-            });
+            modal_footer_bar(
+                ui,
+                palette,
+                |_| {},
+                |ui| {
+                    if modern_button(
+                        ui,
+                        tr(lang, "modal.close"),
+                        ButtonVariant::Primary,
+                        true,
+                        palette,
+                    )
+                    .clicked()
+                    {
+                        *close_now = true;
+                    }
+                },
+            );
         });
 
     if !open {
         *close_now = true;
     }
 }
-
 
 fn render_shortcuts_content(ui: &mut Ui, snap: &UiContextSnapshot<'_>) {
     let palette = snap.palette;
@@ -3907,28 +4237,52 @@ fn render_shortcuts_content(ui: &mut Ui, snap: &UiContextSnapshot<'_>) {
         .unwrap_or((String::new(), None));
 
     ui.horizontal(|ui| {
-        ui.add(
-            egui::TextEdit::singleline(&mut query)
-                .desired_width(220.0)
-                .hint_text(tr(lang, "shortcut.search_placeholder")),
+        modern_text_edit(
+            ui,
+            &mut query,
+            tr(lang, "shortcut.search_placeholder"),
+            240.0,
+            false,
+            palette,
         );
-        if !query.is_empty() && ui.small_button("×").clicked() {
+        if !query.is_empty()
+            && modern_button_small(ui, "×", ButtonVariant::Ghost, true, palette).clicked()
+        {
             query.clear();
         }
     });
     ui.add_space(6.0);
 
     ui.horizontal_wrapped(|ui| {
-        if ui
-            .selectable_label(active_cat.is_none(), tr(lang, "shortcut.all_categories"))
-            .clicked()
+        ui.spacing_mut().item_spacing = Vec2::splat(5.0);
+        if modern_button_small(
+            ui,
+            tr(lang, "shortcut.all_categories"),
+            if active_cat.is_none() {
+                ButtonVariant::Primary
+            } else {
+                ButtonVariant::Secondary
+            },
+            true,
+            palette,
+        )
+        .clicked()
         {
             active_cat = None;
         }
         for cat in ShortcutCategory::ALL {
-            if ui
-                .selectable_label(active_cat == Some(cat), tr(lang, cat.i18n_key()))
-                .clicked()
+            if modern_button_small(
+                ui,
+                tr(lang, cat.i18n_key()),
+                if active_cat == Some(cat) {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Secondary
+                },
+                true,
+                palette,
+            )
+            .clicked()
             {
                 active_cat = Some(cat);
             }
@@ -3964,13 +4318,7 @@ fn render_shortcuts_content(ui: &mut Ui, snap: &UiContextSnapshot<'_>) {
             continue;
         }
 
-        card_frame(palette).show(ui, |ui| {
-            ui.label(
-                RichText::new(tr(lang, cat.i18n_key()))
-                    .strong()
-                    .color(palette.accent),
-            );
-            ui.add_space(4.0);
+        full_width_card(ui, Some(tr(lang, cat.i18n_key())), palette, |ui| {
             egui::Grid::new(("velofm_shortcuts_grid", cat))
                 .num_columns(2)
                 .striped(true)
@@ -4014,24 +4362,7 @@ fn render_settings_system(
     let status = sys_status.unwrap_or_default();
 
     // Windows Default Explorer & Shell Integration (async via UiAction only!)
-    card_frame(palette).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(tr(lang, "settings.default_explorer"))
-                    .strong()
-                    .color(palette.accent),
-            );
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if *sys_loading {
-                    ui.spinner();
-                } else if ui.small_button(tr(lang, "nav.refresh")).clicked() {
-                    *sys_loading = true;
-                    actions.push(UiAction::QuerySystemIntegrationStatus);
-                }
-            });
-        });
-        ui.add_space(6.0);
-
+    full_width_card(ui, Some(tr(lang, "settings.default_explorer")), palette, |ui| {
         ui.horizontal(|ui| {
             let (badge, col) = if status.is_default_explorer {
                 (tr(lang, "settings.status_active"), palette.success)
@@ -4041,20 +4372,41 @@ fn render_settings_system(
             ui.label(RichText::new(badge).strong().color(col));
 
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                if *sys_loading {
+                    ui.spinner();
+                } else if modern_button_small(
+                    ui,
+                    tr(lang, "nav.refresh"),
+                    ButtonVariant::Ghost,
+                    true,
+                    palette,
+                )
+                .clicked()
+                {
+                    *sys_loading = true;
+                    actions.push(UiAction::QuerySystemIntegrationStatus);
+                }
                 if !status.is_default_explorer {
-                    if ui
-                        .add(primary_button(
-                            tr(lang, "settings.set_default_explorer"),
-                            palette.accent,
-                        ))
-                        .clicked()
+                    if modern_button_small(
+                        ui,
+                        tr(lang, "settings.set_default_explorer"),
+                        ButtonVariant::Primary,
+                        true,
+                        palette,
+                    )
+                    .clicked()
                     {
                         *sys_loading = true;
                         actions.push(UiAction::InstallDefaultFileManager);
                     }
-                } else if ui
-                    .button(tr(lang, "settings.restore_explorer"))
-                    .clicked()
+                } else if modern_button_small(
+                    ui,
+                    tr(lang, "settings.restore_explorer"),
+                    ButtonVariant::Secondary,
+                    true,
+                    palette,
+                )
+                .clicked()
                 {
                     *sys_loading = true;
                     actions.push(UiAction::UninstallDefaultFileManager);
@@ -4084,7 +4436,15 @@ fn render_settings_system(
                     }),
             );
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if ui.button(tr(lang, "context.open_with_velofm")).clicked() {
+                if modern_button_small(
+                    ui,
+                    tr(lang, "context.open_with_velofm"),
+                    ButtonVariant::Secondary,
+                    true,
+                    palette,
+                )
+                .clicked()
+                {
                     *sys_loading = true;
                     actions.push(UiAction::ToggleContextMenu(!status.has_context_menu));
                 }
@@ -4109,9 +4469,14 @@ fn render_settings_system(
                     }),
             );
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .button(tr(lang, "settings.start_menu_shortcut"))
-                    .clicked()
+                if modern_button_small(
+                    ui,
+                    tr(lang, "settings.start_menu_shortcut"),
+                    ButtonVariant::Secondary,
+                    true,
+                    palette,
+                )
+                .clicked()
                 {
                     *sys_loading = true;
                     actions.push(UiAction::CreateStartMenuShortcut);
@@ -4152,43 +4517,93 @@ fn render_settings_system(
     ui.add_space(8.0);
 
     // Configuration File & Maintenance
-    card_frame(palette).show(ui, |ui| {
-        ui.label(
-            RichText::new(tr(lang, "settings.config_path"))
-                .strong()
-                .color(palette.accent),
-        );
-        ui.add_space(4.0);
+    full_width_card(ui, Some(tr(lang, "settings.config_path")), palette, |ui| {
         let cfg_p = config_path().display().to_string();
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(&cfg_p)
-                    .small()
-                    .monospace()
-                    .color(palette.text_secondary),
+            ui.allocate_ui(
+                Vec2::new((ui.available_width() - 80.0).max(120.0), 18.0),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&cfg_p)
+                                .small()
+                                .monospace()
+                                .color(palette.text_secondary),
+                        )
+                        .truncate(),
+                    );
+                },
             );
-            if ui.small_button(tr(lang, "action.copy")).clicked() {
-                ui.ctx().copy_text(cfg_p);
-            }
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                if modern_button_small(
+                    ui,
+                    tr(lang, "action.copy"),
+                    ButtonVariant::Ghost,
+                    true,
+                    palette,
+                )
+                .clicked()
+                {
+                    ui.ctx().copy_text(cfg_p);
+                }
+            });
         });
 
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
-            if ui.button(tr(lang, "settings.open_config_folder")).clicked() {
+            ui.spacing_mut().item_spacing = Vec2::splat(6.0);
+            if modern_button_small(
+                ui,
+                tr(lang, "settings.open_config_folder"),
+                ButtonVariant::Secondary,
+                true,
+                palette,
+            )
+            .clicked()
+            {
                 actions.push(UiAction::OpenConfigFolder);
             }
-            if ui.button(tr(lang, "settings.export")).clicked() {
+            if modern_button_small(
+                ui,
+                tr(lang, "settings.export"),
+                ButtonVariant::Secondary,
+                true,
+                palette,
+            )
+            .clicked()
+            {
                 actions.push(UiAction::ExportConfig(None));
             }
-            if ui.button(tr(lang, "settings.import")).clicked() {
+            if modern_button_small(
+                ui,
+                tr(lang, "settings.import"),
+                ButtonVariant::Secondary,
+                true,
+                palette,
+            )
+            .clicked()
+            {
                 actions.push(UiAction::ImportConfig(None));
             }
-            if ui.button(tr(lang, "settings.clear_recent_paths")).clicked() {
+            if modern_button_small(
+                ui,
+                tr(lang, "settings.clear_recent_paths"),
+                ButtonVariant::Secondary,
+                true,
+                palette,
+            )
+            .clicked()
+            {
                 actions.push(UiAction::ClearRecentPaths);
             }
-            if ui
-                .add(primary_button(tr(lang, "settings.reset_all"), palette.error))
-                .clicked()
+            if modern_button_small(
+                ui,
+                tr(lang, "settings.reset_all"),
+                ButtonVariant::Danger,
+                true,
+                palette,
+            )
+            .clicked()
             {
                 actions.push(UiAction::OpenModal(ActiveModal::ConfirmResetSettings));
             }
@@ -4209,7 +4624,7 @@ fn render_about_content(
         .map(|s| s.update_state.clone())
         .unwrap_or_default();
 
-    card_frame(palette).show(ui, |ui| {
+    full_width_card(ui, None, palette, |ui| {
         ui.horizontal(|ui| {
             if let Some(tex) = crate::ui::widgets::brand_icon_texture(ui.ctx()) {
                 let (icon_r, _) = ui.allocate_exact_size(Vec2::splat(36.0), egui::Sense::hover());
@@ -4234,12 +4649,14 @@ fn render_about_content(
                         ui.label(RichText::new(tr(lang, "update.checking")).small().color(palette.text_secondary));
                     }
                     UpdateState::ReadyToInstall { release, .. } => {
-                        if ui
-                            .add(primary_button(
-                                tr(lang, "update.restart_apply"),
-                                palette.success,
-                            ))
-                            .clicked()
+                        if modern_button_small(
+                            ui,
+                            tr(lang, "update.restart_apply"),
+                            ButtonVariant::Primary,
+                            true,
+                            palette,
+                        )
+                        .clicked()
                         {
                             actions.push(UiAction::InstallAndRestartUpdate);
                         }
@@ -4251,12 +4668,14 @@ fn render_about_content(
                         );
                     }
                     UpdateState::Available(release) => {
-                        if ui
-                            .add(primary_button(
-                                tr(lang, "update.view_details"),
-                                palette.accent,
-                            ))
-                            .clicked()
+                        if modern_button_small(
+                            ui,
+                            tr(lang, "update.view_details"),
+                            ButtonVariant::Primary,
+                            true,
+                            palette,
+                        )
+                        .clicked()
                         {
                             actions.push(UiAction::OpenUpdateModal);
                         }
@@ -4273,7 +4692,15 @@ fn render_about_content(
                             .map(|t| ((*downloaded_bytes as f64 / t as f64) * 100.0).clamp(0.0, 100.0))
                             .unwrap_or(0.0);
                         let pct_s = format!("{pct:.0}");
-                        if ui.small_button(tr(lang, "update.view_details")).clicked() {
+                        if modern_button_small(
+                            ui,
+                            tr(lang, "update.view_details"),
+                            ButtonVariant::Secondary,
+                            true,
+                            palette,
+                        )
+                        .clicked()
+                        {
                             actions.push(UiAction::OpenUpdateModal);
                         }
                         ui.label(
@@ -4287,19 +4714,43 @@ fn render_about_content(
                         ui.label(RichText::new(tr(lang, "update.verifying")).small().color(palette.warning));
                     }
                     UpdateState::UpToDate { .. } => {
-                        if ui.small_button(tr(lang, "update.check_now")).clicked() {
+                        if modern_button_small(
+                            ui,
+                            tr(lang, "update.check_now"),
+                            ButtonVariant::Secondary,
+                            true,
+                            palette,
+                        )
+                        .clicked()
+                        {
                             actions.push(UiAction::CheckForUpdates { manual: true });
                         }
                         ui.label(RichText::new(tr(lang, "update.up_to_date")).small().color(palette.success));
                     }
                     UpdateState::Error(_) => {
-                        if ui.small_button(tr(lang, "update.check_now")).clicked() {
+                        if modern_button_small(
+                            ui,
+                            tr(lang, "update.check_now"),
+                            ButtonVariant::Secondary,
+                            true,
+                            palette,
+                        )
+                        .clicked()
+                        {
                             actions.push(UiAction::CheckForUpdates { manual: true });
                         }
                         ui.label(RichText::new(tr(lang, "update.status_error")).small().color(palette.error));
                     }
                     UpdateState::Idle => {
-                        if ui.small_button(tr(lang, "update.check_now")).clicked() {
+                        if modern_button_small(
+                            ui,
+                            tr(lang, "update.check_now"),
+                            ButtonVariant::Secondary,
+                            true,
+                            palette,
+                        )
+                        .clicked()
+                        {
                             actions.push(UiAction::CheckForUpdates { manual: true });
                         }
                     }
@@ -4406,151 +4857,262 @@ fn render_recycle_bin_modal(
     let lang = snap.lang;
     let mut open = true;
 
+    let screen = ctx.screen_rect();
+    let modal_w = 680.0_f32.min((screen.width() - 32.0).max(400.0));
+    let modal_h = 520.0_f32.min((screen.height() - 40.0).max(340.0));
+    let scroll_max_h = (modal_h - 210.0).max(160.0);
+    let confirm_id = Id::new("velofm_recycle_confirm_empty");
+    let mut confirming_empty = ctx.data(|d| d.get_temp::<bool>(confirm_id)).unwrap_or(false);
+
     egui::Window::new(tr(lang, "sidebar.recycle_bin"))
         .id(Id::new("velofm_modal_recycle_bin"))
         .order(egui::Order::Foreground)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-        .resizable(true)
+        .title_bar(false)
+        .resizable(false)
         .collapsible(false)
         .open(&mut open)
-        .default_size(Vec2::new(660.0, 480.0))
-        .frame(modal_frame(ctx, palette))
+        .fixed_size(Vec2::new(modal_w, modal_h))
+        .frame(modern_modal_frame(ctx, palette))
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(filter)
-                        .desired_width(240.0)
-                        .hint_text(tr(lang, "nav.filter_placeholder")),
-                );
-                if ui.button(tr(lang, "nav.refresh")).clicked() {
-                    actions.push(UiAction::RefreshRecycleBin);
-                }
-                if loading {
-                    ui.spinner();
-                }
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .add(primary_button(
-                            tr(lang, "sidebar.empty_recycle_bin"),
-                            palette.error,
-                        ))
-                        .clicked()
-                    {
-                        actions.push(UiAction::EmptyRecycleBin);
-                    }
-                    if ui
-                        .add_enabled(
-                            !selected.is_empty(),
-                            egui::Button::new(tr(lang, "sidebar.restore_recycle")),
+            ui.set_width(modal_w);
+            modal_hero_header(
+                ui,
+                tr(lang, "sidebar.recycle_bin"),
+                Some(&format!("{} {}", items.len(), tr(lang, "status.items"))),
+                |painter, r, col| {
+                    paint_trash_icon(painter, r, col);
+                },
+                |_| {},
+                palette,
+                close_now,
+            );
+
+            egui::Frame::new()
+                .inner_margin(Margin::symmetric(18, 12))
+                .show(ui, |ui| {
+                    ui.set_width((modal_w - 36.0).max(200.0));
+                    ui.horizontal(|ui| {
+                        modern_text_edit(
+                            ui,
+                            filter,
+                            tr(lang, "nav.filter_placeholder"),
+                            230.0,
+                            false,
+                            palette,
+                        );
+                        if modern_button_small(
+                            ui,
+                            tr(lang, "nav.refresh"),
+                            ButtonVariant::Secondary,
+                            true,
+                            palette,
                         )
                         .clicked()
-                    {
-                        let paths: Vec<PathBuf> = selected.drain().collect();
-                        actions.push(UiAction::RestoreRecycleItems(paths));
-                    }
-                });
-            });
-
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if ui.small_button(tr(lang, "action.select_all")).clicked() {
-                    for it in items {
-                        selected.insert(it.original_path.clone());
-                    }
-                }
-                if ui
-                    .small_button(tr(lang, "action.clear_selection"))
-                    .clicked()
-                {
-                    selected.clear();
-                }
-                ui.label(
-                    RichText::new(format!(
-                        "{} {} • {} {}",
-                        items.len(),
-                        tr(lang, "status.items"),
-                        selected.len(),
-                        tr(lang, "status.selected")
-                    ))
-                    .small()
-                    .color(palette.text_secondary),
-                );
-            });
-
-            ui.separator();
-
-            let needle = filter.trim().to_ascii_lowercase();
-            let filtered: Vec<&RecycleItem> = items
-                .iter()
-                .filter(|it| {
-                    needle.is_empty()
-                        || it
-                            .original_path
-                            .to_string_lossy()
-                            .to_ascii_lowercase()
-                            .contains(&needle)
-                })
-                .collect();
-
-            if filtered.is_empty() && !loading {
-                ui.add_space(24.0);
-                ui.centered_and_justified(|ui| {
-                    ui.label(
-                        RichText::new(tr(lang, "status.empty_dir")).color(palette.text_muted),
-                    );
-                });
-            } else {
-                ScrollArea::vertical()
-                    .max_height(330.0)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for item in filtered {
-                            let mut checked = selected.contains(&item.original_path);
-                            let name = item
-                                .original_path
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| item.original_path.display().to_string());
-                            let parent = item
-                                .original_path
-                                .parent()
-                                .map(|p| p.display().to_string())
-                                .unwrap_or_default();
-                            ui.horizontal(|ui| {
-                                if ui.checkbox(&mut checked, "").changed() {
-                                    if checked {
-                                        selected.insert(item.original_path.clone());
-                                    } else {
-                                        selected.remove(&item.original_path);
-                                    }
+                        {
+                            actions.push(UiAction::RefreshRecycleBin);
+                        }
+                        if loading {
+                            ui.spinner();
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if confirming_empty {
+                                if modern_button_small(
+                                    ui,
+                                    tr(lang, "modal.cancel"),
+                                    ButtonVariant::Ghost,
+                                    true,
+                                    palette,
+                                )
+                                .clicked()
+                                {
+                                    confirming_empty = false;
                                 }
-                                ui.label(RichText::new(name).strong().color(palette.text_primary));
+                                if modern_button_small(
+                                    ui,
+                                    tr(lang, "modal.confirm"),
+                                    ButtonVariant::Danger,
+                                    true,
+                                    palette,
+                                )
+                                .clicked()
+                                {
+                                    actions.push(UiAction::EmptyRecycleBin);
+                                    confirming_empty = false;
+                                }
                                 ui.label(
-                                    RichText::new(parent)
+                                    RichText::new(tr(lang, "recycle.confirm_empty"))
                                         .small()
-                                        .monospace()
-                                        .color(palette.text_muted),
+                                        .strong()
+                                        .color(palette.warning),
+                                );
+                            } else {
+                                if modern_button_small(
+                                    ui,
+                                    tr(lang, "sidebar.empty_recycle_bin"),
+                                    ButtonVariant::Danger,
+                                    !items.is_empty(),
+                                    palette,
+                                )
+                                .clicked()
+                                {
+                                    confirming_empty = true;
+                                }
+                                if modern_button_small(
+                                    ui,
+                                    tr(lang, "sidebar.restore_recycle"),
+                                    ButtonVariant::Primary,
+                                    !selected.is_empty(),
+                                    palette,
+                                )
+                                .clicked()
+                                {
+                                    let paths: Vec<PathBuf> = selected.drain().collect();
+                                    actions.push(UiAction::RestoreRecycleItems(paths));
+                                }
+                            }
+                        });
+                    });
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if modern_button_small(
+                            ui,
+                            tr(lang, "action.select_all"),
+                            ButtonVariant::Ghost,
+                            true,
+                            palette,
+                        )
+                        .clicked()
+                        {
+                            for it in items {
+                                selected.insert(it.original_path.clone());
+                            }
+                        }
+                        if modern_button_small(
+                            ui,
+                            tr(lang, "action.clear_selection"),
+                            ButtonVariant::Ghost,
+                            true,
+                            palette,
+                        )
+                        .clicked()
+                        {
+                            selected.clear();
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "{} {} • {} {}",
+                                items.len(),
+                                tr(lang, "status.items"),
+                                selected.len(),
+                                tr(lang, "status.selected")
+                            ))
+                            .small()
+                            .color(palette.text_secondary),
+                        );
+                    });
+
+                    ui.add_space(6.0);
+
+                    let needle = filter.trim().to_ascii_lowercase();
+                    let filtered: Vec<&RecycleItem> = items
+                        .iter()
+                        .filter(|it| {
+                            needle.is_empty()
+                                || it
+                                    .original_path
+                                    .to_string_lossy()
+                                    .to_ascii_lowercase()
+                                    .contains(&needle)
+                        })
+                        .collect();
+
+                    full_width_card(ui, None, palette, |ui| {
+                        if filtered.is_empty() && !loading {
+                            ui.set_min_height(scroll_max_h);
+                            ui.centered_and_justified(|ui| {
+                                ui.label(
+                                    RichText::new(tr(lang, "status.empty_dir")).color(palette.text_muted),
                                 );
                             });
+                        } else {
+                            ScrollArea::vertical()
+                                .max_height(scroll_max_h)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    for item in filtered {
+                                        let mut checked = selected.contains(&item.original_path);
+                                        let name = item
+                                            .original_path
+                                            .file_name()
+                                            .map(|n| n.to_string_lossy().into_owned())
+                                            .unwrap_or_else(|| item.original_path.display().to_string());
+                                        let parent = item
+                                            .original_path
+                                            .parent()
+                                            .map(|p| p.display().to_string())
+                                            .unwrap_or_default();
+                                        ui.horizontal(|ui| {
+                                            if ui.checkbox(&mut checked, "").changed() {
+                                                if checked {
+                                                    selected.insert(item.original_path.clone());
+                                                } else {
+                                                    selected.remove(&item.original_path);
+                                                }
+                                            }
+                                            ui.label(RichText::new(name).strong().color(palette.text_primary));
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(parent)
+                                                        .small()
+                                                        .monospace()
+                                                        .color(palette.text_muted),
+                                                )
+                                                .truncate(),
+                                            );
+                                        });
+                                    }
+                                });
                         }
                     });
-            }
+                });
 
-            ui.add_space(6.0);
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.button(tr(lang, "action.reveal_explorer")).clicked() {
-                    let _ = crate::platform::windows_api::shell_open(std::path::Path::new(
-                        "shell:RecycleBinFolder",
-                    ));
-                }
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button(tr(lang, "modal.close")).clicked() {
+            modal_footer_bar(
+                ui,
+                palette,
+                |ui| {
+                    if modern_button(
+                        ui,
+                        tr(lang, "action.reveal_explorer"),
+                        ButtonVariant::Secondary,
+                        true,
+                        palette,
+                    )
+                    .clicked()
+                    {
+                        let _ = crate::platform::windows_api::shell_open(std::path::Path::new(
+                            "shell:RecycleBinFolder",
+                        ));
+                    }
+                },
+                |ui| {
+                    if modern_button(
+                        ui,
+                        tr(lang, "modal.close"),
+                        ButtonVariant::Primary,
+                        true,
+                        palette,
+                    )
+                    .clicked()
+                    {
                         *close_now = true;
                     }
-                });
-            });
+                },
+            );
         });
+    ctx.data_mut(|d| d.insert_temp(confirm_id, confirming_empty));
 
     if !open {
         *close_now = true;
@@ -5925,7 +6487,7 @@ fn render_network_tab_saved(
                             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                                 if modern_button_small(
                                     ui,
-                                    tr(lang, "modal.delete"),
+                                    tr(lang, "action.delete"),
                                     ButtonVariant::Danger,
                                     true,
                                     palette,
@@ -6036,19 +6598,25 @@ fn render_network_tab_discover(
                 if let Some(shares) = state.host_shares.get(&host_name) {
                     for share in shares {
                         cols[1].horizontal(|ui| {
-                            let (r, _) = ui.allocate_exact_size(
-                                Vec2::new(16.0, 16.0),
-                                egui::Sense::hover(),
-                            );
-                            paint_folder_icon(ui.painter(), r, palette.warning, palette.border);
-                            ui.label(&share.name);
-                            if share.is_admin_share {
-                                ui.label(
-                                    RichText::new(tr(lang, "net.admin_share"))
-                                        .small()
-                                        .color(palette.warning),
-                                );
-                            }
+                            let btn_reserve = 148.0;
+                            let info_w = (ui.available_width() - btn_reserve).max(90.0);
+                            ui.allocate_ui(Vec2::new(info_w, 22.0), |ui| {
+                                ui.horizontal(|ui| {
+                                    let (r, _) = ui.allocate_exact_size(
+                                        Vec2::new(16.0, 16.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    paint_folder_icon(ui.painter(), r, palette.warning, palette.border);
+                                    ui.add(egui::Label::new(&share.name).truncate());
+                                    if share.is_admin_share {
+                                        ui.label(
+                                            RichText::new(tr(lang, "net.admin_share"))
+                                                .small()
+                                                .color(palette.warning),
+                                        );
+                                    }
+                                });
+                            });
                             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                                 if modern_button_small(
                                     ui,
@@ -6080,6 +6648,7 @@ fn render_network_tab_discover(
                                 }
                             });
                         });
+                        cols[1].add_space(2.0);
                     }
                 }
             }
@@ -6096,7 +6665,11 @@ fn render_network_tab_discover(
                     paint_linux_icon(ui.painter(), r, palette.success);
                     ui.label(RichText::new(&distro.name).strong());
                     if distro.is_default {
-                        ui.label(RichText::new("(default)").small().color(palette.text_muted));
+                        ui.label(
+                            RichText::new(tr(lang, "network.wsl_default"))
+                                .small()
+                                .color(palette.text_muted),
+                        );
                     }
                     ui.label(
                         RichText::new(distro.unc_path.display().to_string())
@@ -6138,7 +6711,9 @@ fn render_remote_browser_modal(
     let screen = ctx.screen_rect();
     let modal_w = 780.0_f32.min((screen.width() - 32.0).max(520.0));
     let modal_h = 560.0_f32.min((screen.height() - 40.0).max(380.0));
-    let scroll_max_h = (modal_h - 210.0).max(180.0);
+    let scroll_max_h = (modal_h - 246.0).max(160.0);
+    let pending_del_id = Id::new("velofm_remote_pending_delete");
+    let mut pending_del: Option<String> = ctx.data(|d| d.get_temp::<Option<String>>(pending_del_id)).flatten();
 
     let mut state = shared_state(ctx)
         .lock()
@@ -6302,36 +6877,69 @@ fn render_remote_browser_modal(
                                 for entry in &state.entries {
                                     let is_selected =
                                         state.selected.as_deref() == Some(entry.full_path.as_str());
+                                    let is_confirming_del =
+                                        pending_del.as_deref() == Some(entry.full_path.as_str());
                                     let row = ui.horizontal(|ui| {
-                                        if ui
-                                            .selectable_label(
-                                                is_selected,
-                                                format!(
-                                                    "{}  {}",
-                                                    if entry.is_dir { "[DIR]" } else { "     " },
-                                                    entry.name
-                                                ),
-                                            )
-                                            .clicked()
-                                        {
+                                        let (ir, _) = ui.allocate_exact_size(
+                                            Vec2::splat(14.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        if entry.is_dir {
+                                            paint_folder_icon(
+                                                ui.painter(),
+                                                ir,
+                                                palette.warning,
+                                                palette.border,
+                                            );
+                                        }
+                                        if ui.selectable_label(is_selected, &entry.name).clicked() {
                                             state.selected = Some(entry.full_path.clone());
                                         }
                                         ui.with_layout(
                                             egui::Layout::right_to_left(Align::Center),
                                             |ui| {
-                                                if modern_button_small(
+                                                if is_confirming_del {
+                                                    if modern_button_small(
+                                                        ui,
+                                                        tr(lang, "modal.cancel"),
+                                                        ButtonVariant::Ghost,
+                                                        true,
+                                                        palette,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        pending_del = None;
+                                                    }
+                                                    if modern_button_small(
+                                                        ui,
+                                                        tr(lang, "modal.confirm"),
+                                                        ButtonVariant::Danger,
+                                                        true,
+                                                        palette,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        actions.push(UiAction::RemoteDelete {
+                                                            remote_path: entry.full_path.clone(),
+                                                            is_dir: entry.is_dir,
+                                                        });
+                                                        pending_del = None;
+                                                    }
+                                                    ui.label(
+                                                        RichText::new(tr(lang, "net.confirm_delete"))
+                                                            .small()
+                                                            .color(palette.warning),
+                                                    );
+                                                } else if modern_button_small(
                                                     ui,
-                                                    tr(lang, "modal.delete"),
+                                                    tr(lang, "action.delete"),
                                                     ButtonVariant::Danger,
                                                     true,
                                                     palette,
                                                 )
                                                 .clicked()
                                                 {
-                                                    actions.push(UiAction::RemoteDelete {
-                                                        remote_path: entry.full_path.clone(),
-                                                        is_dir: entry.is_dir,
-                                                    });
+                                                    pending_del = Some(entry.full_path.clone());
                                                 }
                                                 if entry.is_dir {
                                                     if modern_button_small(
@@ -6421,5 +7029,6 @@ fn render_remote_browser_modal(
     if let Ok(mut s) = shared_state(ctx).lock() {
         s.remote_browser = state;
     }
+    ctx.data_mut(|d| d.insert_temp(pending_del_id, pending_del));
 }
 

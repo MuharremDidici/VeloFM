@@ -463,6 +463,37 @@ pub enum ViewMode {
     CompactList,
 }
 
+/// Grouping criteria for Details and Grid file views.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum GroupBy {
+    #[default]
+    None,
+    Type,
+    DateModified,
+    Size,
+    Name,
+}
+
+impl GroupBy {
+    pub const ALL: [Self; 5] = [
+        Self::None,
+        Self::Type,
+        Self::DateModified,
+        Self::Size,
+        Self::Name,
+    ];
+
+    pub fn i18n_key(self) -> &'static str {
+        match self {
+            Self::None => "group.none",
+            Self::Type => "group.type",
+            Self::DateModified => "group.date",
+            Self::Size => "group.size",
+            Self::Name => "group.name",
+        }
+    }
+}
+
 /// Directory comparison outcome for a relative path in Dual-Pane Diff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DiffStatus {

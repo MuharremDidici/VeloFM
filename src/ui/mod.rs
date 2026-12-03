@@ -17,9 +17,9 @@ use crate::model::{
     ActiveTool, AggregateProperties, AppConfig, ArchiveEntry, AutoFolderSizeMode, BackspaceAction,
     BatchRenamePreview, BatchRenameRule, ClickMode, ConflictAction, ConflictPolicy, DateFormat,
     DetailsColumn, DirDiffItem, DiskNode, DragDropPolicy, DuplicateGroup, FileAttributes,
-    FileEntry, FileHashes, Language, NetworkHost, NetworkShare, NetworkTestResult, PreviewData,
-    RecycleItem, RemoteEntry, RemoteProtocol, SavedNetworkLocation, SearchHit, SearchQuery,
-    SettingsSection, ShortcutCategory, SortColumn, SortDirection, StartupMode,
+    FileEntry, FileHashes, GroupBy, Language, NetworkHost, NetworkShare, NetworkTestResult,
+    PreviewData, RecycleItem, RemoteEntry, RemoteProtocol, SavedNetworkLocation, SearchHit,
+    SearchQuery, SettingsSection, ShortcutCategory, SortColumn, SortDirection, StartupMode,
     SystemIntegrationStatus, TabSnapshot, TagColor, TerminalApp, ThemeKind, TransferConflict,
     TransferJob, TreemapRect, UiDensity, UiStyle, UpdateState, ViewMode, WslDistro,
 };
@@ -97,6 +97,8 @@ pub struct TabState {
     pub filter_text: String,
     pub sort_column: SortColumn,
     pub sort_direction: SortDirection,
+    pub group_by: GroupBy,
+    pub collapsed_groups: HashSet<String>,
     pub view_mode: ViewMode,
     pub back_history: Vec<PathBuf>,
     pub forward_history: Vec<PathBuf>,
@@ -135,6 +137,8 @@ impl TabState {
             filter_text: String::new(),
             sort_column: SortColumn::Name,
             sort_direction: SortDirection::Ascending,
+            group_by: GroupBy::None,
+            collapsed_groups: HashSet::new(),
             view_mode,
             back_history: Vec::new(),
             forward_history: Vec::new(),
@@ -310,6 +314,7 @@ pub struct PowerToolState {
     pub rename_external_collisions: HashSet<PathBuf>,
     // Duplicates
     pub dup_roots: Vec<PathBuf>,
+    pub dup_roots_text: String,
     pub dup_min_size_kb: u64,
     pub dup_groups: Vec<DuplicateGroup>,
     pub dup_selected: HashSet<PathBuf>,
@@ -439,8 +444,11 @@ pub enum UiAction {
     CloseTabsToRight { pane_id: usize, from_idx: usize },
     OpenTabInOtherPane { pane_id: usize, tab_idx: usize },
     SelectTab { pane_id: usize, tab_idx: usize },
+    ReorderTab { pane_id: usize, from_idx: usize, to_idx: usize },
     SetFilter { pane_id: usize, text: String },
     SetSort { pane_id: usize, col: SortColumn },
+    SetGroupBy { pane_id: usize, group_by: GroupBy },
+    ToggleGroupCollapsed { pane_id: usize, group_key: String },
     SetViewMode { pane_id: usize, mode: ViewMode },
 
     // Selection & File Operations
@@ -644,8 +652,11 @@ pub enum UiAction {
     ShelfClear,
     ShelfCopyAllHere(usize),
     ShelfMoveAllHere(usize),
+    ShelfZipHere(usize),
     ExternalFilesDropped { pane_id: usize, paths: Vec<PathBuf>, copy: bool },
     CopyFileNames(Vec<PathBuf>),
+    CopyRelativePaths(Vec<PathBuf>),
+    OpenExternalTerminalAt(PathBuf),
 
     // Auto-Updater
     CheckForUpdates { manual: bool },
@@ -994,6 +1005,8 @@ pub struct UiSharedState {
     pub system_status: Option<SystemIntegrationStatus>,
     pub system_status_loading: bool,
     pub clear_thumbnail_cache_requested: bool,
+    pub grid_zoom: f32,
+    pub collapsed_sidebar_sections: HashSet<&'static str>,
     pub update_state: UpdateState,
 }
 
@@ -1053,6 +1066,8 @@ impl Default for UiSharedState {
             system_status: None,
             system_status_loading: false,
             clear_thumbnail_cache_requested: false,
+            grid_zoom: 1.0,
+            collapsed_sidebar_sections: HashSet::new(),
             update_state: UpdateState::Idle,
         }
     }

@@ -23,7 +23,7 @@ const MAX_COPY_ORIGIN_CACHE: usize = 64;
 type CopyOriginEntry = (Vec<PathBuf>, Vec<(PathBuf, PathBuf)>);
 static COPY_ORIGIN_CACHE: OnceLock<Mutex<VecDeque<CopyOriginEntry>>> = OnceLock::new();
 
-fn remember_copy_origins(created_paths: &[PathBuf], pairs: Vec<(PathBuf, PathBuf)>) {
+pub(crate) fn remember_copy_origins(created_paths: &[PathBuf], pairs: Vec<(PathBuf, PathBuf)>) {
     if created_paths.is_empty() || pairs.is_empty() {
         return;
     }
@@ -1246,6 +1246,33 @@ mod tests {
         assert_eq!(fs::read(&src_file).unwrap(), b"important-data-preserved");
         let copy_dst = dir.join("report (2).txt");
         assert_eq!(fs::read(&copy_dst).unwrap(), b"important-data-preserved");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_undo_redo_succeeds_via_remember_copy_origins() {
+        let dir = make_temp_dir("dup_undo_redo");
+        let src = dir.join("note.txt");
+        let dup = dir.join("note (2).txt");
+        fs::write(&src, b"dup-payload").unwrap();
+        fs::copy(&src, &dup).unwrap();
+
+        let created = vec![dup.clone()];
+        remember_copy_origins(&created, vec![(src.clone(), dup.clone())]);
+
+        let undo = UndoAction::Copy {
+            created_paths: created,
+        };
+        let redo = undo_action(&undo)
+            .expect("undo duplicate")
+            .expect("redo action produced");
+        assert!(!dup.exists());
+        assert!(src.exists());
+
+        redo_action(&redo).expect("redo duplicate must succeed");
+        assert!(dup.is_file());
+        assert_eq!(fs::read(&dup).unwrap(), b"dup-payload");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -9,13 +9,13 @@ use crate::ui::icons::{
     NavIconKind,
 };
 use crate::ui::pane::resolve_drop_is_copy;
-use crate::ui::theme::ThemePalette;
+use crate::ui::theme::{with_alpha, ThemePalette};
 use crate::ui::{
     shared_state, DragPathsPayload, NetworkHubTab, UiAction, UiContextSnapshot, VirtualView,
 };
 use egui::{
-    Align, Color32, CornerRadius, DragAndDrop, Layout, Pos2, Rect, Response, RichText,
-    ScrollArea, Sense, Stroke, Vec2,
+    Align, Color32, CornerRadius, CursorIcon, DragAndDrop, FontId, Id, Layout, Pos2, Rect,
+    Response, RichText, ScrollArea, Sense, Stroke, Vec2,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -44,6 +44,7 @@ pub fn render_sidebar(
         active_path,
         active_virtual,
         wsl_distros,
+        collapsed_sections,
     ) = {
         let shared = shared_state(ui.ctx());
         let g = shared.lock().unwrap();
@@ -56,93 +57,137 @@ pub fn render_sidebar(
             g.active_pane_path.clone(),
             g.active_pane_virtual,
             g.wsl_distros.clone(),
+            g.collapsed_sidebar_sections.clone(),
         )
     };
 
     if collapsed {
-        ui.vertical_centered(|ui| {
-            ui.add_space(4.0);
-            if icon_button(
-                ui,
-                Vec2::splat(24.0),
-                true,
-                false,
-                p,
-                |painter, r, col| {
-                    paint_sidebar_toggle_icon(painter, r, true, col);
-                },
-            )
-            .on_hover_text(tr(lang, "sidebar.expand"))
-            .clicked()
-            {
-                let shared = shared_state(ui.ctx());
-                shared.lock().unwrap().sidebar_collapsed = false;
-            }
-            ui.separator();
-            for (key, path) in known_folders.iter().take(7) {
-                let label = known_folder_label(lang, key);
-                let kind = KnownFolderKind::from_key(key);
-                let resp = icon_button(
-                    ui,
-                    Vec2::splat(26.0),
-                    true,
-                    false,
-                    p,
-                    |painter, r, col| {
-                        paint_known_folder_icon(painter, r, kind, col, p);
-                    },
-                )
-                .on_hover_text(label);
-                if resp.clicked() {
-                    actions.push(UiAction::Navigate {
-                        pane_id,
-                        path: path.clone(),
-                    });
-                }
-                if resp.middle_clicked() {
-                    actions.push(UiAction::OpenInNewTab {
-                        pane_id,
-                        path: path.clone(),
-                    });
-                }
-            }
-            ui.separator();
-            for d in drives {
-                let resp = icon_button(
-                    ui,
-                    Vec2::splat(26.0),
-                    true,
-                    false,
-                    p,
-                    |painter, r, _col| {
-                        paint_drive_icon(painter, r, d.kind, p);
-                    },
-                )
-                .on_hover_text(drive_display_title(lang, d));
-                if resp.clicked() {
-                    actions.push(UiAction::Navigate {
-                        pane_id,
-                        path: d.path.clone(),
-                    });
-                }
-                if resp.middle_clicked() {
-                    actions.push(UiAction::OpenInNewTab {
-                        pane_id,
-                        path: d.path.clone(),
-                    });
-                }
-            }
-        });
+        ScrollArea::vertical()
+            .id_salt("velofm_sidebar_rail_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(4.0);
+                    if icon_button(
+                        ui,
+                        Vec2::splat(24.0),
+                        true,
+                        false,
+                        p,
+                        |painter, r, col| {
+                            paint_sidebar_toggle_icon(painter, r, true, col);
+                        },
+                    )
+                    .on_hover_text(tr(lang, "sidebar.expand"))
+                    .clicked()
+                    {
+                        let shared = shared_state(ui.ctx());
+                        shared.lock().unwrap().sidebar_collapsed = false;
+                    }
+                    ui.separator();
+                    let is_pc_active = active_virtual == Some(VirtualView::ThisPc);
+                    if icon_button(
+                        ui,
+                        Vec2::splat(26.0),
+                        true,
+                        is_pc_active,
+                        p,
+                        |painter, r, col| {
+                            paint_this_pc_icon(painter, r, if is_pc_active { p.accent } else { col });
+                        },
+                    )
+                    .on_hover_text(tr(lang, "nav.this_pc"))
+                    .clicked()
+                    {
+                        actions.push(UiAction::OpenThisPc(pane_id));
+                    }
+                    for (key, path) in known_folders.iter().take(7) {
+                        let label = known_folder_label(lang, key);
+                        let kind = KnownFolderKind::from_key(key);
+                        let is_active_row = active_virtual.is_none()
+                            && crate::fs_core::watcher::paths_equal_ci(&active_path, path);
+                        let resp = icon_button(
+                            ui,
+                            Vec2::splat(26.0),
+                            true,
+                            is_active_row,
+                            p,
+                            |painter, r, col| {
+                                paint_known_folder_icon(painter, r, kind, col, p);
+                            },
+                        )
+                        .on_hover_text(label);
+                        if resp.clicked() {
+                            actions.push(UiAction::Navigate {
+                                pane_id,
+                                path: path.clone(),
+                            });
+                        }
+                        if resp.middle_clicked() {
+                            actions.push(UiAction::OpenInNewTab {
+                                pane_id,
+                                path: path.clone(),
+                            });
+                        }
+                    }
+                    ui.separator();
+                    for d in drives {
+                        let is_active_drive = active_virtual.is_none()
+                            && crate::fs_core::watcher::paths_equal_ci(&active_path, &d.path);
+                        let resp = icon_button(
+                            ui,
+                            Vec2::splat(26.0),
+                            true,
+                            is_active_drive,
+                            p,
+                            |painter, r, _col| {
+                                paint_drive_icon(painter, r, d.kind, p);
+                            },
+                        )
+                        .on_hover_text(drive_display_title(lang, d));
+                        if resp.clicked() {
+                            actions.push(UiAction::Navigate {
+                                pane_id,
+                                path: d.path.clone(),
+                            });
+                        }
+                        if resp.middle_clicked() {
+                            actions.push(UiAction::OpenInNewTab {
+                                pane_id,
+                                path: d.path.clone(),
+                            });
+                        }
+                    }
+                    ui.separator();
+                    if icon_button(
+                        ui,
+                        Vec2::splat(26.0),
+                        true,
+                        false,
+                        p,
+                        |painter, r, col| {
+                            paint_trash_icon(painter, r, col);
+                        },
+                    )
+                    .on_hover_text(tr(lang, "sidebar.recycle_bin"))
+                    .clicked()
+                    {
+                        actions.push(UiAction::OpenRecycleBin);
+                    }
+                });
+            });
         return actions;
     }
 
     // Top collapse header
+    let quick_collapsed = collapsed_sections.contains("quick_access");
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(tr(lang, "sidebar.quick_access"))
-                .small()
-                .strong()
-                .color(p.text_muted),
+        collapsible_section_header(
+            ui,
+            "quick_access",
+            tr(lang, "sidebar.quick_access"),
+            quick_collapsed,
+            p,
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if icon_button(
@@ -169,95 +214,116 @@ pub fn render_sidebar(
         .id_salt("velofm_sidebar_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            // 0. This PC Overview row
-            let is_this_pc = active_virtual == Some(VirtualView::ThisPc);
-            let pc_resp = sidebar_this_pc_row(ui, tr(lang, "nav.this_pc"), is_this_pc, p);
-            if pc_resp.clicked() {
-                actions.push(UiAction::OpenThisPc(pane_id));
-            }
-            ui.add_space(4.0);
+            if !quick_collapsed {
+                // 0. This PC Overview row
+                let is_this_pc = active_virtual == Some(VirtualView::ThisPc);
+                let pc_resp = sidebar_this_pc_row(ui, tr(lang, "nav.this_pc"), is_this_pc, p);
+                if pc_resp.clicked() {
+                    actions.push(UiAction::OpenThisPc(pane_id));
+                }
+                pc_resp.context_menu(|ui| {
+                    if ui.button(tr(lang, "action.open")).clicked() {
+                        actions.push(UiAction::OpenThisPc(pane_id));
+                        ui.close_menu();
+                    }
+                    if ui.button(tr(lang, "net.hub_title")).clicked() {
+                        actions.push(UiAction::OpenNetworkHub(NetworkHubTab::Connect));
+                        ui.close_menu();
+                    }
+                    if ui.button(tr(lang, "nav.refresh")).clicked() {
+                        actions.push(UiAction::RefreshPane(pane_id));
+                        ui.close_menu();
+                    }
+                });
+                ui.add_space(4.0);
 
-            // 1. Known Folders (with distinct icons, active highlight, middle-click, context menu, and drop target)
-            for (key, path) in known_folders {
-                let label = known_folder_label(lang, key);
-                let kind = KnownFolderKind::from_key(key);
-                let is_active_row = active_virtual.is_none()
-                    && crate::fs_core::watcher::paths_equal_ci(&active_path, path);
-                let resp = sidebar_known_folder_row(ui, label, kind, is_active_row, p);
-                let is_pinned = pinned.iter().any(|pi| pi.path == *path);
-                attach_folder_interactions(
-                    ui,
-                    &resp,
-                    path,
-                    pane_id,
-                    is_pinned,
-                    true,
-                    snap,
-                    &mut actions,
-                );
-            }
+                // 1. Known Folders (with distinct icons, active highlight, middle-click, context menu, and drop target)
+                for (key, path) in known_folders {
+                    let label = known_folder_label(lang, key);
+                    let kind = KnownFolderKind::from_key(key);
+                    let is_active_row = active_virtual.is_none()
+                        && crate::fs_core::watcher::paths_equal_ci(&active_path, path);
+                    let resp = sidebar_known_folder_row(ui, label, kind, is_active_row, p);
+                    let is_pinned = pinned.iter().any(|pi| pi.path == *path);
+                    attach_folder_interactions(
+                        ui,
+                        &resp,
+                        path,
+                        pane_id,
+                        is_pinned,
+                        true,
+                        snap,
+                        &mut actions,
+                    );
+                }
 
-            ui.add_space(8.0);
+                ui.add_space(8.0);
+            }
 
             // 2. Pinned Folders (supports drop-to-pin, middle-click, and context menu)
-            section_header(ui, tr(lang, "sidebar.pinned"), p);
-            let pinned_drop_zone = ui.vertical(|ui| {
-                if pinned.is_empty() {
-                    ui.label(
-                        RichText::new(tr(lang, "sidebar.empty_pinned"))
-                            .small()
-                            .color(p.text_muted),
-                    );
-                } else {
-                    for item in pinned {
-                        ui.horizontal(|ui| {
-                            let avail = (ui.available_width() - 24.0).max(60.0);
-                            ui.allocate_ui(Vec2::new(avail, 22.0), |ui| {
-                                let resp = sidebar_folder_row(ui, &item.label, p.info, p);
-                                attach_folder_interactions(
-                                    ui,
-                                    &resp,
-                                    &item.path,
-                                    pane_id,
-                                    true,
-                                    true,
-                                    snap,
-                                    &mut actions,
-                                );
+            let pinned_collapsed = collapsed_sections.contains("pinned");
+            collapsible_section_header(ui, "pinned", tr(lang, "sidebar.pinned"), pinned_collapsed, p);
+            if !pinned_collapsed {
+                let pinned_drop_zone = ui.vertical(|ui| {
+                    if pinned.is_empty() {
+                        ui.label(
+                            RichText::new(tr(lang, "sidebar.empty_pinned"))
+                                .small()
+                                .color(p.text_muted),
+                        );
+                    } else {
+                        for item in pinned {
+                            let is_active_pin = active_virtual.is_none()
+                                && crate::fs_core::watcher::paths_equal_ci(&active_path, &item.path);
+                            ui.horizontal(|ui| {
+                                let avail = (ui.available_width() - 24.0).max(60.0);
+                                ui.allocate_ui(Vec2::new(avail, 22.0), |ui| {
+                                    let resp = sidebar_folder_row(ui, &item.label, p.info, is_active_pin, p);
+                                    attach_folder_interactions(
+                                        ui,
+                                        &resp,
+                                        &item.path,
+                                        pane_id,
+                                        true,
+                                        true,
+                                        snap,
+                                        &mut actions,
+                                    );
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if icon_button(
+                                        ui,
+                                        Vec2::splat(18.0),
+                                        true,
+                                        false,
+                                        p,
+                                        |painter, r, col| {
+                                            paint_nav_icon(painter, r, NavIconKind::Close, col);
+                                        },
+                                    )
+                                    .on_hover_text(tr(lang, "action.unpin"))
+                                    .clicked()
+                                    {
+                                        actions.push(UiAction::UnpinFolder(item.path.clone()));
+                                    }
+                                });
                             });
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if icon_button(
-                                    ui,
-                                    Vec2::splat(18.0),
-                                    true,
-                                    false,
-                                    p,
-                                    |painter, r, col| {
-                                        paint_nav_icon(painter, r, NavIconKind::Close, col);
-                                    },
-                                )
-                                .on_hover_text(tr(lang, "action.unpin"))
-                                .clicked()
-                                {
-                                    actions.push(UiAction::UnpinFolder(item.path.clone()));
-                                }
-                            });
-                        });
+                        }
                     }
-                }
-            });
-            if let Some(payload) = DragAndDrop::payload::<DragPathsPayload>(ui.ctx()) {
-                if pinned_drop_zone.response.hovered() {
-                    ui.painter().rect_stroke(
-                        pinned_drop_zone.response.rect,
-                        CornerRadius::same(4),
-                        Stroke::new(1.5_f32, p.accent),
-                        egui::StrokeKind::Inside,
-                    );
-                    if ui.input(|i| i.pointer.any_released()) {
-                        for path in &payload.paths {
-                            if path.is_dir() {
-                                actions.push(UiAction::PinFolder(path.clone()));
+                });
+                if let Some(payload) = DragAndDrop::payload::<DragPathsPayload>(ui.ctx()) {
+                    if pinned_drop_zone.response.hovered() {
+                        ui.painter().rect_stroke(
+                            pinned_drop_zone.response.rect,
+                            CornerRadius::same(4),
+                            Stroke::new(1.5_f32, p.accent),
+                            egui::StrokeKind::Inside,
+                        );
+                        if ui.input(|i| i.pointer.any_released()) {
+                            for path in &payload.paths {
+                                if path.is_dir() {
+                                    actions.push(UiAction::PinFolder(path.clone()));
+                                }
                             }
                         }
                     }
@@ -267,86 +333,96 @@ pub fn render_sidebar(
             ui.add_space(8.0);
 
             // 3. Drives / This PC
-            section_header(ui, tr(lang, "sidebar.drives"), p);
-            for drive in drives {
-                let is_active_drive = active_virtual.is_none()
-                    && crate::fs_core::watcher::paths_equal_ci(&active_path, &drive.path);
-                let resp = drive_row(ui, drive, lang, is_active_drive, p);
-                let is_pinned = pinned.iter().any(|pi| pi.path == drive.path);
-                if drive.kind == DriveKind::Network {
-                    if resp.clicked() {
-                        actions.push(UiAction::Navigate {
-                            pane_id,
-                            path: drive.path.clone(),
-                        });
-                    }
-                    if resp.middle_clicked() {
-                        actions.push(UiAction::OpenInNewTab {
-                            pane_id,
-                            path: drive.path.clone(),
-                        });
-                    }
-                    resp.context_menu(|ui| {
-                        if ui.button(tr(lang, "action.open")).clicked() {
+            let drives_collapsed = collapsed_sections.contains("drives");
+            collapsible_section_header(ui, "drives", tr(lang, "sidebar.drives"), drives_collapsed, p);
+            if !drives_collapsed {
+                for drive in drives {
+                    let is_active_drive = active_virtual.is_none()
+                        && crate::fs_core::watcher::paths_equal_ci(&active_path, &drive.path);
+                    let resp = drive_row(ui, drive, lang, is_active_drive, p);
+                    let is_pinned = pinned.iter().any(|pi| pi.path == drive.path);
+                    if drive.kind == DriveKind::Network {
+                        if resp.clicked() {
                             actions.push(UiAction::Navigate {
                                 pane_id,
                                 path: drive.path.clone(),
                             });
-                            ui.close_menu();
                         }
-                        if ui.button(tr(lang, "action.open_new_tab")).clicked() {
+                        if resp.middle_clicked() {
                             actions.push(UiAction::OpenInNewTab {
                                 pane_id,
                                 path: drive.path.clone(),
                             });
-                            ui.close_menu();
                         }
-                        if let Some(ref unc) = drive.remote_target {
-                            if ui.button(tr(lang, "net.copy_unc")).clicked() {
-                                ui.ctx().copy_text(unc.clone());
+                        resp.context_menu(|ui| {
+                            if ui.button(tr(lang, "action.open")).clicked() {
+                                actions.push(UiAction::Navigate {
+                                    pane_id,
+                                    path: drive.path.clone(),
+                                });
                                 ui.close_menu();
                             }
-                        }
-                        ui.separator();
-                        if ui
-                            .button(RichText::new(tr(lang, "net.disconnect")).color(p.error))
-                            .clicked()
-                        {
-                            actions.push(UiAction::DisconnectNetworkDrive {
-                                target: drive.letter.clone(),
-                                force: false,
-                            });
-                            ui.close_menu();
-                        }
-                    });
-                    handle_folder_drop_target(
-                        ui,
-                        &resp,
-                        &drive.path,
-                        pane_id,
-                        snap.config.drag_drop_policy,
-                        p,
-                        &mut actions,
-                    );
-                } else {
-                    attach_folder_interactions(
-                        ui,
-                        &resp,
-                        &drive.path,
-                        pane_id,
-                        is_pinned,
-                        true,
-                        snap,
-                        &mut actions,
-                    );
+                            if ui.button(tr(lang, "action.open_new_tab")).clicked() {
+                                actions.push(UiAction::OpenInNewTab {
+                                    pane_id,
+                                    path: drive.path.clone(),
+                                });
+                                ui.close_menu();
+                            }
+                            if let Some(ref unc) = drive.remote_target {
+                                if ui.button(tr(lang, "net.copy_unc")).clicked() {
+                                    ui.ctx().copy_text(unc.clone());
+                                    ui.close_menu();
+                                }
+                            }
+                            ui.separator();
+                            if ui
+                                .button(RichText::new(tr(lang, "net.disconnect")).color(p.error))
+                                .clicked()
+                            {
+                                actions.push(UiAction::DisconnectNetworkDrive {
+                                    target: drive.letter.clone(),
+                                    force: false,
+                                });
+                                ui.close_menu();
+                            }
+                        });
+                        handle_folder_drop_target(
+                            ui,
+                            &resp,
+                            &drive.path,
+                            pane_id,
+                            snap.config.drag_drop_policy,
+                            p,
+                            &mut actions,
+                        );
+                    } else {
+                        attach_folder_interactions(
+                            ui,
+                            &resp,
+                            &drive.path,
+                            pane_id,
+                            is_pinned,
+                            true,
+                            snap,
+                            &mut actions,
+                        );
+                    }
                 }
             }
 
             ui.add_space(8.0);
 
             // 3b. Network & Remote Connections (Saved SMB/WebDAV/FTP/SFTP + WSL + LAN Discovery)
+            let net_collapsed = collapsed_sections.contains("network");
             ui.horizontal(|ui| {
-                section_header(ui, tr(lang, "net.sidebar_section"), p);
+                collapsible_section_header(
+                    ui,
+                    "network",
+                    tr(lang, "net.sidebar_section"),
+                    net_collapsed,
+                    p,
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if icon_button(
                         ui,
@@ -365,87 +441,119 @@ pub fn render_sidebar(
                     }
                 });
             });
-            for loc in &snap.config.saved_network_locations {
-                let title = if loc.name.trim().is_empty() {
-                    loc.host.as_str()
-                } else {
-                    loc.name.as_str()
-                };
-                let resp = network_bookmark_row(ui, title, loc.protocol, p);
-                if resp.clicked() {
-                    actions.push(UiAction::ConnectNetworkLocation(loc.clone()));
-                }
-                resp.context_menu(|ui| {
-                    if ui.button(tr(lang, "net.connect_open")).clicked() {
+            if !net_collapsed {
+                for loc in &snap.config.saved_network_locations {
+                    let title = if loc.name.trim().is_empty() {
+                        loc.host.as_str()
+                    } else {
+                        loc.name.as_str()
+                    };
+                    let resp = network_bookmark_row(ui, title, loc.protocol, p);
+                    if resp.clicked() {
                         actions.push(UiAction::ConnectNetworkLocation(loc.clone()));
-                        ui.close_menu();
                     }
-                    if ui
-                        .button(
-                            RichText::new(tr(lang, "sidebar.delete_workspace")).color(p.error),
-                        )
-                        .clicked()
-                    {
-                        actions.push(UiAction::RemoveSavedNetworkLocation(loc.id.clone()));
-                        ui.close_menu();
-                    }
-                });
-            }
-            for distro in &wsl_distros {
-                let is_active_wsl = active_virtual.is_none()
-                    && crate::fs_core::watcher::paths_equal_ci(&active_path, &distro.unc_path);
-                let resp = wsl_distro_row(ui, &distro.name, is_active_wsl, p);
-                if resp.clicked() {
-                    actions.push(UiAction::Navigate {
-                        pane_id,
-                        path: distro.unc_path.clone(),
-                    });
-                } else if resp.middle_clicked() {
-                    actions.push(UiAction::OpenInNewTab {
-                        pane_id,
-                        path: distro.unc_path.clone(),
+                    resp.context_menu(|ui| {
+                        if ui.button(tr(lang, "net.connect_open")).clicked() {
+                            actions.push(UiAction::ConnectNetworkLocation(loc.clone()));
+                            ui.close_menu();
+                        }
+                        if ui
+                            .button(
+                                RichText::new(tr(lang, "network.remove_saved")).color(p.error),
+                            )
+                            .clicked()
+                        {
+                            actions.push(UiAction::RemoveSavedNetworkLocation(loc.id.clone()));
+                            ui.close_menu();
+                        }
                     });
                 }
-            }
-            let lan_resp = lan_browse_row(ui, tr(lang, "net.browse_lan"), p);
-            if lan_resp.clicked() {
-                actions.push(UiAction::OpenNetworkHub(NetworkHubTab::Discover));
+                for distro in &wsl_distros {
+                    let is_active_wsl = active_virtual.is_none()
+                        && crate::fs_core::watcher::paths_equal_ci(&active_path, &distro.unc_path);
+                    let resp = wsl_distro_row(ui, &distro.name, is_active_wsl, p);
+                    if resp.clicked() {
+                        actions.push(UiAction::Navigate {
+                            pane_id,
+                            path: distro.unc_path.clone(),
+                        });
+                    } else if resp.middle_clicked() {
+                        actions.push(UiAction::OpenInNewTab {
+                            pane_id,
+                            path: distro.unc_path.clone(),
+                        });
+                    }
+                    resp.context_menu(|ui| {
+                        if ui.button(tr(lang, "action.open")).clicked() {
+                            actions.push(UiAction::Navigate {
+                                pane_id,
+                                path: distro.unc_path.clone(),
+                            });
+                            ui.close_menu();
+                        }
+                        if ui.button(tr(lang, "action.open_new_tab")).clicked() {
+                            actions.push(UiAction::OpenInNewTab {
+                                pane_id,
+                                path: distro.unc_path.clone(),
+                            });
+                            ui.close_menu();
+                        }
+                        if ui.button(tr(lang, "action.copy_path")).clicked() {
+                            actions.push(UiAction::CopyPathText(vec![distro.unc_path.clone()]));
+                            ui.close_menu();
+                        }
+                        if ui.button(tr(lang, "action.open_ext_terminal")).clicked() {
+                            actions.push(UiAction::OpenExternalTerminalAt(distro.unc_path.clone()));
+                            ui.close_menu();
+                        }
+                    });
+                }
+                let lan_resp = lan_browse_row(ui, tr(lang, "net.browse_lan"), p);
+                if lan_resp.clicked() {
+                    actions.push(UiAction::OpenNetworkHub(NetworkHubTab::Discover));
+                }
             }
 
             ui.add_space(8.0);
 
             // 4. Lazy Expandable Directory Tree (zero-clone Arc reads)
-            section_header(ui, tr(lang, "sidebar.tree"), p);
-            for drive in drives {
-                let root_label = format!(
-                    "{} ({})",
-                    if drive.label.is_empty() {
-                        tr(lang, "sidebar.drive_fallback")
-                    } else {
-                        &drive.label
-                    },
-                    drive.letter
-                );
-                render_tree_node(
-                    ui,
-                    &drive.path,
-                    &root_label,
-                    0,
-                    pane_id,
-                    pinned,
-                    &expanded,
-                    &children_map,
-                    &loading_set,
-                    snap,
-                    &mut actions,
-                );
+            let tree_collapsed = collapsed_sections.contains("tree");
+            collapsible_section_header(ui, "tree", tr(lang, "sidebar.tree"), tree_collapsed, p);
+            if !tree_collapsed {
+                for drive in drives {
+                    let root_label = format!(
+                        "{} ({})",
+                        if drive.label.is_empty() {
+                            tr(lang, "sidebar.drive_fallback")
+                        } else {
+                            &drive.label
+                        },
+                        drive.letter
+                    );
+                    render_tree_node(
+                        ui,
+                        &drive.path,
+                        &root_label,
+                        0,
+                        pane_id,
+                        pinned,
+                        &expanded,
+                        &children_map,
+                        &loading_set,
+                        &active_path,
+                        active_virtual,
+                        snap,
+                        &mut actions,
+                    );
+                }
             }
 
             ui.add_space(8.0);
 
             // 5. Color Tags Filter
+            let tags_collapsed = collapsed_sections.contains("tags");
             ui.horizontal(|ui| {
-                section_header(ui, tr(lang, "sidebar.tags"), p);
+                collapsible_section_header(ui, "tags", tr(lang, "sidebar.tags"), tags_collapsed, p);
                 if active_tag_filter.is_some() {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
@@ -465,22 +573,30 @@ pub fn render_sidebar(
                     });
                 }
             });
-
-            for tag in TagColor::ALL {
-                let count = snap.tags.values().filter(|&&t| t == tag).count();
-                let is_active = active_tag_filter == Some(tag);
-                let label = tr(lang, tag.i18n_key());
-                if tag_filter_row(ui, tag, label, count, is_active, p) {
-                    let next = if is_active { None } else { Some(tag) };
-                    actions.push(UiAction::FilterByTag(next));
+            if !tags_collapsed {
+                for tag in TagColor::ALL {
+                    let count = snap.tags.values().filter(|&&t| t == tag).count();
+                    let is_active = active_tag_filter == Some(tag);
+                    let label = tr(lang, tag.i18n_key());
+                    if tag_filter_row(ui, tag, label, count, is_active, p) {
+                        let next = if is_active { None } else { Some(tag) };
+                        actions.push(UiAction::FilterByTag(next));
+                    }
                 }
             }
 
             ui.add_space(8.0);
 
             // 6. Saved Workspaces
+            let ws_collapsed = collapsed_sections.contains("workspaces");
             ui.horizontal(|ui| {
-                section_header(ui, tr(lang, "sidebar.workspaces"), p);
+                collapsible_section_header(
+                    ui,
+                    "workspaces",
+                    tr(lang, "sidebar.workspaces"),
+                    ws_collapsed,
+                    p,
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if icon_button(
                         ui,
@@ -499,66 +615,89 @@ pub fn render_sidebar(
                     }
                 });
             });
-            if workspaces.is_empty() {
-                ui.label(
-                    RichText::new(tr(lang, "sidebar.empty_workspaces"))
-                        .small()
-                        .color(p.text_muted),
-                );
-            } else {
-                for ws in workspaces {
-                    ui.horizontal(|ui| {
-                        let avail = (ui.available_width() - 24.0).max(60.0);
-                        ui.allocate_ui(Vec2::new(avail, 22.0), |ui| {
-                            let resp = workspace_row(ui, &ws.name, p);
-                            if resp.clicked() {
-                                actions.push(UiAction::LoadWorkspace(ws.name.clone()));
-                            }
-                            resp.context_menu(|ui| {
-                                if ui.button(tr(lang, "action.open")).clicked() {
+            if !ws_collapsed {
+                if workspaces.is_empty() {
+                    ui.label(
+                        RichText::new(tr(lang, "sidebar.empty_workspaces"))
+                            .small()
+                            .color(p.text_muted),
+                    );
+                } else {
+                    for ws in workspaces {
+                        ui.horizontal(|ui| {
+                            let avail = (ui.available_width() - 24.0).max(60.0);
+                            ui.allocate_ui(Vec2::new(avail, 22.0), |ui| {
+                                let resp = workspace_row(ui, &ws.name, p);
+                                if resp.clicked() {
                                     actions.push(UiAction::LoadWorkspace(ws.name.clone()));
-                                    ui.close_menu();
                                 }
-                                if ui
-                                    .button(
-                                        RichText::new(tr(lang, "sidebar.delete_workspace"))
-                                            .color(p.error),
-                                    )
-                                    .clicked()
+                                resp.context_menu(|ui| {
+                                    if ui.button(tr(lang, "action.open")).clicked() {
+                                        actions.push(UiAction::LoadWorkspace(ws.name.clone()));
+                                        ui.close_menu();
+                                    }
+                                    if ui
+                                        .button(
+                                            RichText::new(tr(lang, "sidebar.delete_workspace"))
+                                                .color(p.error),
+                                        )
+                                        .clicked()
+                                    {
+                                        actions.push(UiAction::DeleteWorkspace(ws.name.clone()));
+                                        ui.close_menu();
+                                    }
+                                });
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if icon_button(
+                                    ui,
+                                    Vec2::splat(18.0),
+                                    true,
+                                    false,
+                                    p,
+                                    |painter, r, col| {
+                                        paint_nav_icon(painter, r, NavIconKind::Close, col);
+                                    },
+                                )
+                                .on_hover_text(tr(lang, "sidebar.delete_workspace"))
+                                .clicked()
                                 {
                                     actions.push(UiAction::DeleteWorkspace(ws.name.clone()));
-                                    ui.close_menu();
                                 }
                             });
                         });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if icon_button(
-                                ui,
-                                Vec2::splat(18.0),
-                                true,
-                                false,
-                                p,
-                                |painter, r, col| {
-                                    paint_nav_icon(painter, r, NavIconKind::Close, col);
-                                },
-                            )
-                            .on_hover_text(tr(lang, "sidebar.delete_workspace"))
-                            .clicked()
-                            {
-                                actions.push(UiAction::DeleteWorkspace(ws.name.clone()));
-                            }
-                        });
-                    });
+                    }
                 }
             }
 
             ui.add_space(8.0);
             ui.separator();
 
-            // 7. Recycle Bin Shortcut (vector trash icon)
+            // 7. Recycle Bin Shortcut (vector trash icon + drag-drop-to-trash)
             let rb_resp = recycle_bin_row(ui, tr(lang, "sidebar.recycle_bin"), p);
             if rb_resp.clicked() {
                 actions.push(UiAction::OpenRecycleBin);
+            }
+            if let Some(payload) = DragAndDrop::payload::<DragPathsPayload>(ui.ctx()) {
+                if !payload.paths.is_empty() && rb_resp.hovered() {
+                    ui.painter().rect_filled(
+                        rb_resp.rect,
+                        CornerRadius::same(4),
+                        with_alpha(p.error, 26),
+                    );
+                    ui.painter().rect_stroke(
+                        rb_resp.rect,
+                        CornerRadius::same(4),
+                        Stroke::new(1.5_f32, p.error),
+                        egui::StrokeKind::Inside,
+                    );
+                    if ui.input(|i| i.pointer.any_released()) {
+                        actions.push(UiAction::RequestDelete {
+                            paths: payload.paths.clone(),
+                            permanent: false,
+                        });
+                    }
+                }
             }
             rb_resp.context_menu(|ui| {
                 if ui.button(tr(lang, "action.open")).clicked() {
@@ -580,9 +719,76 @@ pub fn render_sidebar(
     actions
 }
 
-fn section_header(ui: &mut egui::Ui, title: &str, p: &ThemePalette) {
+fn collapsible_section_header(
+    ui: &mut egui::Ui,
+    section_key: &'static str,
+    title: &str,
+    collapsed: bool,
+    p: &ThemePalette,
+) {
     ui.add_space(2.0);
-    ui.label(RichText::new(title).small().strong().color(p.text_muted));
+    let resp = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let (chev_r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+            paint_nav_icon(
+                ui.painter(),
+                chev_r,
+                if collapsed {
+                    NavIconKind::ChevronRight
+                } else {
+                    NavIconKind::ChevronDown
+                },
+                p.text_muted,
+            );
+            ui.add(
+                egui::Label::new(RichText::new(title).small().strong().color(p.text_muted))
+                    .truncate()
+                    .selectable(false),
+            );
+        })
+        .response
+        .interact(Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    if resp.clicked() {
+        let shared = shared_state(ui.ctx());
+        let mut g = shared.lock().unwrap();
+        if !g.collapsed_sidebar_sections.remove(section_key) {
+            g.collapsed_sidebar_sections.insert(section_key);
+        }
+    }
+}
+
+fn paint_truncated_text(
+    painter: &egui::Painter,
+    x: f32,
+    y_center: f32,
+    max_right: f32,
+    text: &str,
+    font_id: FontId,
+    color: Color32,
+) {
+    let max_w = (max_right - x).max(16.0);
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_string(),
+        egui::TextFormat {
+            font_id,
+            color,
+            ..Default::default()
+        },
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: max_w,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let galley = painter.layout_job(job);
+    painter.galley(
+        Pos2::new(x, y_center - galley.size().y * 0.5),
+        galley,
+        color,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -741,12 +947,14 @@ fn sidebar_this_pc_row(
         Vec2::splat(14.0),
     );
     paint_this_pc_icon(ui.painter(), icon_rect, p.accent);
-    ui.painter().text(
-        Pos2::new(icon_rect.right() + 6.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
+    paint_truncated_text(
+        ui.painter(),
+        icon_rect.right() + 6.0,
+        rect.center().y,
+        rect.right() - 6.0,
         label,
         egui::FontId::proportional(13.0),
-        if active { p.accent } else { p.text_primary },
+        p.text_primary,
     );
     resp
 }
@@ -775,9 +983,11 @@ fn network_bookmark_row(
     } else {
         paint_network_icon(ui.painter(), icon_rect, p.accent);
     }
-    ui.painter().text(
-        Pos2::new(icon_rect.right() + 6.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
+    paint_truncated_text(
+        ui.painter(),
+        icon_rect.right() + 6.0,
+        rect.center().y,
+        rect.right() - 42.0,
         label,
         egui::FontId::proportional(12.5),
         p.text_primary,
@@ -813,9 +1023,11 @@ fn wsl_distro_row(
         Vec2::splat(13.0),
     );
     paint_linux_icon(ui.painter(), icon_rect, p.warning);
-    ui.painter().text(
-        Pos2::new(icon_rect.right() + 6.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
+    paint_truncated_text(
+        ui.painter(),
+        icon_rect.right() + 6.0,
+        rect.center().y,
+        rect.right() - 6.0,
         label,
         egui::FontId::proportional(12.5),
         p.text_primary,
@@ -835,9 +1047,11 @@ fn lan_browse_row(ui: &mut egui::Ui, label: &str, p: &ThemePalette) -> Response 
         Vec2::splat(13.0),
     );
     paint_network_icon(ui.painter(), icon_rect, p.text_secondary);
-    ui.painter().text(
-        Pos2::new(icon_rect.right() + 6.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
+    paint_truncated_text(
+        ui.painter(),
+        icon_rect.right() + 6.0,
+        rect.center().y,
+        rect.right() - 6.0,
         label,
         egui::FontId::proportional(12.0),
         if resp.hovered() {
@@ -880,9 +1094,11 @@ fn sidebar_known_folder_row(
         KnownFolderKind::Home => p.accent,
     };
     paint_known_folder_icon(ui.painter(), icon_rect, kind, icon_col, p);
-    ui.painter().text(
-        Pos2::new(icon_rect.right() + 6.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
+    paint_truncated_text(
+        ui.painter(),
+        icon_rect.right() + 6.0,
+        rect.center().y,
+        rect.right() - 6.0,
         label,
         egui::FontId::proportional(13.0),
         p.text_primary,
@@ -894,22 +1110,29 @@ fn sidebar_folder_row(
     ui: &mut egui::Ui,
     label: &str,
     icon_color: Color32,
+    active: bool,
     p: &ThemePalette,
 ) -> Response {
     let desired = Vec2::new(ui.available_width(), 22.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
-    if resp.hovered() {
+    if active {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), p.bg_selected);
+        paint_active_accent_bar(ui.painter(), rect, p);
+    } else if resp.hovered() {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(4), p.bg_hover);
     }
     let icon_rect = Rect::from_min_size(
-        Pos2::new(rect.left() + 4.0, rect.center().y - 7.0),
+        Pos2::new(rect.left() + 6.0, rect.center().y - 7.0),
         Vec2::splat(14.0),
     );
     paint_folder_icon(ui.painter(), icon_rect, icon_color, p.border_strong);
-    ui.painter().text(
-        Pos2::new(icon_rect.right() + 6.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
+    paint_truncated_text(
+        ui.painter(),
+        icon_rect.right() + 6.0,
+        rect.center().y,
+        rect.right() - 4.0,
         label,
         egui::FontId::proportional(13.0),
         p.text_primary,
@@ -929,9 +1152,11 @@ fn workspace_row(ui: &mut egui::Ui, name: &str, p: &ThemePalette) -> Response {
         Vec2::splat(13.0),
     );
     paint_workspace_icon(ui.painter(), icon_rect, p.accent);
-    ui.painter().text(
-        Pos2::new(icon_rect.right() + 6.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
+    paint_truncated_text(
+        ui.painter(),
+        icon_rect.right() + 6.0,
+        rect.center().y,
+        rect.right() - 4.0,
         name,
         egui::FontId::proportional(12.5),
         p.text_primary,
@@ -959,9 +1184,11 @@ fn recycle_bin_row(ui: &mut egui::Ui, label: &str, p: &ThemePalette) -> Response
             p.text_secondary
         },
     );
-    ui.painter().text(
-        Pos2::new(icon_rect.right() + 6.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
+    paint_truncated_text(
+        ui.painter(),
+        icon_rect.right() + 6.0,
+        rect.center().y,
+        rect.right() - 6.0,
         label,
         egui::FontId::proportional(12.5),
         if resp.hovered() {
@@ -1017,19 +1244,23 @@ fn drive_row(
     paint_drive_icon(ui.painter(), icon_rect, drive.kind, p);
 
     let title = drive_display_title(lang, drive);
-    ui.painter().text(
-        Pos2::new(icon_rect.right() + 6.0, rect.top() + 12.0),
-        egui::Align2::LEFT_CENTER,
-        title,
+    paint_truncated_text(
+        ui.painter(),
+        icon_rect.right() + 6.0,
+        rect.top() + 12.0,
+        rect.right() - 6.0,
+        &title,
         egui::FontId::proportional(12.5),
         p.text_primary,
     );
 
     let mut y_cursor = rect.top() + 23.0;
     if let Some(ref unc) = drive.remote_target {
-        ui.painter().text(
-            Pos2::new(icon_rect.right() + 6.0, y_cursor + 3.0),
-            egui::Align2::LEFT_CENTER,
+        paint_truncated_text(
+            ui.painter(),
+            icon_rect.right() + 6.0,
+            y_cursor + 3.0,
+            rect.right() - 6.0,
             unc,
             egui::FontId::monospace(10.0),
             p.info,
@@ -1038,26 +1269,20 @@ fn drive_row(
     }
 
     if has_capacity {
-        // 4px capacity bar with recessed track + 1px visible border
+        // Inset 5px rounded capacity bar (warning >= 85%, critical >= 95%)
         let bar_rect = Rect::from_min_max(
             Pos2::new(icon_rect.right() + 6.0, y_cursor),
-            Pos2::new(rect.right() - 6.0, y_cursor + 4.0),
+            Pos2::new(rect.right() - 8.0, y_cursor + 5.0),
         );
         ui.painter()
             .rect_filled(bar_rect, CornerRadius::same(2), p.bg_recessed);
-        ui.painter().rect_stroke(
-            bar_rect,
-            CornerRadius::same(2),
-            Stroke::new(1.0_f32, p.border_strong),
-            egui::StrokeKind::Inside,
-        );
         let frac = drive.used_fraction();
         if frac > 0.0 {
-            let fill_w = (bar_rect.width() * frac).max(2.0);
+            let fill_w = (bar_rect.width() * frac).max(3.0);
             let fill_rect = Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_rect.height()));
-            let bar_color = if frac > 0.92 {
+            let bar_color = if frac >= 0.95 {
                 p.error
-            } else if frac > 0.80 {
+            } else if frac >= 0.85 {
                 p.warning
             } else {
                 p.accent
@@ -1075,10 +1300,12 @@ fn drive_row(
                 ("total", &format_bytes(drive.total_bytes)),
             ],
         );
-        ui.painter().text(
-            Pos2::new(icon_rect.right() + 6.0, y_cursor + 13.0),
-            egui::Align2::LEFT_CENTER,
-            cap_text,
+        paint_truncated_text(
+            ui.painter(),
+            icon_rect.right() + 6.0,
+            y_cursor + 14.0,
+            rect.right() - 6.0,
+            &cap_text,
             egui::FontId::proportional(10.5),
             p.text_muted,
         );
@@ -1098,6 +1325,8 @@ fn render_tree_node(
     expanded: &HashSet<PathBuf>,
     children_map: &HashMap<PathBuf, Vec<PathBuf>>,
     loading_set: &HashSet<PathBuf>,
+    active_path: &Path,
+    active_virtual: Option<VirtualView>,
     snap: &UiContextSnapshot<'_>,
     actions: &mut Vec<UiAction>,
 ) {
@@ -1106,16 +1335,22 @@ fn render_tree_node(
     }
     let p = snap.palette;
     let is_expanded = expanded.contains(path);
+    let is_active = active_virtual.is_none()
+        && crate::fs_core::watcher::paths_equal_ci(active_path, path);
     let indent = depth as f32 * 12.0;
     let desired = Vec2::new(ui.available_width(), 20.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
-    if resp.hovered() {
+    if is_active {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), p.bg_selected);
+        paint_active_accent_bar(ui.painter(), rect, p);
+    } else if resp.hovered() {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(4), p.bg_hover);
     }
 
     let chevron_rect = Rect::from_min_size(
-        Pos2::new(rect.left() + indent + 2.0, rect.top() + 2.0),
+        Pos2::new(rect.left() + indent + 4.0, rect.top() + 2.0),
         Vec2::splat(16.0),
     );
     paint_nav_icon(
@@ -1140,9 +1375,11 @@ fn render_tree_node(
     };
     paint_folder_icon(ui.painter(), icon_rect, folder_col, p.border_strong);
 
-    ui.painter().text(
-        Pos2::new(icon_rect.right() + 5.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
+    paint_truncated_text(
+        ui.painter(),
+        icon_rect.right() + 5.0,
+        rect.center().y,
+        rect.right() - 4.0,
         label,
         egui::FontId::proportional(12.5),
         p.text_primary,
@@ -1186,7 +1423,12 @@ fn render_tree_node(
                 ui.label(RichText::new("...").small().color(p.text_muted));
             });
         } else if let Some(children) = children_map.get(path) {
-            for child in children.iter().take(60) {
+            let limit_id = Id::new(("velofm_tree_limit", path));
+            let limit = ui
+                .ctx()
+                .data(|d| d.get_temp::<usize>(limit_id))
+                .unwrap_or(60);
+            for child in children.iter().take(limit) {
                 let child_name = child
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -1201,9 +1443,31 @@ fn render_tree_node(
                     expanded,
                     children_map,
                     loading_set,
+                    active_path,
+                    active_virtual,
                     snap,
                     actions,
                 );
+            }
+            if children.len() > limit {
+                let rem = (children.len() - limit).to_string();
+                let more_txt = tr_fmt(snap.lang, "sidebar.show_more", &[("count", &rem)]);
+                ui.horizontal(|ui| {
+                    ui.add_space(indent + 20.0);
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(more_txt).small().color(p.accent))
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(limit_id, limit + 100);
+                        });
+                    }
+                });
             }
         }
     }
@@ -1233,9 +1497,12 @@ fn tag_filter_row(
         tag,
         p.border,
     );
-    ui.painter().text(
-        Pos2::new(rect.left() + 23.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
+    let right_reserve = if count > 0 { 32.0 } else { 8.0 };
+    paint_truncated_text(
+        ui.painter(),
+        rect.left() + 23.0,
+        rect.center().y,
+        rect.right() - right_reserve,
         label,
         egui::FontId::proportional(12.5),
         if active {

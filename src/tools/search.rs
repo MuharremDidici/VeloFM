@@ -2,6 +2,7 @@ use crate::model::{FileEntry, SearchHit, SearchQuery};
 use ignore::{WalkBuilder, WalkState};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
+use rayon::prelude::*;
 use regex::{Regex, RegexBuilder};
 use std::cell::RefCell;
 use std::cmp::Reverse;
@@ -12,6 +13,21 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 thread_local! {
     static FILTER_MATCHER: RefCell<Matcher> = RefCell::new(Matcher::new(Config::DEFAULT));
+}
+
+#[inline]
+fn ascii_subseq_match(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let mut ni = 0usize;
+    let nlen = needle_lower.len();
+    for &b in haystack {
+        if b.to_ascii_lowercase() == needle_lower[ni] {
+            ni += 1;
+            if ni == nlen {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Optional metadata filters applied during deep recursive search.
@@ -31,19 +47,66 @@ pub fn fuzzy_filter_entries(entries: &[FileEntry], pattern: &str) -> Vec<usize> 
     }
 
     let pat = Pattern::parse(trimmed, CaseMatching::Smart, Normalization::Smart);
-    let mut buf = Vec::new();
-    let mut scored: Vec<(u32, usize)> = Vec::with_capacity(entries.len().min(256));
+    let ascii_needle: Option<Vec<u8>> = if trimmed.is_ascii()
+        && !trimmed
+            .bytes()
+            .any(|b| matches!(b, b'\'' | b'^' | b'$' | b'!' | b'|' | b' ' | b'\t'))
+    {
+        Some(trimmed.bytes().map(|b| b.to_ascii_lowercase()).collect())
+    } else {
+        None
+    };
 
-    FILTER_MATCHER.with(|cell| {
-        let mut matcher = cell.borrow_mut();
-        for (idx, entry) in entries.iter().enumerate() {
-            buf.clear();
-            let haystack = Utf32Str::new(&entry.name, &mut buf);
-            if let Some(score) = pat.score(haystack, &mut matcher) {
-                scored.push((score, idx));
+    let mut scored: Vec<(u32, usize)> = if entries.len() >= 4_096 {
+        entries
+            .par_chunks(2048)
+            .enumerate()
+            .map_init(
+                || (Matcher::new(Config::DEFAULT), Vec::<char>::with_capacity(128)),
+                |(matcher, buf), (chunk_idx, chunk)| {
+                    let base = chunk_idx * 2048;
+                    let mut local = Vec::with_capacity(64);
+                    for (offset, entry) in chunk.iter().enumerate() {
+                        if let Some(ref needle) = ascii_needle {
+                            if entry.name.is_ascii()
+                                && !ascii_subseq_match(entry.name.as_bytes(), needle)
+                            {
+                                continue;
+                            }
+                        }
+                        buf.clear();
+                        let haystack = Utf32Str::new(&entry.name, buf);
+                        if let Some(score) = pat.score(haystack, matcher) {
+                            local.push((score, base + offset));
+                        }
+                    }
+                    local
+                },
+            )
+            .reduce(Vec::new, |mut acc, mut part| {
+                acc.append(&mut part);
+                acc
+            })
+    } else {
+        let mut buf = Vec::with_capacity(128);
+        let mut local = Vec::with_capacity(entries.len().min(512));
+        FILTER_MATCHER.with(|cell| {
+            let mut matcher = cell.borrow_mut();
+            for (idx, entry) in entries.iter().enumerate() {
+                if let Some(ref needle) = ascii_needle {
+                    if entry.name.is_ascii() && !ascii_subseq_match(entry.name.as_bytes(), needle) {
+                        continue;
+                    }
+                }
+                buf.clear();
+                let haystack = Utf32Str::new(&entry.name, &mut buf);
+                if let Some(score) = pat.score(haystack, &mut matcher) {
+                    local.push((score, idx));
+                }
             }
-        }
-    });
+        });
+        local
+    };
 
     scored.sort_unstable_by_key(|&(score, idx)| (Reverse(score), idx));
     scored.into_iter().map(|(_, idx)| idx).collect()

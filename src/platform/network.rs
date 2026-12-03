@@ -612,13 +612,9 @@ pub fn enumerate_wsl_distros() -> Vec<WslDistro> {
         if let Some(distro_name) = reg_query_sz(child_key, "DistributionName") {
             let trimmed = distro_name.trim();
             if !trimmed.is_empty() {
-                let localhost_unc = PathBuf::from(format!(r"\\wsl.localhost\{trimmed}"));
-                let legacy_unc = PathBuf::from(format!(r"\\wsl$\{trimmed}"));
-                let unc_path = if localhost_unc.exists() || !legacy_unc.exists() {
-                    localhost_unc
-                } else {
-                    legacy_unc
-                };
+                // Use Windows 11 canonical \\wsl.localhost\<distro> UNC root directly without
+                // probing .exists(), which would cold-boot sleeping WSL VMs at startup.
+                let unc_path = PathBuf::from(format!(r"\\wsl.localhost\{trimmed}"));
                 distros.push(WslDistro {
                     name: trimmed.to_string(),
                     unc_path,

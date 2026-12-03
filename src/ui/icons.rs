@@ -1,18 +1,31 @@
 use crate::model::{DriveKind, FileEntry, GitFileStatus, TagColor};
-use crate::ui::theme::ThemePalette;
-use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, Vec2};
+use crate::ui::theme::{contrast_fg, ThemePalette};
+use egui::{
+    Align2, Color32, CornerRadius, CursorIcon, FontId, Painter, Pos2, Rect, Response, Sense,
+    Shape, Stroke, Vec2,
+};
 
 /// Semantic file category used for vector icon rendering and badges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileCategory {
     Folder,
     Code,
+    Config,
+    Markdown,
+    Pdf,
+    Spreadsheet,
+    Presentation,
+    Database,
     Image,
     Archive,
     Audio,
     Video,
     Doc,
     Exe,
+    Font,
+    DiskImage,
+    System,
+    Shortcut,
     Binary,
 }
 
@@ -64,35 +77,45 @@ impl KnownFolderKind {
     }
 }
 
-pub fn classify_entry(entry: &FileEntry) -> FileCategory {
-    if entry.is_dir() {
-        return FileCategory::Folder;
-    }
-    match entry.extension.to_ascii_lowercase().as_str() {
-        "rs" | "toml" | "py" | "js" | "ts" | "tsx" | "jsx" | "c" | "cpp" | "cc" | "h" | "hpp"
-        | "go" | "java" | "cs" | "rb" | "php" | "html" | "css" | "scss" | "sql" | "sh" | "lua"
-        | "zig" | "kt" | "swift" => FileCategory::Code,
+fn classify_ext_lower(ext: &str) -> FileCategory {
+    match ext {
+        "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "c" | "cpp" | "cc" | "h" | "hpp" | "go"
+        | "java" | "cs" | "rb" | "php" | "html" | "css" | "scss" | "sh" | "lua" | "zig"
+        | "kt" | "swift" | "vue" | "svelte" => FileCategory::Code,
+        "toml" | "json" | "jsonc" | "yaml" | "yml" | "xml" | "ini" | "cfg" | "conf" | "env"
+        | "lock" => FileCategory::Config,
+        "md" | "mdx" => FileCategory::Markdown,
+        "pdf" => FileCategory::Pdf,
+        "xlsx" | "xls" | "csv" | "tsv" | "ods" => FileCategory::Spreadsheet,
+        "pptx" | "ppt" | "odp" | "key" => FileCategory::Presentation,
+        "sql" | "db" | "sqlite" | "sqlite3" | "mdb" => FileCategory::Database,
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "svg" | "tiff" | "tif"
         | "avif" | "heic" => FileCategory::Image,
         "zip" | "7z" | "rar" | "tar" | "gz" | "xz" | "bz2" | "zst" => FileCategory::Archive,
         "mp3" | "wav" | "flac" | "ogg" | "aac" | "m4a" | "opus" | "wma" => FileCategory::Audio,
         "mp4" | "mkv" | "avi" | "mov" | "webm" | "wmv" | "flv" | "m4v" => FileCategory::Video,
-        "md" | "txt" | "pdf" | "doc" | "docx" | "rtf" | "odt" | "json" | "yaml" | "yml"
-        | "xml" | "csv" | "ini" | "cfg" | "conf" | "log" | "lock" => FileCategory::Doc,
+        "txt" | "doc" | "docx" | "rtf" | "odt" | "log" => FileCategory::Doc,
         "exe" | "msi" | "bat" | "ps1" | "cmd" | "com" | "appx" | "msix" => FileCategory::Exe,
+        "ttf" | "otf" | "woff" | "woff2" | "eot" => FileCategory::Font,
+        "iso" | "img" | "vhd" | "vhdx" | "dmg" => FileCategory::DiskImage,
+        "dll" | "sys" | "drv" | "so" | "dylib" => FileCategory::System,
+        "lnk" | "url" => FileCategory::Shortcut,
         _ => FileCategory::Binary,
     }
 }
 
-/// Returns a crisp icon badge label and semantic accent color for a `FileEntry`.
-pub fn entry_badge(entry: &FileEntry, palette: &ThemePalette) -> (&'static str, Color32) {
+pub fn classify_entry(entry: &FileEntry) -> FileCategory {
     if entry.is_dir() {
-        return ("[DIR]", palette.accent);
+        return FileCategory::Folder;
     }
     let ext = entry.extension.to_ascii_lowercase();
-    let accent = match ext.as_str() {
+    classify_ext_lower(&ext)
+}
+
+fn badge_for_ext_lower(ext: &str, cat: FileCategory, palette: &ThemePalette) -> (&'static str, Color32) {
+    let accent = match ext {
         "lock" => Color32::from_rgb(0xA3, 0x90, 0x6A),
-        "toml" | "ini" | "cfg" | "conf" => Color32::from_rgb(0xE0, 0x8A, 0x4E),
+        "toml" | "ini" | "cfg" | "conf" | "env" => Color32::from_rgb(0xE0, 0x8A, 0x4E),
         "yaml" | "yml" => Color32::from_rgb(0xE0, 0x6C, 0x75),
         "md" | "mdx" => Color32::from_rgb(0x56, 0xB6, 0xC2),
         "json" | "jsonc" => Color32::from_rgb(0xE5, 0xC0, 0x7B),
@@ -101,30 +124,60 @@ pub fn entry_badge(entry: &FileEntry, palette: &ThemePalette) -> (&'static str, 
         "ts" | "tsx" => Color32::from_rgb(0x4E, 0x9A, 0xF1),
         "js" | "jsx" => Color32::from_rgb(0xEB, 0xCB, 0x67),
         "pdf" => palette.error,
-        _ => match classify_entry(entry) {
+        _ => match cat {
             FileCategory::Folder => palette.accent,
             FileCategory::Code => palette.info,
+            FileCategory::Config => Color32::from_rgb(0xE0, 0x8A, 0x4E),
+            FileCategory::Markdown => Color32::from_rgb(0x56, 0xB6, 0xC2),
+            FileCategory::Pdf => palette.error,
+            FileCategory::Spreadsheet => palette.success,
+            FileCategory::Presentation => Color32::from_rgb(0xE8, 0x79, 0x43),
+            FileCategory::Database => Color32::from_rgb(0xA8, 0x8B, 0xFA),
             FileCategory::Image => palette.success,
             FileCategory::Archive => palette.warning,
             FileCategory::Audio => Color32::from_rgb(0xBC, 0x8C, 0xFF),
             FileCategory::Video => Color32::from_rgb(0xFB, 0x8F, 0x44),
             FileCategory::Doc => palette.text_secondary,
             FileCategory::Exe => palette.error,
+            FileCategory::Font => Color32::from_rgb(0xE8, 0x6C, 0xA5),
+            FileCategory::DiskImage => Color32::from_rgb(0x7C, 0xB7, 0xFF),
+            FileCategory::System => palette.text_secondary,
+            FileCategory::Shortcut => palette.info,
             FileCategory::Binary => palette.text_muted,
         },
     };
-    let tag = match classify_entry(entry) {
+    let tag = match cat {
         FileCategory::Folder => "[DIR]",
         FileCategory::Code => "[CODE]",
+        FileCategory::Config => "[CFG]",
+        FileCategory::Markdown => "[MD]",
+        FileCategory::Pdf => "[PDF]",
+        FileCategory::Spreadsheet => "[TBL]",
+        FileCategory::Presentation => "[SLD]",
+        FileCategory::Database => "[DB]",
         FileCategory::Image => "[IMG]",
         FileCategory::Archive => "[ZIP]",
         FileCategory::Audio => "[AUD]",
         FileCategory::Video => "[VID]",
         FileCategory::Doc => "[DOC]",
         FileCategory::Exe => "[EXE]",
+        FileCategory::Font => "[FNT]",
+        FileCategory::DiskImage => "[ISO]",
+        FileCategory::System => "[SYS]",
+        FileCategory::Shortcut => "[LNK]",
         FileCategory::Binary => "[BIN]",
     };
     (tag, accent)
+}
+
+/// Returns a crisp icon badge label and semantic accent color for a `FileEntry`.
+pub fn entry_badge(entry: &FileEntry, palette: &ThemePalette) -> (&'static str, Color32) {
+    if entry.is_dir() {
+        return ("[DIR]", palette.accent);
+    }
+    let ext = entry.extension.to_ascii_lowercase();
+    let cat = classify_ext_lower(&ext);
+    badge_for_ext_lower(&ext, cat, palette)
 }
 
 /// Returns git badge string (`M`, `A`, `?`, `D`, `!`, `R`, `I`) and semantic color.
@@ -152,7 +205,6 @@ pub fn paint_entry_icon_ex(
     is_cut: bool,
     show_folder_icons_color: bool,
 ) {
-    let cat = classify_entry(entry);
     let alpha: u8 = match (is_cut, entry.is_hidden()) {
         (true, true) => 105,
         (true, false) => 128,
@@ -160,12 +212,46 @@ pub fn paint_entry_icon_ex(
         (false, false) => 255,
     };
 
-    if cat == FileCategory::Folder {
+    if entry.is_dir() {
         let (base, front) = if show_folder_icons_color {
-            (
-                Color32::from_rgb(0xE8, 0xB3, 0x49),
-                Color32::from_rgb(0xF5, 0xC8, 0x62),
-            )
+            if entry.name.eq_ignore_ascii_case(".git") {
+                (
+                    Color32::from_rgb(0xC9, 0x52, 0x39),
+                    Color32::from_rgb(0xE0, 0x6C, 0x53),
+                )
+            } else if entry.name.eq_ignore_ascii_case("src") {
+                (
+                    Color32::from_rgb(0x3B, 0x82, 0xC4),
+                    Color32::from_rgb(0x5B, 0x9E, 0xE2),
+                )
+            } else if entry.name.eq_ignore_ascii_case("docs") {
+                (
+                    Color32::from_rgb(0x36, 0x99, 0x8A),
+                    Color32::from_rgb(0x4E, 0xB8, 0xA8),
+                )
+            } else if entry.name.eq_ignore_ascii_case("tests") {
+                (
+                    Color32::from_rgb(0x42, 0x9B, 0x57),
+                    Color32::from_rgb(0x5E, 0xBA, 0x73),
+                )
+            } else if entry.name.eq_ignore_ascii_case("assets") {
+                (
+                    Color32::from_rgb(0x91, 0x61, 0xC7),
+                    Color32::from_rgb(0xAE, 0x7E, 0xE2),
+                )
+            } else if entry.name.eq_ignore_ascii_case("target")
+                || entry.name.eq_ignore_ascii_case("node_modules")
+            {
+                (
+                    Color32::from_rgb(0xB8, 0x86, 0x38),
+                    Color32::from_rgb(0xD2, 0x9C, 0x48),
+                )
+            } else {
+                (
+                    Color32::from_rgb(0xE8, 0xB3, 0x49),
+                    Color32::from_rgb(0xF5, 0xC8, 0x62),
+                )
+            }
         } else {
             (palette.text_muted, palette.text_secondary)
         };
@@ -177,11 +263,14 @@ pub fn paint_entry_icon_ex(
             with_alpha(palette.border_strong, alpha),
         );
     } else {
-        let (_, color) = entry_badge(entry, palette);
+        let ext_lower = entry.extension.to_ascii_lowercase();
+        let cat = classify_ext_lower(&ext_lower);
+        let (_, color) = badge_for_ext_lower(&ext_lower, cat, palette);
         paint_file_shape(
             painter,
             rect,
             cat,
+            &ext_lower,
             with_alpha(color, alpha),
             alpha,
             palette,
@@ -299,6 +388,7 @@ fn paint_file_shape(
     painter: &Painter,
     rect: Rect,
     cat: FileCategory,
+    ext_lower: &str,
     accent: Color32,
     alpha: u8,
     palette: &ThemePalette,
@@ -352,9 +442,10 @@ fn paint_file_shape(
         Stroke::new(0.95_f32, border),
     );
 
+    let show_ext_pill = s >= 28.0 && !ext_lower.is_empty() && ext_lower.len() <= 5;
     let cx = r.center().x;
-    let cy = r.center().y + s * 0.08;
-    let stroke = Stroke::new((s * 0.08).max(1.2), accent);
+    let cy = r.center().y + if show_ext_pill { -s * 0.04 } else { s * 0.08 };
+    let stroke = Stroke::new((s * 0.08).clamp(1.1, 2.2), accent);
 
     match cat {
         FileCategory::Code => {
@@ -377,10 +468,71 @@ fn paint_file_shape(
                 stroke,
             );
         }
+        FileCategory::Config => {
+            let bx = r.width() * 0.18;
+            let by = r.height() * 0.15;
+            // Curly braces `{ }`
+            painter.line_segment([Pos2::new(cx - bx * 0.45, cy - by), Pos2::new(cx - bx, cy - by * 0.4)], stroke);
+            painter.line_segment([Pos2::new(cx - bx, cy - by * 0.4), Pos2::new(cx - bx, cy + by * 0.4)], stroke);
+            painter.line_segment([Pos2::new(cx - bx, cy + by * 0.4), Pos2::new(cx - bx * 0.45, cy + by)], stroke);
+            painter.line_segment([Pos2::new(cx + bx * 0.45, cy - by), Pos2::new(cx + bx, cy - by * 0.4)], stroke);
+            painter.line_segment([Pos2::new(cx + bx, cy - by * 0.4), Pos2::new(cx + bx, cy + by * 0.4)], stroke);
+            painter.line_segment([Pos2::new(cx + bx, cy + by * 0.4), Pos2::new(cx + bx * 0.45, cy + by)], stroke);
+        }
+        FileCategory::Markdown => {
+            let mw = r.width() * 0.25;
+            let mh = r.height() * 0.14;
+            painter.line_segment([Pos2::new(cx - mw, cy + mh), Pos2::new(cx - mw, cy - mh)], stroke);
+            painter.line_segment([Pos2::new(cx - mw, cy - mh), Pos2::new(cx, cy + mh * 0.2)], stroke);
+            painter.line_segment([Pos2::new(cx, cy + mh * 0.2), Pos2::new(cx + mw, cy - mh)], stroke);
+            painter.line_segment([Pos2::new(cx + mw, cy - mh), Pos2::new(cx + mw, cy + mh)], stroke);
+        }
+        FileCategory::Pdf => {
+            let pw = r.width() * 0.24;
+            let ph = r.height() * 0.12;
+            let ribbon = Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(pw * 2.0, ph * 1.9));
+            painter.rect_filled(ribbon, CornerRadius::same(2), with_alpha(accent, ((alpha as f32 / 255.0) * 210.0) as u8));
+            if s >= 16.0 {
+                painter.text(
+                    ribbon.center(),
+                    Align2::CENTER_CENTER,
+                    "PDF",
+                    FontId::proportional((s * 0.24).clamp(6.5, 11.0)),
+                    contrast_fg(accent),
+                );
+            }
+        }
+        FileCategory::Spreadsheet => {
+            let box_r = Rect::from_center_size(
+                Pos2::new(cx, cy),
+                Vec2::new(r.width() * 0.56, r.height() * 0.36),
+            );
+            painter.rect_stroke(box_r, CornerRadius::same(1), stroke, egui::StrokeKind::Inside);
+            painter.line_segment([Pos2::new(box_r.left(), box_r.center().y), Pos2::new(box_r.right(), box_r.center().y)], stroke);
+            painter.line_segment([Pos2::new(box_r.center().x, box_r.top()), Pos2::new(box_r.center().x, box_r.bottom())], stroke);
+        }
+        FileCategory::Presentation => {
+            let slide = Rect::from_center_size(
+                Pos2::new(cx, cy),
+                Vec2::new(r.width() * 0.56, r.height() * 0.34),
+            );
+            painter.rect_filled(slide, CornerRadius::same(1), with_alpha(accent, ((alpha as f32 / 255.0) * 65.0) as u8));
+            painter.rect_stroke(slide, CornerRadius::same(1), stroke, egui::StrokeKind::Inside);
+        }
+        FileCategory::Database => {
+            let dw = r.width() * 0.26;
+            let dh = r.height() * 0.16;
+            for step in [-1.0_f32, 0.0, 1.0] {
+                let y = cy + step * dh * 0.9;
+                painter.line_segment([Pos2::new(cx - dw, y), Pos2::new(cx + dw, y)], stroke);
+            }
+            painter.line_segment([Pos2::new(cx - dw, cy - dh * 0.9), Pos2::new(cx - dw, cy + dh * 0.9)], stroke);
+            painter.line_segment([Pos2::new(cx + dw, cy - dh * 0.9), Pos2::new(cx + dw, cy + dh * 0.9)], stroke);
+        }
         FileCategory::Image => {
-            let base_y = r.bottom() - r.height() * 0.20;
+            let base_y = cy + r.height() * 0.16;
             let p1 = Pos2::new(r.left() + r.width() * 0.18, base_y);
-            let p2 = Pos2::new(cx - r.width() * 0.06, cy - r.height() * 0.08);
+            let p2 = Pos2::new(cx - r.width() * 0.06, cy - r.height() * 0.12);
             let p3 = Pos2::new(cx + r.width() * 0.10, base_y);
             let p4 = Pos2::new(r.right() - r.width() * 0.18, base_y);
             painter.line_segment([p1, p2], stroke);
@@ -393,22 +545,27 @@ fn paint_file_shape(
             );
         }
         FileCategory::Archive => {
+            let half_tooth = r.width() * 0.12;
+            let x_shift = r.width() * 0.08;
             for step in 0..3 {
-                let y = r.top() + r.height() * (0.34 + step as f32 * 0.16);
-                let x_off = if step % 2 == 0 { -1.5 } else { 1.5 };
+                let y = cy - r.height() * 0.14 + step as f32 * r.height() * 0.14;
+                let x_off = if step % 2 == 0 { -x_shift } else { x_shift };
                 painter.line_segment(
-                    [Pos2::new(cx + x_off - 2.0, y), Pos2::new(cx + x_off + 2.0, y)],
+                    [
+                        Pos2::new(cx + x_off - half_tooth, y),
+                        Pos2::new(cx + x_off + half_tooth, y),
+                    ],
                     stroke,
                 );
             }
         }
         FileCategory::Audio => {
-            let head = Pos2::new(cx - r.width() * 0.08, cy + r.height() * 0.14);
+            let head = Pos2::new(cx - r.width() * 0.08, cy + r.height() * 0.12);
             painter.circle_filled(head, (s * 0.09).max(1.5), accent);
             let stem_top = Pos2::new(head.x + (s * 0.07).max(1.2), cy - r.height() * 0.16);
             painter.line_segment([Pos2::new(stem_top.x, head.y), stem_top], stroke);
             painter.line_segment(
-                [stem_top, Pos2::new(stem_top.x + r.width() * 0.18, stem_top.y + 2.0)],
+                [stem_top, Pos2::new(stem_top.x + r.width() * 0.18, stem_top.y + r.height() * 0.08)],
                 stroke,
             );
         }
@@ -426,20 +583,65 @@ fn paint_file_shape(
         }
         FileCategory::Exe => {
             let lx = r.left() + r.width() * 0.22;
+            let dx = r.width() * 0.22;
+            let dy = r.height() * 0.11;
+            painter.line_segment([Pos2::new(lx, cy - dy), Pos2::new(lx + dx, cy)], stroke);
+            painter.line_segment([Pos2::new(lx + dx, cy), Pos2::new(lx, cy + dy)], stroke);
             painter.line_segment(
-                [Pos2::new(lx, cy - 2.5), Pos2::new(lx + 3.0, cy)],
-                stroke,
-            );
-            painter.line_segment(
-                [Pos2::new(lx + 3.0, cy), Pos2::new(lx, cy + 2.5)],
-                stroke,
-            );
-            painter.line_segment(
-                [Pos2::new(lx + 5.0, cy + 2.5), Pos2::new(lx + 9.0, cy + 2.5)],
+                [
+                    Pos2::new(cx + r.width() * 0.04, cy + dy),
+                    Pos2::new(r.right() - r.width() * 0.20, cy + dy),
+                ],
                 stroke,
             );
         }
-        FileCategory::Doc | FileCategory::Binary | FileCategory::Folder => {
+        FileCategory::Font => {
+            painter.text(
+                Pos2::new(cx, cy),
+                Align2::CENTER_CENTER,
+                "Aa",
+                FontId::proportional((s * 0.34).clamp(8.0, 15.0)),
+                accent,
+            );
+        }
+        FileCategory::DiskImage => {
+            let rad = (r.width() * 0.24).max(2.5);
+            painter.circle_stroke(Pos2::new(cx, cy), rad, stroke);
+            painter.circle_filled(Pos2::new(cx, cy), (rad * 0.28).max(1.0), accent);
+        }
+        FileCategory::System => {
+            let rad = (r.width() * 0.18).max(2.0);
+            painter.circle_stroke(Pos2::new(cx, cy), rad, stroke);
+            for i in 0..4 {
+                let a = i as f32 * std::f32::consts::FRAC_PI_2;
+                painter.line_segment(
+                    [
+                        Pos2::new(cx + rad * a.cos(), cy + rad * a.sin()),
+                        Pos2::new(cx + (rad * 1.45) * a.cos(), cy + (rad * 1.45) * a.sin()),
+                    ],
+                    stroke,
+                );
+            }
+        }
+        FileCategory::Shortcut => {
+            let d = r.width() * 0.20;
+            let p0 = Pos2::new(cx - d, cy + d);
+            let p1 = Pos2::new(cx + d, cy - d);
+            painter.line_segment([p0, p1], stroke);
+            painter.line_segment([p1, Pos2::new(p1.x - d * 0.9, p1.y)], stroke);
+            painter.line_segment([p1, Pos2::new(p1.x, p1.y + d * 0.9)], stroke);
+        }
+        FileCategory::Binary => {
+            // 2×2 tiny byte matrix to distinguish Binary from lined Doc
+            let step = r.width() * 0.14;
+            let dot_r = (s * 0.055).max(1.0);
+            for dx in [-step, step] {
+                for dy in [-step, step] {
+                    painter.circle_filled(Pos2::new(cx + dx, cy + dy), dot_r, accent);
+                }
+            }
+        }
+        FileCategory::Doc | FileCategory::Folder => {
             let lx = r.left() + r.width() * 0.22;
             let rx = r.right() - r.width() * 0.22;
             painter.line_segment(
@@ -452,18 +654,36 @@ fn paint_file_shape(
             painter.line_segment(
                 [
                     Pos2::new(lx, cy + r.height() * 0.04),
-                    Pos2::new(rx - 2.0, cy + r.height() * 0.04),
+                    Pos2::new(rx - r.width() * 0.08, cy + r.height() * 0.04),
                 ],
                 stroke,
             );
             painter.line_segment(
                 [
                     Pos2::new(lx, cy + r.height() * 0.18),
-                    Pos2::new(cx + 1.0, cy + r.height() * 0.18),
+                    Pos2::new(cx + r.width() * 0.06, cy + r.height() * 0.18),
                 ],
                 stroke,
             );
         }
+    }
+
+    if show_ext_pill && cat != FileCategory::Pdf {
+        let label = ext_lower.to_ascii_uppercase();
+        let pill_h = (s * 0.26).clamp(10.0, 14.0);
+        let pill_r = Rect::from_min_max(
+            Pos2::new(r.left() + r.width() * 0.10, r.bottom() - pill_h - r.height() * 0.08),
+            Pos2::new(r.right() - r.width() * 0.10, r.bottom() - r.height() * 0.08),
+        );
+        let pill_fill = with_alpha(accent, ((alpha as f32 / 255.0) * 215.0) as u8);
+        painter.rect_filled(pill_r, CornerRadius::same(3), pill_fill);
+        painter.text(
+            pill_r.center(),
+            Align2::CENTER_CENTER,
+            &label,
+            FontId::proportional((pill_h * 0.70).clamp(7.0, 9.5)),
+            with_alpha(contrast_fg(accent), alpha),
+        );
     }
 }
 
@@ -755,12 +975,14 @@ pub fn paint_command_icon(painter: &Painter, rect: Rect, color: Color32) {
     painter.rect_stroke(b, CornerRadius::same(2), st, egui::StrokeKind::Inside);
     let cy = b.center().y;
     let lx = b.left() + b.width() * 0.24;
-    painter.line_segment([Pos2::new(lx, cy - 2.5), Pos2::new(lx + 2.8, cy)], st);
-    painter.line_segment([Pos2::new(lx + 2.8, cy), Pos2::new(lx, cy + 2.5)], st);
+    let dx = b.width() * 0.22;
+    let dy = b.height() * 0.20;
+    painter.line_segment([Pos2::new(lx, cy - dy), Pos2::new(lx + dx, cy)], st);
+    painter.line_segment([Pos2::new(lx + dx, cy), Pos2::new(lx, cy + dy)], st);
     painter.line_segment(
         [
-            Pos2::new(b.center().x + 0.5, cy + 2.5),
-            Pos2::new(b.right() - b.width() * 0.20, cy + 2.5),
+            Pos2::new(b.center().x + b.width() * 0.04, cy + dy),
+            Pos2::new(b.right() - b.width() * 0.20, cy + dy),
         ],
         st,
     );
@@ -844,12 +1066,14 @@ pub fn paint_terminal_icon(painter: &Painter, rect: Rect, color: Color32) {
     painter.rect_stroke(b, CornerRadius::same(2), st, egui::StrokeKind::Inside);
     let cy = b.center().y;
     let lx = b.left() + b.width() * 0.22;
-    painter.line_segment([Pos2::new(lx, cy - 2.2), Pos2::new(lx + 2.5, cy)], st);
-    painter.line_segment([Pos2::new(lx + 2.5, cy), Pos2::new(lx, cy + 2.2)], st);
+    let dx = b.width() * 0.20;
+    let dy = b.height() * 0.20;
+    painter.line_segment([Pos2::new(lx, cy - dy), Pos2::new(lx + dx, cy)], st);
+    painter.line_segment([Pos2::new(lx + dx, cy), Pos2::new(lx, cy + dy)], st);
     painter.line_segment(
         [
-            Pos2::new(b.center().x + 0.5, cy + 2.2),
-            Pos2::new(b.right() - b.width() * 0.20, cy + 2.2),
+            Pos2::new(b.center().x + b.width() * 0.04, cy + dy),
+            Pos2::new(b.right() - b.width() * 0.20, cy + dy),
         ],
         st,
     );
@@ -1019,7 +1243,7 @@ pub fn paint_folder_plus_icon(painter: &Painter, rect: Rect, color: Color32) {
         Pos2::new(rect.center().x, rect.center().y + s * 0.08),
         Vec2::splat(s * 0.42),
     );
-    paint_nav_icon(painter, badge, NavIconKind::Plus, Color32::from_rgb(0x11, 0x11, 0x1B));
+    paint_nav_icon(painter, badge, NavIconKind::Plus, contrast_fg(color));
 }
 
 /// Paints overlapping sheets for Copy.
@@ -1126,12 +1350,14 @@ pub fn paint_transfer_icon(painter: &Painter, rect: Rect, color: Color32) {
     let st = Stroke::new((s * 0.11).clamp(1.1, 1.6), color);
     let lx = b.left() + b.width() * 0.28;
     let rx = b.right() - b.width() * 0.28;
+    let aw = b.width() * 0.20;
+    let ah = b.height() * 0.24;
     painter.line_segment([Pos2::new(lx, b.top()), Pos2::new(lx, b.bottom())], st);
-    painter.line_segment([Pos2::new(lx, b.top()), Pos2::new(lx - 2.4, b.top() + 2.8)], st);
-    painter.line_segment([Pos2::new(lx, b.top()), Pos2::new(lx + 2.4, b.top() + 2.8)], st);
+    painter.line_segment([Pos2::new(lx, b.top()), Pos2::new(lx - aw, b.top() + ah)], st);
+    painter.line_segment([Pos2::new(lx, b.top()), Pos2::new(lx + aw, b.top() + ah)], st);
     painter.line_segment([Pos2::new(rx, b.top()), Pos2::new(rx, b.bottom())], st);
-    painter.line_segment([Pos2::new(rx, b.bottom()), Pos2::new(rx - 2.4, b.bottom() - 2.8)], st);
-    painter.line_segment([Pos2::new(rx, b.bottom()), Pos2::new(rx + 2.4, b.bottom() - 2.8)], st);
+    painter.line_segment([Pos2::new(rx, b.bottom()), Pos2::new(rx - aw, b.bottom() - ah)], st);
+    painter.line_segment([Pos2::new(rx, b.bottom()), Pos2::new(rx + aw, b.bottom() - ah)], st);
 }
 
 /// Paints a download/update arrow into tray glyph for the updater status pill.
@@ -1163,12 +1389,14 @@ pub fn paint_diff_icon(painter: &Painter, rect: Rect, color: Color32) {
     let st = Stroke::new((s * 0.11).clamp(1.1, 1.6), color);
     let ty = b.top() + b.height() * 0.28;
     let by = b.bottom() - b.height() * 0.28;
+    let aw = b.width() * 0.22;
+    let ah = b.height() * 0.18;
     painter.line_segment([Pos2::new(b.left(), ty), Pos2::new(b.right(), ty)], st);
-    painter.line_segment([Pos2::new(b.right(), ty), Pos2::new(b.right() - 2.8, ty - 2.2)], st);
-    painter.line_segment([Pos2::new(b.right(), ty), Pos2::new(b.right() - 2.8, ty + 2.2)], st);
+    painter.line_segment([Pos2::new(b.right(), ty), Pos2::new(b.right() - aw, ty - ah)], st);
+    painter.line_segment([Pos2::new(b.right(), ty), Pos2::new(b.right() - aw, ty + ah)], st);
     painter.line_segment([Pos2::new(b.left(), by), Pos2::new(b.right(), by)], st);
-    painter.line_segment([Pos2::new(b.left(), by), Pos2::new(b.left() + 2.8, by - 2.2)], st);
-    painter.line_segment([Pos2::new(b.left(), by), Pos2::new(b.left() + 2.8, by + 2.2)], st);
+    painter.line_segment([Pos2::new(b.left(), by), Pos2::new(b.left() + aw, by - ah)], st);
+    painter.line_segment([Pos2::new(b.left(), by), Pos2::new(b.left() + aw, by + ah)], st);
 }
 
 /// Paints sidebar collapse/expand chevron `«` / `»`.
@@ -1331,6 +1559,72 @@ pub fn paint_symlink_arrow(painter: &Painter, rect: Rect, p: &ThemePalette) {
     painter.line_segment([b, Pos2::new(b.x, b.y + sz * 0.38)], st);
 }
 
+/// Paints a 2x2 Power Tools grid/sparkle icon.
+pub fn paint_tools_icon(painter: &Painter, rect: Rect, color: Color32) {
+    let s = rect.width().min(rect.height());
+    let b = Rect::from_center_size(rect.center(), Vec2::splat(s * 0.74));
+    let st = Stroke::new((s * 0.10).clamp(1.1, 1.6), color);
+    let cell = (b.width() - s * 0.14) * 0.5;
+    for r in 0..2 {
+        for c in 0..2 {
+            let x = b.left() + c as f32 * (cell + s * 0.14);
+            let y = b.top() + r as f32 * (cell + s * 0.14);
+            let cr = Rect::from_min_size(Pos2::new(x, y), Vec2::splat(cell));
+            if r == 0 && c == 1 {
+                painter.rect_filled(cr, CornerRadius::same(1), with_alpha(color, 180));
+            } else {
+                painter.rect_stroke(cr, CornerRadius::same(1), st, egui::StrokeKind::Inside);
+            }
+        }
+    }
+}
+
+/// Paints descending sort bars icon.
+pub fn paint_sort_icon(painter: &Painter, rect: Rect, color: Color32) {
+    let s = rect.width().min(rect.height());
+    let b = Rect::from_center_size(rect.center(), Vec2::splat(s * 0.76));
+    let st = Stroke::new((s * 0.11).clamp(1.1, 1.6), color);
+    for (idx, frac) in [0.95_f32, 0.65, 0.38].iter().enumerate() {
+        let y = b.top() + b.height() * (0.20 + idx as f32 * 0.30);
+        painter.line_segment([Pos2::new(b.left(), y), Pos2::new(b.left() + b.width() * *frac, y)], st);
+    }
+}
+
+/// Paints a treemap layout icon.
+pub fn paint_treemap_icon(painter: &Painter, rect: Rect, color: Color32) {
+    let s = rect.width().min(rect.height());
+    let b = Rect::from_center_size(rect.center(), Vec2::splat(s * 0.76));
+    let st = Stroke::new((s * 0.10).clamp(1.0, 1.5), color);
+    painter.rect_stroke(b, CornerRadius::same(2), st, egui::StrokeKind::Inside);
+    let split_x = b.left() + b.width() * 0.52;
+    let split_y = b.top() + b.height() * 0.50;
+    painter.line_segment([Pos2::new(split_x, b.top()), Pos2::new(split_x, b.bottom())], st);
+    painter.line_segment([Pos2::new(split_x, split_y), Pos2::new(b.right(), split_y)], st);
+}
+
+/// Paints a Quick Look expand/maximize corners icon.
+pub fn paint_maximize_icon(painter: &Painter, rect: Rect, color: Color32) {
+    let s = rect.width().min(rect.height());
+    let b = Rect::from_center_size(rect.center(), Vec2::splat(s * 0.74));
+    let st = Stroke::new((s * 0.11).clamp(1.1, 1.6), color);
+    let d = b.width() * 0.34;
+    painter.line_segment([b.left_top(), Pos2::new(b.left() + d, b.top())], st);
+    painter.line_segment([b.left_top(), Pos2::new(b.left(), b.top() + d)], st);
+    painter.line_segment([b.right_bottom(), Pos2::new(b.right() - d, b.bottom())], st);
+    painter.line_segment([b.right_bottom(), Pos2::new(b.right(), b.bottom() - d)], st);
+}
+
+/// Paints a left chevron icon (`<`).
+pub fn paint_chevron_left_icon(painter: &Painter, rect: Rect, color: Color32) {
+    let s = rect.width().min(rect.height());
+    let c = rect.center();
+    let st = Stroke::new((s * 0.12).clamp(1.2, 1.8), color);
+    let dx = s * 0.16;
+    let dy = s * 0.28;
+    painter.line_segment([Pos2::new(c.x + dx, c.y - dy), Pos2::new(c.x - dx, c.y)], st);
+    painter.line_segment([Pos2::new(c.x - dx, c.y), Pos2::new(c.x + dx, c.y + dy)], st);
+}
+
 /// Allocates a crisp interactive icon-only button with consistent hover/disabled styling.
 pub fn icon_button(
     ui: &mut egui::Ui,
@@ -1342,6 +1636,10 @@ pub fn icon_button(
 ) -> Response {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(size, sense);
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let btn_r = CornerRadius::same(p.btn_radius().min(7));
     let fill = if active {
         p.bg_selected
     } else if enabled && resp.hovered() {
@@ -1357,14 +1655,10 @@ pub fn icon_button(
         Stroke::NONE
     };
     if fill != Color32::TRANSPARENT || stroke != Stroke::NONE {
-        ui.painter().rect_filled(rect, CornerRadius::same(5), fill);
+        ui.painter().rect_filled(rect, btn_r, fill);
         if stroke != Stroke::NONE {
-            ui.painter().rect_stroke(
-                rect,
-                CornerRadius::same(5),
-                stroke,
-                egui::StrokeKind::Inside,
-            );
+            ui.painter()
+                .rect_stroke(rect, btn_r, stroke, egui::StrokeKind::Inside);
         }
     }
     let icon_color = if !enabled {

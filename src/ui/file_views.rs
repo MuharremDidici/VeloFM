@@ -1,13 +1,15 @@
 use crate::model::{
-    format_bytes, tr, tr_fmt, ActiveTool, ClickMode, DateFormat, DragDropPolicy, FileAttributes,
-    FileEntry, Language, SortColumn, SortDirection, TagColor, ViewMode,
+    format_bytes, tr, tr_fmt, ActiveTool, ClickMode, DateFormat, DetailsColumn, DragDropPolicy,
+    FileAttributes, FileEntry, GroupBy, Language, SortColumn, SortDirection, TagColor, ViewMode,
 };
 use crate::ui::icons::{
-    paint_cloud_icon, paint_cut_badge, paint_disconnect_icon, paint_drive_icon,
-    paint_entry_icon_ex, paint_folder_icon, paint_git_pill, paint_known_folder_icon,
-    paint_linux_icon, paint_network_icon, paint_server_icon, paint_symlink_arrow, paint_tag_dot,
-    paint_this_pc_icon, KnownFolderKind,
+    paint_cloud_icon, paint_cut_badge, paint_drive_icon, paint_entry_icon_ex, paint_folder_icon,
+    paint_git_pill, paint_known_folder_icon, paint_linux_icon, paint_nav_icon, paint_network_icon,
+    paint_search_icon, paint_server_icon, paint_symlink_arrow, paint_tag_dot, paint_this_pc_icon,
+    KnownFolderKind, NavIconKind,
 };
+use crate::ui::theme::with_alpha;
+use crate::ui::widgets::{modern_button, modern_button_small, ButtonVariant};
 use crate::ui::{
     shared_state, DragPathsPayload, InlineRenameState, NetworkHubTab, TabState, UiAction,
     UiContextSnapshot, VirtualView,
@@ -27,10 +29,13 @@ use std::sync::{Arc, Mutex};
 const THUMB_MAX_PENDING: usize = 6;
 const THUMB_FAILED_CAP: usize = 512;
 const THUMB_UNC_MAX_BYTES: u64 = 2 * 1024 * 1024;
+const THUMB_DECODE_DIM: u32 = 192;
+
+type ThumbCacheKey = (PathBuf, u64, Option<i64>);
 
 struct DecodedThumb {
     generation: u64,
-    path: PathBuf,
+    key: ThumbCacheKey,
     width: usize,
     height: usize,
     rgba: Vec<u8>,
@@ -39,10 +44,10 @@ struct DecodedThumb {
 struct ThumbnailCache {
     generation: u64,
     access_tick: u64,
-    textures: HashMap<PathBuf, (TextureHandle, u64)>,
-    pending: HashSet<PathBuf>,
-    failed: HashSet<PathBuf>,
-    failed_order: VecDeque<PathBuf>,
+    textures: HashMap<ThumbCacheKey, (TextureHandle, u64)>,
+    pending: HashSet<ThumbCacheKey>,
+    failed: HashSet<ThumbCacheKey>,
+    failed_order: VecDeque<ThumbCacheKey>,
     tx: Sender<DecodedThumb>,
     rx: Receiver<DecodedThumb>,
 }
@@ -73,9 +78,9 @@ impl ThumbnailCache {
         self.failed_order.clear();
     }
 
-    fn record_failed(&mut self, path: PathBuf) {
-        if self.failed.insert(path.clone()) {
-            self.failed_order.push_back(path);
+    fn record_failed(&mut self, key: ThumbCacheKey) {
+        if self.failed.insert(key.clone()) {
+            self.failed_order.push_back(key);
             while self.failed_order.len() > THUMB_FAILED_CAP {
                 if let Some(old) = self.failed_order.pop_front() {
                     self.failed.remove(&old);
@@ -105,19 +110,19 @@ impl ThumbnailCache {
             if item.generation != self.generation {
                 continue;
             }
-            self.pending.remove(&item.path);
+            self.pending.remove(&item.key);
             if item.rgba.is_empty() || item.width == 0 || item.height == 0 {
-                self.record_failed(item.path);
+                self.record_failed(item.key);
                 continue;
             }
             let img = ColorImage::from_rgba_unmultiplied([item.width, item.height], &item.rgba);
             let tex = ctx.load_texture(
-                format!("thumb:{}", item.path.display()),
+                format!("thumb:{}:{}", item.key.0.display(), item.key.1),
                 img,
                 TextureOptions::LINEAR,
             );
             self.access_tick = self.access_tick.wrapping_add(1);
-            self.textures.insert(item.path, (tex, self.access_tick));
+            self.textures.insert(item.key, (tex, self.access_tick));
         }
         self.evict_to_capacity(capacity);
     }
@@ -127,9 +132,11 @@ impl ThumbnailCache {
         ctx: &egui::Context,
         path: &Path,
         file_size: u64,
+        mtime_secs: Option<i64>,
         max_file_mb: u64,
     ) -> Option<TextureHandle> {
-        if let Some((tex, tick)) = self.textures.get_mut(path) {
+        let key: ThumbCacheKey = (path.to_path_buf(), file_size, mtime_secs);
+        if let Some((tex, tick)) = self.textures.get_mut(&key) {
             self.access_tick = self.access_tick.wrapping_add(1);
             *tick = self.access_tick;
             return Some(tex.clone());
@@ -141,28 +148,38 @@ impl ThumbnailCache {
         if crate::model::is_unc_path(path) && file_size > THUMB_UNC_MAX_BYTES {
             return None;
         }
-        if !self.pending.contains(path)
-            && !self.failed.contains(path)
+        if !self.pending.contains(&key)
+            && !self.failed.contains(&key)
             && self.pending.len() < THUMB_MAX_PENDING
         {
-            let path_buf = path.to_path_buf();
-            self.pending.insert(path_buf.clone());
+            self.pending.insert(key.clone());
+            let path_buf = key.0.clone();
             let tx = self.tx.clone();
             let ctx_clone = ctx.clone();
             let generation = self.generation;
             crate::fs_core::spawn_io(move || {
+                use image::{DynamicImage, ImageDecoder};
                 let decoded_img = image::ImageReader::open(&path_buf)
                     .ok()
                     .and_then(|r| r.with_guessed_format().ok())
-                    .and_then(|r| r.decode().ok());
+                    .and_then(|r| r.into_decoder().ok())
+                    .and_then(|mut dec| {
+                        let orientation = dec
+                            .orientation()
+                            .unwrap_or(image::metadata::Orientation::NoTransforms);
+                        DynamicImage::from_decoder(dec).ok().map(|mut img| {
+                            img.apply_orientation(orientation);
+                            img
+                        })
+                    });
                 let decoded = match decoded_img {
                     Some(img) => {
-                        let thumb = img.thumbnail(96, 96).to_rgba8();
+                        let thumb = img.thumbnail(THUMB_DECODE_DIM, THUMB_DECODE_DIM).to_rgba8();
                         let w = thumb.width() as usize;
                         let h = thumb.height() as usize;
                         DecodedThumb {
                             generation,
-                            path: path_buf,
+                            key,
                             width: w,
                             height: h,
                             rgba: thumb.into_raw(),
@@ -170,7 +187,7 @@ impl ThumbnailCache {
                     }
                     None => DecodedThumb {
                         generation,
-                        path: path_buf,
+                        key,
                         width: 0,
                         height: 0,
                         rgba: Vec::new(),
@@ -181,6 +198,21 @@ impl ThumbnailCache {
             });
         }
         None
+    }
+}
+
+/// Clears the GPU thumbnail cache immediately when requested from Settings,
+/// regardless of which view mode is currently active.
+pub fn clear_thumbnail_cache_if_requested(ctx: &egui::Context) {
+    let should_clear = {
+        let shared = shared_state(ctx);
+        let mut g = shared.lock().unwrap();
+        let req = g.clear_thumbnail_cache_requested;
+        g.clear_thumbnail_cache_requested = false;
+        req
+    };
+    if should_clear {
+        thumb_cache(ctx).lock().unwrap().clear();
     }
 }
 
@@ -363,12 +395,8 @@ pub fn render_file_view(
             egui::Order::Tooltip,
             Id::new(("typeahead_pill", pane_id)),
         ));
-        let galley = painter.layout_no_wrap(
-            format!("🔎 {q}"),
-            FontId::proportional(12.5),
-            p.text_primary,
-        );
-        let pill = Rect::from_min_size(pos, galley.size() + Vec2::new(14.0, 6.0));
+        let galley = painter.layout_no_wrap(q, FontId::proportional(12.5), p.text_primary);
+        let pill = Rect::from_min_size(pos, Vec2::new(galley.size().x + 30.0, galley.size().y + 8.0));
         painter.rect_filled(pill, CornerRadius::same(6), p.bg_elevated);
         painter.rect_stroke(
             pill,
@@ -376,47 +404,55 @@ pub fn render_file_view(
             Stroke::new(1.0_f32, p.accent),
             egui::StrokeKind::Inside,
         );
-        painter.galley(pos + Vec2::new(7.0, 3.0), galley, p.text_primary);
+        let icon_r = Rect::from_min_size(
+            Pos2::new(pill.left() + 7.0, pill.center().y - 6.0),
+            Vec2::splat(12.0),
+        );
+        paint_search_icon(&painter, icon_r, p.accent);
+        painter.galley(Pos2::new(icon_r.right() + 5.0, pill.center().y - galley.size().y * 0.5), galley, p.text_primary);
     }
 
     // Paint localized floating drag badge while dragging files
     if let Some(payload) = DragAndDrop::payload::<DragPathsPayload>(ui.ctx()) {
         if let Some(pos) = ui.ctx().pointer_interact_pos() {
-            let dest_for_tooltip = ui
-                .ctx()
-                .data(|d| d.get_temp::<PathBuf>(drop_target_id))
-                .unwrap_or_else(|| tab.path.clone());
-            let is_copy = resolve_drag_is_copy(
-                ui.ctx(),
-                snap.config.drag_drop_policy,
-                &payload.paths,
-                &dest_for_tooltip,
-            );
-            let count_str = payload.paths.len().to_string();
-            let text = tr_fmt(
-                lang,
-                if is_copy {
-                    "dnd.copy_items"
-                } else {
-                    "dnd.move_items"
-                },
-                &[("count", &count_str)],
-            );
-            let badge_pos = pos + Vec2::new(14.0, 14.0);
-            let painter = ui.ctx().layer_painter(egui::LayerId::new(
-                egui::Order::Tooltip,
-                Id::new("drag_pill"),
-            ));
-            let galley = painter.layout_no_wrap(text, FontId::proportional(12.5), p.text_primary);
-            let pill_rect = Rect::from_min_size(badge_pos, galley.size() + Vec2::new(14.0, 8.0));
-            painter.rect_filled(pill_rect, CornerRadius::same(6), p.bg_elevated);
-            painter.rect_stroke(
-                pill_rect,
-                CornerRadius::same(6),
-                Stroke::new(1.2_f32, p.accent),
-                egui::StrokeKind::Inside,
-            );
-            painter.galley(badge_pos + Vec2::new(7.0, 4.0), galley, p.text_primary);
+            let hovered_dir = ui.ctx().data(|d| d.get_temp::<PathBuf>(drop_target_id));
+            let show_badge = hovered_dir.is_some()
+                || payload.source_pane_id != pane_id
+                || !ui.max_rect().contains(pos);
+            if show_badge {
+                let dest_for_tooltip = hovered_dir.unwrap_or_else(|| tab.path.clone());
+                let is_copy = resolve_drag_is_copy(
+                    ui.ctx(),
+                    snap.config.drag_drop_policy,
+                    &payload.paths,
+                    &dest_for_tooltip,
+                );
+                let count_str = payload.paths.len().to_string();
+                let text = tr_fmt(
+                    lang,
+                    if is_copy {
+                        "dnd.copy_items"
+                    } else {
+                        "dnd.move_items"
+                    },
+                    &[("count", &count_str)],
+                );
+                let badge_pos = pos + Vec2::new(14.0, 14.0);
+                let painter = ui.ctx().layer_painter(egui::LayerId::new(
+                    egui::Order::Tooltip,
+                    Id::new("drag_pill"),
+                ));
+                let galley = painter.layout_no_wrap(text, FontId::proportional(12.5), p.text_primary);
+                let pill_rect = Rect::from_min_size(badge_pos, galley.size() + Vec2::new(14.0, 8.0));
+                painter.rect_filled(pill_rect, CornerRadius::same(6), p.bg_elevated);
+                painter.rect_stroke(
+                    pill_rect,
+                    CornerRadius::same(6),
+                    Stroke::new(1.2_f32, p.accent),
+                    egui::StrokeKind::Inside,
+                );
+                painter.galley(badge_pos + Vec2::new(7.0, 4.0), galley, p.text_primary);
+            }
         }
     }
 
@@ -438,7 +474,7 @@ fn paint_loading_shimmer(ui: &egui::Ui, rect: Rect, p: &crate::ui::theme::ThemeP
         ui.painter()
             .rect_filled(seg, CornerRadius::same(2), p.accent);
     }
-    ui.ctx().request_repaint();
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
 }
 
 fn render_empty_or_loading_state(
@@ -486,6 +522,30 @@ fn render_empty_or_loading_state(
                 let (bar_r, _) =
                     ui.allocate_exact_size(Vec2::new((card_w - 48.0).max(120.0), 4.0), Sense::hover());
                 paint_loading_shimmer(ui, bar_r, p);
+            } else if !tab.entries.is_empty() {
+                let (icon_r, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                paint_search_icon(ui.painter(), icon_r, p.accent);
+                ui.label(
+                    RichText::new(tr(lang, "view.no_matches"))
+                        .strong()
+                        .size(snap.density.font_size() + 1.0)
+                        .color(p.text_primary),
+                );
+                if modern_button(
+                    ui,
+                    tr(lang, "view.clear_filter"),
+                    ButtonVariant::SubtleAccent,
+                    true,
+                    p,
+                )
+                .clicked()
+                {
+                    actions.push(UiAction::SetFilter {
+                        pane_id,
+                        text: String::new(),
+                    });
+                    actions.push(UiAction::FilterByTag(None));
+                }
             } else {
                 let (icon_r, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
                 paint_folder_icon(ui.painter(), icon_r, p.accent, p.border);
@@ -500,9 +560,14 @@ fn render_empty_or_loading_state(
                         .small()
                         .color(p.text_muted),
                 );
-                if ui
-                    .button(RichText::new(tr(lang, "action.new_folder")).color(p.accent))
-                    .clicked()
+                if modern_button(
+                    ui,
+                    tr(lang, "action.new_folder"),
+                    ButtonVariant::SubtleAccent,
+                    true,
+                    p,
+                )
+                .clicked()
                 {
                     actions.push(UiAction::RequestNewFolder(pane_id));
                 }
@@ -510,7 +575,144 @@ fn render_empty_or_loading_state(
         },
     );
 
-    background_context_menu(&bg_resp, pane_id, &tab.path, tab.view_mode, snap, actions);
+    background_context_menu(&bg_resp, pane_id, &tab.path, tab.view_mode, tab.group_by, snap, actions);
+}
+
+#[derive(Debug, Clone)]
+enum DisplayRow {
+    GroupHeader {
+        key: String,
+        label: String,
+        count: usize,
+        collapsed: bool,
+    },
+    Item {
+        vis_idx: usize,
+    },
+}
+
+fn entry_group_bucket(entry: &FileEntry, group_by: GroupBy, lang: Language) -> (String, String) {
+    match group_by {
+        GroupBy::None => (String::new(), String::new()),
+        GroupBy::Type => {
+            let (key, i18n) = if entry.is_dir() {
+                ("0_dir", "group.folders")
+            } else {
+                match crate::ui::icons::classify_entry(entry) {
+                    crate::ui::icons::FileCategory::Code
+                    | crate::ui::icons::FileCategory::Config => ("1_code", "group.code"),
+                    crate::ui::icons::FileCategory::Image => ("2_img", "group.images"),
+                    crate::ui::icons::FileCategory::Doc
+                    | crate::ui::icons::FileCategory::Markdown
+                    | crate::ui::icons::FileCategory::Pdf
+                    | crate::ui::icons::FileCategory::Spreadsheet
+                    | crate::ui::icons::FileCategory::Presentation => ("3_doc", "group.documents"),
+                    crate::ui::icons::FileCategory::Archive => ("4_arc", "group.archives"),
+                    crate::ui::icons::FileCategory::Audio
+                    | crate::ui::icons::FileCategory::Video => ("5_med", "group.media"),
+                    _ => ("6_oth", "group.other"),
+                }
+            };
+            (key.to_string(), tr(lang, i18n).to_string())
+        }
+        GroupBy::DateModified => {
+            let Some(dt) = entry.modified else {
+                return ("9_earlier".to_string(), tr(lang, "group.earlier").to_string());
+            };
+            let days = (Utc::now() - dt).num_days();
+            if days <= 0 {
+                ("0_today".to_string(), tr(lang, "group.today").to_string())
+            } else if days <= 7 {
+                ("1_week".to_string(), tr(lang, "group.this_week").to_string())
+            } else if days <= 30 {
+                ("2_month".to_string(), tr(lang, "group.this_month").to_string())
+            } else {
+                ("9_earlier".to_string(), tr(lang, "group.earlier").to_string())
+            }
+        }
+        GroupBy::Size => {
+            if entry.is_dir() {
+                ("0_dir".to_string(), tr(lang, "group.folders").to_string())
+            } else if entry.size == 0 {
+                ("1_empty".to_string(), tr(lang, "group.empty").to_string())
+            } else if entry.size < 100 * 1024 {
+                ("2_tiny".to_string(), tr(lang, "group.tiny").to_string())
+            } else if entry.size < 10 * 1024 * 1024 {
+                ("3_med".to_string(), tr(lang, "group.medium").to_string())
+            } else if entry.size < 100 * 1024 * 1024 {
+                ("4_large".to_string(), tr(lang, "group.large").to_string())
+            } else {
+                ("5_huge".to_string(), tr(lang, "group.huge").to_string())
+            }
+        }
+        GroupBy::Name => {
+            let ch = entry
+                .name
+                .chars()
+                .next()
+                .map(|c| c.to_ascii_uppercase())
+                .unwrap_or('#');
+            if ch.is_ascii_alphabetic() {
+                (format!("1_{ch}"), ch.to_string())
+            } else if ch.is_ascii_digit() {
+                ("0_0-9".to_string(), "0–9".to_string())
+            } else {
+                ("2_sym".to_string(), "#".to_string())
+            }
+        }
+    }
+}
+
+struct GroupedSection {
+    key: String,
+    label: String,
+    collapsed: bool,
+    indices: Vec<usize>,
+}
+
+fn build_grouped_sections(tab: &TabState, lang: Language) -> Vec<GroupedSection> {
+    let mut groups: std::collections::BTreeMap<String, (String, Vec<usize>)> =
+        std::collections::BTreeMap::new();
+    for (vis_idx, &entry_idx) in tab.filtered_indices.iter().enumerate() {
+        let (key, label) = entry_group_bucket(&tab.entries[entry_idx], tab.group_by, lang);
+        groups
+            .entry(key)
+            .or_insert_with(|| (label, Vec::new()))
+            .1
+            .push(vis_idx);
+    }
+    groups
+        .into_iter()
+        .map(|(key, (label, indices))| {
+            let collapsed = tab.collapsed_groups.contains(&key);
+            GroupedSection {
+                key,
+                label,
+                collapsed,
+                indices,
+            }
+        })
+        .collect()
+}
+
+fn build_grouped_display_rows(tab: &TabState, lang: Language) -> Vec<DisplayRow> {
+    let sections = build_grouped_sections(tab, lang);
+    let mut rows = Vec::with_capacity(tab.filtered_indices.len() + sections.len());
+    for sec in sections {
+        let count = sec.indices.len();
+        rows.push(DisplayRow::GroupHeader {
+            key: sec.key,
+            label: sec.label,
+            count,
+            collapsed: sec.collapsed,
+        });
+        if !sec.collapsed {
+            for vis_idx in sec.indices {
+                rows.push(DisplayRow::Item { vis_idx });
+            }
+        }
+    }
+    rows
 }
 
 fn paint_cut_overlay(painter: &egui::Painter, rect: Rect, p: &crate::ui::theme::ThemePalette) {
@@ -531,11 +733,18 @@ fn render_details_table(
 ) {
     let p = snap.palette;
     let lang = snap.lang;
+    let is_active_pane = snap.active_pane == pane_id;
     let row_h = snap.density.row_height();
     let header_h = 26.0_f32;
     let total_rows = tab.filtered_indices.len();
     let entries = Arc::clone(&tab.entries);
     let cols_cfg = snap.config.visible_columns;
+    let grouped_rows = if tab.group_by != GroupBy::None {
+        Some(build_grouped_display_rows(tab, lang))
+    } else {
+        None
+    };
+    let display_rows = grouped_rows.as_ref().map(|r| r.len()).unwrap_or(total_rows);
 
     let (mut inline_rename, cut_paths) = {
         let shared = shared_state(ui.ctx());
@@ -553,7 +762,16 @@ fn render_details_table(
     let mut rename_done = false;
     let scroll_target = if tab.scroll_to_cursor {
         tab.scroll_to_cursor = false;
-        tab.cursor_index.filter(|&i| i < total_rows)
+        tab.cursor_index.and_then(|c| {
+            if let Some(ref rows) = grouped_rows {
+                rows.iter()
+                    .position(|r| matches!(r, DisplayRow::Item { vis_idx } if *vis_idx == c))
+            } else if c < total_rows {
+                Some(c)
+            } else {
+                None
+            }
+        })
     } else {
         None
     };
@@ -573,12 +791,15 @@ fn render_details_table(
         Sense::click_and_drag(),
     );
 
+    let avail_w = avail_rect.width();
+    let narrow_pane = avail_w < 540.0;
+    let very_narrow = avail_w < 390.0;
     let show_size = cols_cfg.size;
-    let show_kind = cols_cfg.kind;
-    let show_modified = cols_cfg.modified;
-    let show_attrs = cols_cfg.attributes;
-    let show_git = cols_cfg.git;
-    let show_tag = cols_cfg.tag;
+    let show_kind = cols_cfg.kind && !narrow_pane;
+    let show_modified = cols_cfg.modified && !very_narrow;
+    let show_attrs = cols_cfg.attributes && !narrow_pane;
+    let show_git = cols_cfg.git && !very_narrow;
+    let show_tag = cols_cfg.tag && !narrow_pane;
 
     let table_layer_id = ui.layer_id();
     let mut table = TableBuilder::new(ui)
@@ -596,7 +817,7 @@ fn render_details_table(
         table = table.column(Column::initial(88.0).at_least(58.0)); // Type
     }
     if show_modified {
-        table = table.column(Column::initial(126.0).at_least(92.0)); // Modified
+        table = table.column(Column::initial(128.0).at_least(118.0)); // Modified
     }
     if show_attrs {
         table = table.column(Column::initial(64.0).at_least(48.0)); // Attributes
@@ -621,12 +842,13 @@ fn render_details_table(
         .header(header_h, |mut header| {
             header.col(|ui| {
                 header_rect_bottom = ui.max_rect().bottom();
-                sort_header_button(ui, tr(lang, "col.name"), SortColumn::Name, tab, pane_id, p, actions);
+                let resp = sort_header_button(ui, tr(lang, "col.name"), SortColumn::Name, tab, pane_id, p, actions);
+                column_header_context_menu(&resp, cols_cfg, lang, actions);
             });
             if show_size {
                 header.col(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        sort_header_button(
+                        let resp = sort_header_button(
                             ui,
                             tr(lang, "col.size"),
                             SortColumn::Size,
@@ -635,17 +857,19 @@ fn render_details_table(
                             p,
                             actions,
                         );
+                        column_header_context_menu(&resp, cols_cfg, lang, actions);
                     });
                 });
             }
             if show_kind {
                 header.col(|ui| {
-                    sort_header_button(ui, tr(lang, "col.type"), SortColumn::Type, tab, pane_id, p, actions);
+                    let resp = sort_header_button(ui, tr(lang, "col.type"), SortColumn::Type, tab, pane_id, p, actions);
+                    column_header_context_menu(&resp, cols_cfg, lang, actions);
                 });
             }
             if show_modified {
                 header.col(|ui| {
-                    sort_header_button(
+                    let resp = sort_header_button(
                         ui,
                         tr(lang, "col.modified"),
                         SortColumn::Modified,
@@ -654,21 +878,25 @@ fn render_details_table(
                         p,
                         actions,
                     );
+                    column_header_context_menu(&resp, cols_cfg, lang, actions);
                 });
             }
             if show_attrs {
                 header.col(|ui| {
-                    uniform_header_button(ui, tr(lang, "props.attributes"), p);
+                    let resp = uniform_header_button(ui, tr(lang, "props.attributes"), p);
+                    column_header_context_menu(&resp, cols_cfg, lang, actions);
                 });
             }
             if show_git {
                 header.col(|ui| {
-                    uniform_header_button(ui, tr(lang, "col.git"), p);
+                    let resp = uniform_header_button(ui, tr(lang, "col.git"), p);
+                    column_header_context_menu(&resp, cols_cfg, lang, actions);
                 });
             }
             if show_tag {
                 header.col(|ui| {
-                    uniform_header_button(ui, tr(lang, "col.tag"), p);
+                    let resp = uniform_header_button(ui, tr(lang, "col.tag"), p);
+                    column_header_context_menu(&resp, cols_cfg, lang, actions);
                 });
             }
             // Scrollbar gutter header
@@ -677,9 +905,9 @@ fn render_details_table(
         .body(|body| {
             // Add +1 trailing empty spacer row so background context menu & marquee
             // remain reachable below the last item even when rows fill the viewport.
-            body.rows(row_h, total_rows + 1, |mut row| {
-                let vis_idx = row.index();
-                if vis_idx >= total_rows {
+            body.rows(row_h, display_rows + 1, |mut row| {
+                let row_idx = row.index();
+                if row_idx >= display_rows {
                     row.col(|_ui| {});
                     if show_size {
                         row.col(|_ui| {});
@@ -712,11 +940,131 @@ fn render_details_table(
                         pane_id,
                         &tab.path,
                         tab.view_mode,
+                        tab.group_by,
                         snap,
                         actions,
                     );
                     return;
                 }
+
+                let vis_idx = if let Some(ref rows) = grouped_rows {
+                    match &rows[row_idx] {
+                        DisplayRow::GroupHeader {
+                            key,
+                            label,
+                            count,
+                            collapsed,
+                        } => {
+                            row.col(|_ui| {});
+                            if show_size {
+                                row.col(|_ui| {});
+                            }
+                            if show_kind {
+                                row.col(|_ui| {});
+                            }
+                            if show_modified {
+                                row.col(|_ui| {});
+                            }
+                            if show_attrs {
+                                row.col(|_ui| {});
+                            }
+                            if show_git {
+                                row.col(|_ui| {});
+                            }
+                            if show_tag {
+                                row.col(|_ui| {});
+                            }
+                            row.col(|_ui| {});
+
+                            let grp_resp = row.response();
+                            let grp_painter = grp_resp
+                                .ctx
+                                .layer_painter(table_layer_id)
+                                .with_clip_rect(body_rect);
+                            let full_rect = Rect::from_min_max(
+                                Pos2::new(body_rect.left() + 4.0, grp_resp.rect.top() + 2.0),
+                                Pos2::new(body_rect.right() - 14.0, grp_resp.rect.bottom() - 2.0),
+                            );
+                            if grp_resp.hovered() {
+                                grp_resp.ctx.set_cursor_icon(CursorIcon::PointingHand);
+                                grp_painter.rect_filled(
+                                    full_rect,
+                                    CornerRadius::same(4),
+                                    with_alpha(p.bg_hover, 90),
+                                );
+                            }
+                            let chev_r = Rect::from_min_size(
+                                Pos2::new(full_rect.left() + 6.0, full_rect.center().y - 5.0),
+                                Vec2::splat(10.0),
+                            );
+                            paint_nav_icon(
+                                &grp_painter,
+                                chev_r,
+                                if *collapsed {
+                                    NavIconKind::ChevronRight
+                                } else {
+                                    NavIconKind::ChevronDown
+                                },
+                                p.accent,
+                            );
+                            let lbl_galley = grp_painter.layout_no_wrap(
+                                label.clone(),
+                                FontId::proportional(snap.density.font_size()),
+                                p.accent,
+                            );
+                            let lbl_pos = Pos2::new(
+                                chev_r.right() + 6.0,
+                                full_rect.center().y - lbl_galley.size().y * 0.5,
+                            );
+                            let lbl_end_x = lbl_pos.x + lbl_galley.size().x;
+                            grp_painter.galley(lbl_pos, lbl_galley, p.accent);
+
+                            let cnt_txt = format!("{count}");
+                            let cnt_galley = grp_painter.layout_no_wrap(
+                                cnt_txt,
+                                FontId::monospace(10.0),
+                                p.text_secondary,
+                            );
+                            let pill_w = cnt_galley.size().x + 12.0;
+                            let pill_r = Rect::from_min_size(
+                                Pos2::new(lbl_end_x + 8.0, full_rect.center().y - 8.5),
+                                Vec2::new(pill_w, 17.0),
+                            );
+                            grp_painter.rect_filled(
+                                pill_r,
+                                CornerRadius::same(8),
+                                with_alpha(p.accent, 28),
+                            );
+                            grp_painter.galley(
+                                Pos2::new(
+                                    pill_r.left() + 6.0,
+                                    pill_r.center().y - cnt_galley.size().y * 0.5,
+                                ),
+                                cnt_galley,
+                                p.text_secondary,
+                            );
+                            if pill_r.right() + 10.0 < full_rect.right() {
+                                grp_painter.line_segment(
+                                    [
+                                        Pos2::new(pill_r.right() + 10.0, full_rect.center().y),
+                                        Pos2::new(full_rect.right() - 4.0, full_rect.center().y),
+                                    ],
+                                    Stroke::new(1.0_f32, p.border_subtle),
+                                );
+                            }
+                            if grp_resp.clicked() {
+                                actions.push(UiAction::ToggleGroupCollapsed {
+                                    pane_id,
+                                    group_key: key.clone(),
+                                });
+                            }
+                            return;
+                        }
+                        DisplayRow::Item { vis_idx } => *vis_idx,
+                    }
+                } else {
+                    row_idx
+                };
 
                 let entry_idx = tab.filtered_indices[vis_idx];
                 let entry = &entries[entry_idx];
@@ -748,9 +1096,6 @@ fn render_details_table(
                         is_cut,
                         snap.config.show_folder_icons_color,
                     );
-                    if entry.kind.is_symlink() {
-                        paint_symlink_arrow(ui.painter(), icon_rect, p);
-                    }
                     if entry.attributes.is_cloud_only() {
                         let c_rect = Rect::from_min_size(
                             Pos2::new(icon_rect.right() - 8.0, icon_rect.top() - 1.0),
@@ -818,7 +1163,7 @@ fn render_details_table(
                     }
                 });
 
-                // Col 1: Size (right-aligned tabular monospace + clean inline size bar)
+                // Col 1: Size (right-aligned tabular monospace + sleek bottom micro-bar)
                 if show_size {
                     row.col(|ui| {
                         let effective_sz = if entry.is_dir() {
@@ -831,26 +1176,23 @@ fn render_details_table(
                             {
                                 let frac = (sz as f32 / tab.max_item_size as f32).clamp(0.0, 1.0);
                                 if frac >= 0.03 {
-                                    let cell_r = ui.available_rect_before_wrap().shrink2(Vec2::new(1.0, 2.0));
-                                    let bar_w = cell_r.width() * frac;
+                                    let cell_r = ui.available_rect_before_wrap();
+                                    let max_bar_w = (cell_r.width() - 12.0).max(8.0);
+                                    let bar_w = max_bar_w * frac;
                                     let bar_r = Rect::from_min_max(
-                                        Pos2::new(cell_r.right() - bar_w, cell_r.top()),
-                                        cell_r.max,
+                                        Pos2::new(cell_r.right() - 6.0 - bar_w, cell_r.bottom() - 3.5),
+                                        Pos2::new(cell_r.right() - 6.0, cell_r.bottom() - 1.0),
                                     );
                                     ui.painter().rect_filled(
                                         bar_r,
-                                        CornerRadius::same(3),
-                                        Color32::from_rgba_unmultiplied(
-                                            p.accent.r(),
-                                            p.accent.g(),
-                                            p.accent.b(),
-                                            26,
-                                        ),
+                                        CornerRadius::same(1),
+                                        with_alpha(p.accent, 155),
                                     );
                                 }
                             }
                             let col = if entry.is_dir() { p.info } else { p.text_secondary };
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.add_space(6.0);
                                 ui.label(
                                     RichText::new(format_bytes(sz))
                                         .small()
@@ -860,6 +1202,7 @@ fn render_details_table(
                             });
                         } else {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.add_space(6.0);
                                 ui.label(RichText::new("--").small().monospace().color(p.text_muted));
                             });
                         }
@@ -884,11 +1227,15 @@ fn render_details_table(
                 if show_modified {
                     row.col(|ui| {
                         let date_str = format_modified(entry, snap.config.date_format, lang);
-                        ui.label(
-                            RichText::new(date_str)
-                                .small()
-                                .monospace()
-                                .color(p.text_secondary),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(date_str)
+                                    .small()
+                                    .monospace()
+                                    .color(p.text_secondary),
+                            )
+                            .truncate()
+                            .selectable(false),
                         );
                     });
                 }
@@ -897,7 +1244,11 @@ fn render_details_table(
                 if show_attrs {
                     row.col(|ui| {
                         let attrs = format_attributes(entry);
-                        ui.label(RichText::new(attrs).small().monospace().color(p.text_muted));
+                        ui.add(
+                            egui::Label::new(RichText::new(attrs).small().monospace().color(p.text_muted))
+                                .truncate()
+                                .selectable(false),
+                        );
                     });
                 }
 
@@ -931,24 +1282,41 @@ fn render_details_table(
                     .ctx
                     .layer_painter(table_layer_id)
                     .with_clip_rect(body_rect);
-                if first_visible_row.is_none() {
+                if grouped_rows.is_none() && first_visible_row.is_none() {
                     first_visible_row = Some((vis_idx, row_resp.rect.top()));
                 }
                 let row_radius = CornerRadius::same(p.btn_radius().min(7));
                 if is_selected {
+                    let sel_border = if is_active_pane { p.accent } else { p.border_strong };
                     row_painter.rect_stroke(
                         row_resp.rect.shrink2(Vec2::new(2.0, 1.0)),
                         row_radius,
-                        Stroke::new(1.0_f32, p.accent),
+                        Stroke::new(1.0_f32, sel_border),
                         egui::StrokeKind::Inside,
                     );
-                } else if is_cursor {
-                    row_painter.rect_stroke(
-                        row_resp.rect.shrink2(Vec2::new(2.0, 1.0)),
-                        row_radius,
-                        Stroke::new(1.0_f32, p.accent_hover),
-                        egui::StrokeKind::Inside,
-                    );
+                    if is_active_pane {
+                        let pill = Rect::from_min_max(
+                            Pos2::new(row_resp.rect.left() + 3.0, row_resp.rect.top() + 4.0),
+                            Pos2::new(row_resp.rect.left() + 5.5, row_resp.rect.bottom() - 4.0),
+                        );
+                        row_painter.rect_filled(pill, CornerRadius::same(1), p.accent);
+                    }
+                } else {
+                    if row_resp.hovered() {
+                        row_painter.rect_filled(
+                            row_resp.rect.shrink2(Vec2::new(2.0, 1.0)),
+                            row_radius,
+                            with_alpha(p.bg_hover, 105),
+                        );
+                    }
+                    if is_cursor {
+                        row_painter.rect_stroke(
+                            row_resp.rect.shrink2(Vec2::new(2.0, 1.0)),
+                            row_radius,
+                            Stroke::new(1.0_f32, p.accent_hover),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
                 }
                 if name_hovered
                     || (snap.config.click_mode == ClickMode::SingleClick && row_resp.hovered())
@@ -1008,6 +1376,314 @@ fn render_details_table(
     handle_marquee_selection(ui, pane_id, &bg_resp, &layout, &entries, tab, snap, actions);
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_grid_tile(
+    ui: &mut egui::Ui,
+    pane_id: usize,
+    vis_idx: usize,
+    col_idx: usize,
+    row_idx: usize,
+    tile_w: f32,
+    tile_h: f32,
+    col_stride: f32,
+    row_stride: f32,
+    entries: &Arc<Vec<FileEntry>>,
+    tab: &TabState,
+    snap: &UiContextSnapshot<'_>,
+    cache_guard: &mut ThumbnailCache,
+    cut_paths: &HashSet<PathBuf>,
+    inline_rename: &mut Option<InlineRenameState>,
+    rename_updated: &mut bool,
+    rename_done: &mut bool,
+    scroll_cursor: Option<usize>,
+    first_cell_origin: &mut Option<Pos2>,
+    record_origin: bool,
+    actions: &mut Vec<UiAction>,
+) {
+    let p = snap.palette;
+    let lang = snap.lang;
+    let entry_idx = tab.filtered_indices[vis_idx];
+    let entry = &entries[entry_idx];
+    let is_selected = tab.selected.contains(&entry.path);
+    let tag = snap.tags.get(&entry.path).copied().or(entry.tag);
+    let is_renaming = inline_rename.as_ref().is_some_and(|r| r.path == entry.path);
+    let is_cursor = tab.cursor_index == Some(vis_idx);
+    let is_cut = cut_paths.contains(&entry.path);
+    let folder_sz = if entry.is_dir() {
+        tab.folder_sizes.get(&entry.path).copied()
+    } else {
+        None
+    };
+
+    let (tile_rect, resp) = ui.allocate_exact_size(Vec2::new(tile_w, tile_h), Sense::click_and_drag());
+    if record_origin && first_cell_origin.is_none() {
+        *first_cell_origin = Some(Pos2::new(
+            tile_rect.min.x - col_idx as f32 * col_stride,
+            tile_rect.min.y - row_idx as f32 * row_stride,
+        ));
+    }
+    if scroll_cursor == Some(vis_idx) {
+        resp.scroll_to_me(None);
+    }
+
+    let bg = if is_selected {
+        p.bg_selected
+    } else if resp.hovered() {
+        p.bg_hover
+    } else {
+        p.bg_secondary
+    };
+    let stroke = if is_selected {
+        Stroke::new(1.5_f32, p.accent)
+    } else if is_cursor {
+        Stroke::new(1.2_f32, p.accent_hover)
+    } else {
+        p.card_stroke()
+    };
+    let tile_r = CornerRadius::same(p.card_radius().min(10));
+    ui.painter().rect_filled(tile_rect, tile_r, bg);
+    ui.painter()
+        .rect_stroke(tile_rect, tile_r, stroke, egui::StrokeKind::Inside);
+
+    // Icon or thumbnail area
+    let thumb_box = Rect::from_min_size(
+        Pos2::new(tile_rect.left() + 12.0, tile_rect.top() + 8.0),
+        Vec2::new(tile_w - 24.0, (tile_h - 52.0).max(32.0)),
+    );
+
+    let is_thumb = snap.config.enable_thumbnails
+        && is_image_ext(&entry.extension)
+        && !entry.is_dir()
+        && !entry.attributes.is_cloud_only();
+    let mut rendered_thumb = false;
+    if is_thumb {
+        let mtime_secs = entry.modified.map(|dt| dt.timestamp());
+        let maybe_tex = cache_guard.get_or_request(
+            ui.ctx(),
+            &entry.path,
+            entry.size,
+            mtime_secs,
+            snap.config.thumbnail_max_file_mb,
+        );
+        if let Some(tex) = maybe_tex {
+            rendered_thumb = true;
+            let tex_size = tex.size_vec2();
+            let scale = (thumb_box.width() / tex_size.x.max(1.0))
+                .min(thumb_box.height() / tex_size.y.max(1.0));
+            let draw_size = tex_size * scale;
+            let img_rect = Rect::from_center_size(thumb_box.center(), draw_size);
+            egui::Image::new(&tex)
+                .corner_radius(CornerRadius::same(4))
+                .paint_at(ui, img_rect);
+            ui.painter().rect_stroke(
+                img_rect,
+                CornerRadius::same(4),
+                Stroke::new(1.0_f32, p.border_subtle),
+                egui::StrokeKind::Inside,
+            );
+            if is_cut {
+                paint_cut_overlay(ui.painter(), img_rect, p);
+            }
+        } else {
+            // Subtle skeleton shimmer placeholder while thumbnail decodes asynchronously
+            let skel_r = thumb_box.shrink2(Vec2::new(6.0, 2.0));
+            ui.painter().rect_filled(
+                skel_r,
+                CornerRadius::same(5),
+                with_alpha(p.bg_elevated, 180),
+            );
+            ui.painter().rect_stroke(
+                skel_r,
+                CornerRadius::same(5),
+                Stroke::new(1.0_f32, p.border_subtle),
+                egui::StrokeKind::Inside,
+            );
+            let icon_rect = Rect::from_center_size(
+                thumb_box.center(),
+                Vec2::splat(thumb_box.height().min(36.0)),
+            );
+            paint_entry_icon_ex(
+                ui.painter(),
+                icon_rect,
+                entry,
+                p,
+                is_cut,
+                snap.config.show_folder_icons_color,
+            );
+        }
+    } else {
+        let icon_rect = Rect::from_center_size(
+            thumb_box.center(),
+            Vec2::splat(thumb_box.height().min(44.0)),
+        );
+        paint_entry_icon_ex(
+            ui.painter(),
+            icon_rect,
+            entry,
+            p,
+            is_cut,
+            snap.config.show_folder_icons_color,
+        );
+    }
+    if rendered_thumb && entry.kind.is_symlink() {
+        paint_symlink_arrow(
+            ui.painter(),
+            Rect::from_min_size(
+                Pos2::new(tile_rect.left() + 6.0, tile_rect.bottom() - 56.0),
+                Vec2::splat(16.0),
+            ),
+            p,
+        );
+    }
+    if entry.attributes.is_cloud_only() {
+        paint_cloud_icon(
+            ui.painter(),
+            Rect::from_min_size(
+                Pos2::new(tile_rect.right() - 20.0, tile_rect.top() + 22.0),
+                Vec2::splat(13.0),
+            ),
+            p.info,
+        );
+    }
+
+    // Git badge & tag dot overlays
+    if let Some(status) = entry.git_status {
+        let badge_rect = Rect::from_min_size(
+            Pos2::new(tile_rect.right() - 22.0, tile_rect.top() + 5.0),
+            Vec2::new(17.0, 15.0),
+        );
+        paint_git_pill(ui.painter(), badge_rect, status, p);
+    }
+    if let Some(t) = tag {
+        paint_tag_dot(
+            ui.painter(),
+            Pos2::new(tile_rect.left() + 10.0, tile_rect.top() + 10.0),
+            4.5,
+            t,
+            p.border,
+        );
+    }
+
+    // 2-line wrapped filename + muted sub-label (or inline rename)
+    let label_h = match snap.density {
+        crate::model::UiDensity::Compact => 38.0,
+        crate::model::UiDensity::Default => 43.0,
+        crate::model::UiDensity::Comfortable => 48.0,
+    };
+    let label_rect = Rect::from_min_max(
+        Pos2::new(tile_rect.left() + 5.0, tile_rect.bottom() - label_h),
+        Pos2::new(tile_rect.right() - 5.0, tile_rect.bottom() - 4.0),
+    );
+    if is_renaming {
+        if let Some(ref mut ren) = inline_rename {
+            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(label_rect), |ui| {
+                let (commit, cancel, tab_next) = render_inline_rename_input(
+                    ui,
+                    pane_id,
+                    entry,
+                    entries,
+                    ren,
+                    label_rect.width(),
+                    snap,
+                );
+                *rename_updated = true;
+                if commit {
+                    let trimmed = ren.text.trim().to_string();
+                    if !trimmed.is_empty() && trimmed != entry.name {
+                        actions.push(UiAction::RenameItem {
+                            from: entry.path.clone(),
+                            new_name: trimmed,
+                        });
+                    }
+                    if let Some(reverse) = tab_next {
+                        actions.push(UiAction::RenameInlineNext { pane_id, reverse });
+                    }
+                    *rename_done = true;
+                } else if cancel {
+                    *rename_done = true;
+                } else if let Some(reverse) = tab_next {
+                    actions.push(UiAction::RenameInlineNext { pane_id, reverse });
+                    *rename_done = true;
+                }
+            });
+        }
+    } else {
+        let disp = format_display_name(entry, snap.config.show_extensions);
+        let text_col = if is_cut {
+            Color32::from_rgba_unmultiplied(
+                p.text_primary.r(),
+                p.text_primary.g(),
+                p.text_primary.b(),
+                128,
+            )
+        } else {
+            p.text_primary
+        };
+        let font_sz = (snap.density.font_size() - 1.5).max(10.5);
+        let name_area = Rect::from_min_max(
+            label_rect.min,
+            Pos2::new(label_rect.right(), label_rect.bottom() - 13.0),
+        );
+        let hovered_single = snap.config.click_mode == ClickMode::SingleClick && resp.hovered();
+        if hovered_single {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let mut job = egui::text::LayoutJob::single_section(
+            disp,
+            egui::TextFormat {
+                font_id: FontId::proportional(font_sz),
+                color: text_col,
+                underline: if hovered_single {
+                    Stroke::new(1.0_f32, text_col)
+                } else {
+                    Stroke::NONE
+                },
+                ..Default::default()
+            },
+        );
+        job.wrap = egui::text::TextWrapping {
+            max_width: name_area.width(),
+            max_rows: 2,
+            break_anywhere: true,
+            overflow_character: Some('…'),
+        };
+        let galley = ui.painter().layout_job(job);
+        let gx = name_area.center().x - galley.size().x * 0.5;
+        ui.painter()
+            .galley(Pos2::new(gx.max(name_area.left()), name_area.top()), galley, text_col);
+
+        // Muted sub-label (size or Folder)
+        let sub_text = if entry.is_dir() {
+            folder_sz
+                .map(format_bytes)
+                .unwrap_or_else(|| tr(lang, "kind.folder").to_string())
+        } else {
+            format_bytes(entry.size)
+        };
+        ui.painter().text(
+            Pos2::new(label_rect.center().x, label_rect.bottom() - 1.0),
+            Align2::CENTER_BOTTOM,
+            sub_text,
+            FontId::proportional(10.0),
+            p.text_muted,
+        );
+    }
+
+    handle_item_interactions(
+        ui.painter(),
+        &resp,
+        pane_id,
+        vis_idx,
+        entry,
+        tab,
+        snap,
+        actions,
+    );
+    if resp.hovered() {
+        resp.on_hover_ui(|ui| render_item_tooltip(ui, entry, folder_sz, snap));
+    }
+}
+
 fn render_grid_view(
     ui: &mut egui::Ui,
     pane_id: usize,
@@ -1017,11 +1693,23 @@ fn render_grid_view(
 ) {
     let p = snap.palette;
     let lang = snap.lang;
-    let [tile_w, tile_h] = snap.density.grid_tile_size();
+    let grid_zoom = shared_state(ui.ctx())
+        .lock()
+        .unwrap()
+        .grid_zoom
+        .clamp(0.75, 1.60);
+    let [base_w, base_h] = snap.density.grid_tile_size();
+    let tile_w = (base_w * grid_zoom).round();
+    let tile_h = (base_h * grid_zoom).round();
     let gap = 8.0;
     let avail_w = ui.available_width().max(tile_w + gap);
     let cols = ((avail_w / (tile_w + gap)).floor() as usize).max(1);
     tab.last_grid_cols = cols;
+    let grouped_sections = if tab.group_by != GroupBy::None {
+        Some(build_grouped_sections(tab, lang))
+    } else {
+        None
+    };
     let total = tab.filtered_indices.len();
     let num_rows = total.div_ceil(cols);
     let row_stride = tile_h + gap;
@@ -1029,8 +1717,8 @@ fn render_grid_view(
     let entries = Arc::clone(&tab.entries);
 
     let cache_arc = thumb_cache(ui.ctx());
+    let mut cache_guard = cache_arc.lock().unwrap();
     {
-        let mut cache = cache_arc.lock().unwrap();
         let should_clear = {
             let shared = shared_state(ui.ctx());
             let mut g = shared.lock().unwrap();
@@ -1039,9 +1727,9 @@ fn render_grid_view(
             req
         };
         if should_clear {
-            cache.clear();
+            cache_guard.clear();
         }
-        cache.drain(ui.ctx(), snap.config.thumbnail_cache_capacity);
+        cache_guard.drain(ui.ctx(), snap.config.thumbnail_cache_capacity);
     }
 
     let (mut inline_rename, cut_paths) = {
@@ -1080,299 +1768,168 @@ fn render_grid_view(
 
     let mut first_cell_origin: Option<Pos2> = None;
 
-    let scroll_resp = ScrollArea::vertical()
-        .id_salt(("velofm_grid_scroll", pane_id, tab.id))
-        .drag_to_scroll(false)
-        .auto_shrink([false, false])
-        .show_rows(ui, row_stride, num_rows, |ui, row_range| {
-            for row_idx in row_range {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    let start = row_idx * cols;
-                    let end = (start + cols).min(total);
-                    for vis_idx in start..end {
-                        let col_idx = vis_idx - start;
-                        let entry_idx = tab.filtered_indices[vis_idx];
-                        let entry = &entries[entry_idx];
-                        let is_selected = tab.selected.contains(&entry.path);
-                        let tag = snap.tags.get(&entry.path).copied().or(entry.tag);
-                        let is_renaming =
-                            inline_rename.as_ref().is_some_and(|r| r.path == entry.path);
-                        let is_cursor = tab.cursor_index == Some(vis_idx);
-                        let is_cut = cut_paths.contains(&entry.path);
-                        let folder_sz = if entry.is_dir() {
-                            tab.folder_sizes.get(&entry.path).copied()
-                        } else {
-                            None
-                        };
-
-                        let (tile_rect, resp) = ui.allocate_exact_size(
-                            Vec2::new(tile_w, tile_h),
-                            Sense::click_and_drag(),
+    let inner_rect = if let Some(sections) = grouped_sections {
+        let scroll_resp = ScrollArea::vertical()
+            .id_salt(("velofm_grid_scroll", pane_id, tab.id))
+            .drag_to_scroll(false)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                for sec in sections {
+                    let hdr_w = (ui.available_width() - 8.0).max(120.0);
+                    let (hdr_rect, hdr_resp) =
+                        ui.allocate_exact_size(Vec2::new(hdr_w, 26.0), Sense::click());
+                    if hdr_resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        ui.painter().rect_filled(
+                            hdr_rect,
+                            CornerRadius::same(4),
+                            with_alpha(p.bg_hover, 90),
                         );
-                        if first_cell_origin.is_none() {
-                            first_cell_origin = Some(Pos2::new(
-                                tile_rect.min.x - col_idx as f32 * col_stride,
-                                tile_rect.min.y - row_idx as f32 * row_stride,
-                            ));
-                        }
-                        if scroll_cursor == Some(vis_idx) {
-                            resp.scroll_to_me(None);
-                        }
+                    }
+                    let chev_r = Rect::from_min_size(
+                        Pos2::new(hdr_rect.left() + 6.0, hdr_rect.center().y - 5.0),
+                        Vec2::splat(10.0),
+                    );
+                    paint_nav_icon(
+                        ui.painter(),
+                        chev_r,
+                        if sec.collapsed {
+                            NavIconKind::ChevronRight
+                        } else {
+                            NavIconKind::ChevronDown
+                        },
+                        p.accent,
+                    );
+                    let lbl_galley = ui.painter().layout_no_wrap(
+                        sec.label,
+                        FontId::proportional(snap.density.font_size()),
+                        p.accent,
+                    );
+                    let lbl_pos = Pos2::new(
+                        chev_r.right() + 6.0,
+                        hdr_rect.center().y - lbl_galley.size().y * 0.5,
+                    );
+                    let lbl_end_x = lbl_pos.x + lbl_galley.size().x;
+                    ui.painter().galley(lbl_pos, lbl_galley, p.accent);
 
-                        let bg = if is_selected {
-                            p.bg_selected
-                        } else if resp.hovered() {
-                            p.bg_hover
-                        } else {
-                            p.bg_secondary
-                        };
-                        let stroke = if is_selected {
-                            Stroke::new(1.5_f32, p.accent)
-                        } else if is_cursor {
-                            Stroke::new(1.2_f32, p.accent_hover)
-                        } else {
-                            p.card_stroke()
-                        };
-                        let tile_r = CornerRadius::same(p.card_radius().min(10));
-                        ui.painter().rect_filled(tile_rect, tile_r, bg);
-                        ui.painter().rect_stroke(
-                            tile_rect,
-                            tile_r,
-                            stroke,
-                            egui::StrokeKind::Inside,
+                    let cnt_galley = ui.painter().layout_no_wrap(
+                        sec.indices.len().to_string(),
+                        FontId::monospace(10.0),
+                        p.text_secondary,
+                    );
+                    let pill_w = cnt_galley.size().x + 12.0;
+                    let pill_r = Rect::from_min_size(
+                        Pos2::new(lbl_end_x + 8.0, hdr_rect.center().y - 8.5),
+                        Vec2::new(pill_w, 17.0),
+                    );
+                    ui.painter()
+                        .rect_filled(pill_r, CornerRadius::same(8), with_alpha(p.accent, 28));
+                    ui.painter().galley(
+                        Pos2::new(
+                            pill_r.left() + 6.0,
+                            pill_r.center().y - cnt_galley.size().y * 0.5,
+                        ),
+                        cnt_galley,
+                        p.text_secondary,
+                    );
+                    if pill_r.right() + 10.0 < hdr_rect.right() {
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(pill_r.right() + 10.0, hdr_rect.center().y),
+                                Pos2::new(hdr_rect.right() - 4.0, hdr_rect.center().y),
+                            ],
+                            Stroke::new(1.0_f32, p.border_subtle),
                         );
-
-                        // Icon or thumbnail area
-                        let thumb_box = Rect::from_min_size(
-                            Pos2::new(tile_rect.left() + 12.0, tile_rect.top() + 8.0),
-                            Vec2::new(tile_w - 24.0, (tile_h - 52.0).max(32.0)),
-                        );
-
-                        if snap.config.enable_thumbnails
-                            && is_image_ext(&entry.extension)
-                            && !entry.is_dir()
-                            && !entry.attributes.is_cloud_only()
-                        {
-                            let maybe_tex = {
-                                let mut cache = cache_arc.lock().unwrap();
-                                cache.get_or_request(
-                                    ui.ctx(),
-                                    &entry.path,
-                                    entry.size,
-                                    snap.config.thumbnail_max_file_mb,
-                                )
-                            };
-                            if let Some(tex) = maybe_tex {
-                                let tex_size = tex.size_vec2();
-                                let scale = (thumb_box.width() / tex_size.x.max(1.0))
-                                    .min(thumb_box.height() / tex_size.y.max(1.0))
-                                    .min(1.0);
-                                let draw_size = tex_size * scale;
-                                let img_rect = Rect::from_center_size(thumb_box.center(), draw_size);
-                                egui::Image::new(&tex)
-                                    .corner_radius(CornerRadius::same(4))
-                                    .paint_at(ui, img_rect);
-                                if is_cut {
-                                    paint_cut_overlay(ui.painter(), img_rect, p);
-                                }
-                            } else {
-                                let icon_rect = Rect::from_center_size(
-                                    thumb_box.center(),
-                                    Vec2::splat(thumb_box.height().min(44.0)),
-                                );
-                                paint_entry_icon_ex(
-                                    ui.painter(),
-                                    icon_rect,
-                                    entry,
-                                    p,
-                                    is_cut,
-                                    snap.config.show_folder_icons_color,
-                                );
-                            }
-                        } else {
-                            let icon_rect = Rect::from_center_size(
-                                thumb_box.center(),
-                                Vec2::splat(thumb_box.height().min(44.0)),
-                            );
-                            paint_entry_icon_ex(
-                                ui.painter(),
-                                icon_rect,
-                                entry,
-                                p,
-                                is_cut,
-                                snap.config.show_folder_icons_color,
-                            );
-                        }
-                        if entry.kind.is_symlink() {
-                            paint_symlink_arrow(
-                                ui.painter(),
-                                Rect::from_min_size(
-                                    Pos2::new(tile_rect.left() + 6.0, tile_rect.bottom() - 56.0),
-                                    Vec2::splat(16.0),
-                                ),
-                                p,
-                            );
-                        }
-                        if entry.attributes.is_cloud_only() {
-                            paint_cloud_icon(
-                                ui.painter(),
-                                Rect::from_min_size(
-                                    Pos2::new(tile_rect.right() - 20.0, tile_rect.top() + 22.0),
-                                    Vec2::splat(13.0),
-                                ),
-                                p.info,
-                            );
-                        }
-
-                        // Git badge & tag dot overlays
-                        if let Some(status) = entry.git_status {
-                            let badge_rect = Rect::from_min_size(
-                                Pos2::new(tile_rect.right() - 22.0, tile_rect.top() + 5.0),
-                                Vec2::new(17.0, 15.0),
-                            );
-                            paint_git_pill(ui.painter(), badge_rect, status, p);
-                        }
-                        if let Some(t) = tag {
-                            paint_tag_dot(
-                                ui.painter(),
-                                Pos2::new(tile_rect.left() + 10.0, tile_rect.top() + 10.0),
-                                4.5,
-                                t,
-                                p.border,
-                            );
-                        }
-
-                        // 2-line wrapped filename + muted sub-label (or inline rename)
-                        let label_rect = Rect::from_min_max(
-                            Pos2::new(tile_rect.left() + 5.0, tile_rect.bottom() - 42.0),
-                            Pos2::new(tile_rect.right() - 5.0, tile_rect.bottom() - 4.0),
-                        );
-                        if is_renaming {
-                            if let Some(ref mut ren) = inline_rename {
-                                ui.allocate_new_ui(
-                                    egui::UiBuilder::new().max_rect(label_rect),
-                                    |ui| {
-                                        let (commit, cancel, tab_next) =
-                                            render_inline_rename_input(
-                                                ui,
-                                                pane_id,
-                                                entry,
-                                                &entries,
-                                                ren,
-                                                label_rect.width(),
-                                                snap,
-                                            );
-                                        rename_updated = true;
-                                        if commit {
-                                            let trimmed = ren.text.trim().to_string();
-                                            if !trimmed.is_empty() && trimmed != entry.name {
-                                                actions.push(UiAction::RenameItem {
-                                                    from: entry.path.clone(),
-                                                    new_name: trimmed,
-                                                });
-                                            }
-                                            if let Some(reverse) = tab_next {
-                                                actions.push(UiAction::RenameInlineNext {
-                                                    pane_id,
-                                                    reverse,
-                                                });
-                                            }
-                                            rename_done = true;
-                                        } else if cancel {
-                                            rename_done = true;
-                                        } else if let Some(reverse) = tab_next {
-                                            actions.push(UiAction::RenameInlineNext {
-                                                pane_id,
-                                                reverse,
-                                            });
-                                            rename_done = true;
-                                        }
-                                    },
-                                );
-                            }
-                        } else {
-                            let disp = format_display_name(entry, snap.config.show_extensions);
-                            let text_col = if is_cut {
-                                Color32::from_rgba_unmultiplied(
-                                    p.text_primary.r(),
-                                    p.text_primary.g(),
-                                    p.text_primary.b(),
-                                    128,
-                                )
-                            } else {
-                                p.text_primary
-                            };
-                            let font_sz = (snap.density.font_size() - 1.5).max(10.5);
-                            let name_area = Rect::from_min_max(
-                                label_rect.min,
-                                Pos2::new(label_rect.right(), label_rect.bottom() - 13.0),
-                            );
-                            let hovered_single =
-                                snap.config.click_mode == ClickMode::SingleClick && resp.hovered();
-                            if hovered_single {
-                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                            }
-                            let mut job = egui::text::LayoutJob::single_section(
-                                disp,
-                                egui::TextFormat {
-                                    font_id: FontId::proportional(font_sz),
-                                    color: text_col,
-                                    underline: if hovered_single {
-                                        Stroke::new(1.0_f32, text_col)
-                                    } else {
-                                        Stroke::NONE
-                                    },
-                                    ..Default::default()
-                                },
-                            );
-                            job.wrap = egui::text::TextWrapping {
-                                max_width: name_area.width(),
-                                max_rows: 2,
-                                break_anywhere: true,
-                                overflow_character: Some('…'),
-                            };
-                            let galley = ui.painter().layout_job(job);
-                            let gx = name_area.center().x - galley.size().x * 0.5;
-                            ui.painter()
-                                .galley(Pos2::new(gx.max(name_area.left()), name_area.top()), galley, text_col);
-
-                            // Muted sub-label (size or Folder)
-                            let sub_text = if entry.is_dir() {
-                                folder_sz
-                                    .map(format_bytes)
-                                    .unwrap_or_else(|| tr(lang, "kind.folder").to_string())
-                            } else {
-                                format_bytes(entry.size)
-                            };
-                            ui.painter().text(
-                                Pos2::new(label_rect.center().x, label_rect.bottom() - 1.0),
-                                Align2::CENTER_BOTTOM,
-                                sub_text,
-                                FontId::proportional(10.0),
-                                p.text_muted,
-                            );
-                        }
-
-                        handle_item_interactions(
-                            ui.painter(),
-                            &resp,
+                    }
+                    if hdr_resp.clicked() {
+                        actions.push(UiAction::ToggleGroupCollapsed {
                             pane_id,
-                            vis_idx,
-                            entry,
-                            tab,
-                            snap,
-                            actions,
-                        );
-                        if resp.hovered() {
-                            resp.on_hover_ui(|ui| render_item_tooltip(ui, entry, folder_sz, snap));
+                            group_key: sec.key,
+                        });
+                    }
+                    if !sec.collapsed {
+                        for chunk in sec.indices.chunks(cols) {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for (col_idx, &vis_idx) in chunk.iter().enumerate() {
+                                    render_grid_tile(
+                                        ui,
+                                        pane_id,
+                                        vis_idx,
+                                        col_idx,
+                                        0,
+                                        tile_w,
+                                        tile_h,
+                                        col_stride,
+                                        row_stride,
+                                        &entries,
+                                        tab,
+                                        snap,
+                                        &mut cache_guard,
+                                        &cut_paths,
+                                        &mut inline_rename,
+                                        &mut rename_updated,
+                                        &mut rename_done,
+                                        scroll_cursor,
+                                        &mut first_cell_origin,
+                                        false,
+                                        actions,
+                                    );
+                                }
+                            });
+                            ui.add_space(gap - 4.0);
                         }
                     }
-                });
-                ui.add_space(gap);
-            }
-        });
+                }
+            });
+        scroll_resp.inner_rect
+    } else {
+        let scroll_resp = ScrollArea::vertical()
+            .id_salt(("velofm_grid_scroll", pane_id, tab.id))
+            .drag_to_scroll(false)
+            .auto_shrink([false, false])
+            .show_rows(ui, row_stride, num_rows, |ui, row_range| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for row_idx in row_range {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        let start = row_idx * cols;
+                        let end = (start + cols).min(total);
+                        for vis_idx in start..end {
+                            let col_idx = vis_idx - start;
+                            render_grid_tile(
+                                ui,
+                                pane_id,
+                                vis_idx,
+                                col_idx,
+                                row_idx,
+                                tile_w,
+                                tile_h,
+                                col_stride,
+                                row_stride,
+                                &entries,
+                                tab,
+                                snap,
+                                &mut cache_guard,
+                                &cut_paths,
+                                &mut inline_rename,
+                                &mut rename_updated,
+                                &mut rename_done,
+                                scroll_cursor,
+                                &mut first_cell_origin,
+                                true,
+                                actions,
+                            );
+                        }
+                    });
+                    ui.add_space(gap);
+                }
+            });
+        scroll_resp.inner_rect
+    };
 
+    drop(cache_guard);
     if rename_updated || rename_done {
         let shared = shared_state(ui.ctx());
         let mut g = shared.lock().unwrap();
@@ -1384,8 +1941,8 @@ fn render_grid_view(
     }
 
     let layout = MarqueeLayout {
-        origin: first_cell_origin.unwrap_or(scroll_resp.inner_rect.min),
-        viewport: scroll_resp.inner_rect,
+        origin: first_cell_origin.unwrap_or(inner_rect.min),
+        viewport: inner_rect,
         cols,
         total,
         cell_w: tile_w,
@@ -1525,6 +2082,13 @@ fn render_compact_list(
                             is_cut,
                             snap.config.show_folder_icons_color,
                         );
+                        if entry.attributes.is_cloud_only() {
+                            let c_rect = Rect::from_min_size(
+                                Pos2::new(icon_rect.right() - 7.0, icon_rect.top() - 1.0),
+                                Vec2::splat(8.0),
+                            );
+                            paint_cloud_icon(ui.painter(), c_rect, p.info);
+                        }
 
                         if is_renaming {
                             if let Some(ref mut ren) = inline_rename {
@@ -1572,7 +2136,14 @@ fn render_compact_list(
                         } else {
                             let disp = format_display_name(entry, snap.config.show_extensions);
                             let text_x = icon_rect.right() + 6.0;
-                            let max_chars = 24;
+                            let reserve_right = if entry.git_status.is_some() {
+                                26.0
+                            } else if tag.is_some() {
+                                18.0
+                            } else {
+                                6.0
+                            };
+                            let text_max_w = (rect.right() - reserve_right - text_x).max(32.0);
                             let text_col = if is_cut {
                                 Color32::from_rgba_unmultiplied(
                                     p.text_primary.r(),
@@ -1583,23 +2154,36 @@ fn render_compact_list(
                             } else {
                                 p.text_primary
                             };
-                            let text_rect = ui.painter().text(
-                                Pos2::new(text_x, rect.center().y),
-                                Align2::LEFT_CENTER,
-                                truncate_chars(&disp, max_chars),
-                                FontId::proportional(snap.density.font_size()),
+                            let hovered_single =
+                                snap.config.click_mode == ClickMode::SingleClick && resp.hovered();
+                            if hovered_single {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            let mut job = egui::text::LayoutJob::single_section(
+                                disp,
+                                egui::TextFormat {
+                                    font_id: FontId::proportional(snap.density.font_size()),
+                                    color: text_col,
+                                    underline: if hovered_single {
+                                        Stroke::new(1.0_f32, text_col)
+                                    } else {
+                                        Stroke::NONE
+                                    },
+                                    ..Default::default()
+                                },
+                            );
+                            job.wrap = egui::text::TextWrapping {
+                                max_width: text_max_w,
+                                max_rows: 1,
+                                break_anywhere: true,
+                                overflow_character: Some('…'),
+                            };
+                            let galley = ui.painter().layout_job(job);
+                            ui.painter().galley(
+                                Pos2::new(text_x, rect.center().y - galley.size().y * 0.5),
+                                galley,
                                 text_col,
                             );
-                            if snap.config.click_mode == ClickMode::SingleClick && resp.hovered() {
-                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                ui.painter().line_segment(
-                                    [
-                                        Pos2::new(text_rect.left(), text_rect.bottom()),
-                                        Pos2::new(text_rect.right(), text_rect.bottom()),
-                                    ],
-                                    Stroke::new(1.0_f32, text_col),
-                                );
-                            }
                         }
 
                         if let Some(status) = entry.git_status {
@@ -1771,7 +2355,7 @@ fn handle_marquee_selection(
     }
     drop(g);
 
-    background_context_menu(bg_resp, pane_id, &tab.path, tab.view_mode, snap, actions);
+    background_context_menu(bg_resp, pane_id, &tab.path, tab.view_mode, tab.group_by, snap, actions);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1935,7 +2519,11 @@ fn handle_item_interactions(
             entry.path.parent().unwrap_or(&tab.path).to_path_buf()
         };
         if ui.button(tr(lang, "action.open_terminal")).clicked() {
-            actions.push(UiAction::OpenInTerminal(term_dir));
+            actions.push(UiAction::OpenInTerminal(term_dir.clone()));
+            ui.close_menu();
+        }
+        if ui.button(tr(lang, "action.open_ext_terminal")).clicked() {
+            actions.push(UiAction::OpenExternalTerminalAt(term_dir));
             ui.close_menu();
         }
         if ui.button(tr(lang, "action.open_editor")).clicked() {
@@ -1978,19 +2566,21 @@ fn handle_item_interactions(
             actions.push(UiAction::PasteInto(pane_id));
             ui.close_menu();
         }
-        if ui
-            .button(format!("{} (F5)", tr(lang, "action.copy_to_other")))
-            .clicked()
-        {
-            actions.push(UiAction::CopyToOtherPane);
-            ui.close_menu();
-        }
-        if ui
-            .button(format!("{} (Shift+F6)", tr(lang, "action.move_to_other")))
-            .clicked()
-        {
-            actions.push(UiAction::MoveToOtherPane);
-            ui.close_menu();
+        if snap.dual_pane {
+            if ui
+                .button(format!("{} (F5)", tr(lang, "action.copy_to_other")))
+                .clicked()
+            {
+                actions.push(UiAction::CopyToOtherPane);
+                ui.close_menu();
+            }
+            if ui
+                .button(format!("{} (Shift+F6)", tr(lang, "action.move_to_other")))
+                .clicked()
+            {
+                actions.push(UiAction::MoveToOtherPane);
+                ui.close_menu();
+            }
         }
         if ui.button(tr(lang, "action.duplicate_items")).clicked() {
             actions.push(UiAction::DuplicateItems {
@@ -1999,25 +2589,31 @@ fn handle_item_interactions(
             });
             ui.close_menu();
         }
-        if ui
-            .button(format!("{} (Ctrl+Shift+C)", tr(lang, "action.copy_path")))
-            .clicked()
-        {
-            actions.push(UiAction::CopyPathText(selected_paths.clone()));
-            ui.close_menu();
-        }
-        if ui.button(tr(lang, "action.copy_quoted_path")).clicked() {
-            actions.push(UiAction::CopyQuotedPaths(selected_paths.clone()));
-            ui.close_menu();
-        }
-        if ui.button(tr(lang, "action.copy_wsl_path")).clicked() {
-            actions.push(UiAction::CopyWslPaths(selected_paths.clone()));
-            ui.close_menu();
-        }
-        if ui.button(tr(lang, "action.copy_name")).clicked() {
-            actions.push(UiAction::CopyFileNames(selected_paths.clone()));
-            ui.close_menu();
-        }
+        ui.menu_button(tr(lang, "action.copy_path"), |ui| {
+            if ui
+                .button(format!("{} (Ctrl+Shift+C)", tr(lang, "action.copy_path")))
+                .clicked()
+            {
+                actions.push(UiAction::CopyPathText(selected_paths.clone()));
+                ui.close_menu();
+            }
+            if ui.button(tr(lang, "action.copy_quoted_path")).clicked() {
+                actions.push(UiAction::CopyQuotedPaths(selected_paths.clone()));
+                ui.close_menu();
+            }
+            if ui.button(tr(lang, "action.copy_relative_path")).clicked() {
+                actions.push(UiAction::CopyRelativePaths(selected_paths.clone()));
+                ui.close_menu();
+            }
+            if ui.button(tr(lang, "action.copy_wsl_path")).clicked() {
+                actions.push(UiAction::CopyWslPaths(selected_paths.clone()));
+                ui.close_menu();
+            }
+            if ui.button(tr(lang, "action.copy_name")).clicked() {
+                actions.push(UiAction::CopyFileNames(selected_paths.clone()));
+                ui.close_menu();
+            }
+        });
         if ui
             .button(format!("{} (Ctrl+Shift+B)", tr(lang, "action.add_to_shelf")))
             .clicked()
@@ -2167,6 +2763,7 @@ fn background_context_menu(
     pane_id: usize,
     cwd: &Path,
     vm: ViewMode,
+    group_by: GroupBy,
     snap: &UiContextSnapshot<'_>,
     actions: &mut Vec<UiAction>,
 ) {
@@ -2196,13 +2793,13 @@ fn background_context_menu(
             ui.close_menu();
         }
         ui.menu_button(tr(lang, "action.new_template"), |ui| {
-            for (label, ext) in [
-                ("Text Document (.txt)", "txt"),
-                ("Markdown Note (.md)", "md"),
-                ("JSON Data (.json)", "json"),
-                ("PowerShell Script (.ps1)", "ps1"),
+            for (label_key, ext) in [
+                ("template.txt", "txt"),
+                ("template.md", "md"),
+                ("template.json", "json"),
+                ("template.ps1", "ps1"),
             ] {
-                if ui.button(label).clicked() {
+                if ui.button(tr(lang, label_key)).clicked() {
                     actions.push(UiAction::CreateTemplateFile {
                         pane_id,
                         extension: ext.to_string(),
@@ -2234,6 +2831,20 @@ fn background_context_menu(
             ] {
                 if ui.button(tr(lang, key)).clicked() {
                     actions.push(UiAction::SetSort { pane_id, col });
+                    ui.close_menu();
+                }
+            }
+        });
+        ui.menu_button(tr(lang, "group.label"), |ui| {
+            for (gb, key) in [
+                (GroupBy::None, "group.none"),
+                (GroupBy::Type, "group.by_type"),
+                (GroupBy::DateModified, "group.by_date"),
+                (GroupBy::Size, "group.by_size"),
+                (GroupBy::Name, "group.by_name"),
+            ] {
+                if ui.selectable_label(group_by == gb, tr(lang, key)).clicked() {
+                    actions.push(UiAction::SetGroupBy { pane_id, group_by: gb });
                     ui.close_menu();
                 }
             }
@@ -2271,14 +2882,41 @@ fn background_context_menu(
     });
 }
 
-fn uniform_header_button(ui: &mut egui::Ui, label: &str, p: &crate::ui::theme::ThemePalette) {
+fn column_header_context_menu(
+    resp: &egui::Response,
+    cols_cfg: crate::model::DetailsColumns,
+    lang: Language,
+    actions: &mut Vec<UiAction>,
+) {
+    resp.context_menu(|ui| {
+        for (col, active, key) in [
+            (DetailsColumn::Size, cols_cfg.size, "col.size"),
+            (DetailsColumn::Kind, cols_cfg.kind, "col.type"),
+            (DetailsColumn::Modified, cols_cfg.modified, "col.modified"),
+            (DetailsColumn::Attributes, cols_cfg.attributes, "props.attributes"),
+            (DetailsColumn::Git, cols_cfg.git, "col.git"),
+            (DetailsColumn::Tag, cols_cfg.tag, "col.tag"),
+        ] {
+            if ui.selectable_label(active, tr(lang, key)).clicked() {
+                actions.push(UiAction::ToggleColumn(col));
+                ui.close_menu();
+            }
+        }
+    });
+}
+
+fn uniform_header_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    p: &crate::ui::theme::ThemePalette,
+) -> egui::Response {
     let text = RichText::new(label).small().strong().color(p.text_secondary);
-    let _ = ui.add(
+    ui.add(
         egui::Button::new(text)
             .fill(Color32::TRANSPARENT)
             .stroke(Stroke::NONE)
             .min_size(Vec2::new(0.0, 24.0)),
-    );
+    )
 }
 
 fn sort_header_button(
@@ -2289,7 +2927,7 @@ fn sort_header_button(
     pane_id: usize,
     p: &crate::ui::theme::ThemePalette,
     actions: &mut Vec<UiAction>,
-) {
+) -> egui::Response {
     let active = tab.sort_column == col;
     let arrow = if active {
         match tab.sort_direction {
@@ -2303,17 +2941,18 @@ fn sort_header_button(
         .small()
         .strong()
         .color(if active { p.accent } else { p.text_secondary });
-    if ui
+    let resp = ui
         .add(
             egui::Button::new(text)
                 .fill(Color32::TRANSPARENT)
                 .stroke(Stroke::NONE)
                 .min_size(Vec2::new(0.0, 24.0)),
         )
-        .clicked()
-    {
+        .on_hover_cursor(CursorIcon::PointingHand);
+    if resp.clicked() {
         actions.push(UiAction::SetSort { pane_id, col });
     }
+    resp
 }
 
 /// Renders inline `F2` rename input with live validation, error tooltip, and `Tab`/`Shift+Tab` cycling.
@@ -2401,11 +3040,11 @@ fn render_inline_rename_input(
         let galley = painter.layout_no_wrap(
             tr(lang, err_key).to_string(),
             FontId::proportional(11.5),
-            Color32::WHITE,
+            p.error_fg,
         );
         let tip_rect = Rect::from_min_size(err_pos, galley.size() + Vec2::new(12.0, 6.0));
         painter.rect_filled(tip_rect, CornerRadius::same(4), p.error);
-        painter.galley(err_pos + Vec2::new(6.0, 3.0), galley, Color32::WHITE);
+        painter.galley(err_pos + Vec2::new(6.0, 3.0), galley, p.error_fg);
     }
 
     let is_valid = ren.validation_error.is_none();
@@ -2757,10 +3396,13 @@ pub fn render_this_pc_dashboard(
                             .color(p.text_muted),
                     );
                     ui.add_space(4.0);
+                    let drive_avail = ui.available_width();
+                    let drive_cols = ((drive_avail + 10.0) / 268.0).floor().clamp(1.0, 4.0);
+                    let drive_w = ((drive_avail - 10.0 * (drive_cols - 1.0)) / drive_cols).max(230.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::splat(10.0);
                         for drive in &drives {
-                            let card_sz = Vec2::new(258.0, 82.0);
+                            let card_sz = Vec2::new(drive_w, 82.0);
                             let (rect, resp) = ui.allocate_exact_size(card_sz, Sense::click());
                             let fill = if resp.hovered() {
                                 p.bg_hover
@@ -2921,9 +3563,14 @@ pub fn render_this_pc_dashboard(
                                 .strong()
                                 .color(p.text_muted),
                         );
-                        if ui
-                            .small_button(format!("+ {}", tr(lang, "net.hub_title")))
-                            .clicked()
+                        if modern_button_small(
+                            ui,
+                            &format!("+ {}", tr(lang, "net.hub_title")),
+                            ButtonVariant::Secondary,
+                            true,
+                            p,
+                        )
+                        .clicked()
                         {
                             actions.push(UiAction::OpenNetworkHub(NetworkHubTab::Connect));
                         }
@@ -3005,7 +3652,7 @@ pub fn render_this_pc_dashboard(
                                     }
                                     if ui
                                         .button(
-                                            RichText::new(tr(lang, "sidebar.delete_workspace"))
+                                            RichText::new(tr(lang, "network.remove_saved"))
                                                 .color(p.error),
                                         )
                                         .clicked()
@@ -3116,7 +3763,6 @@ pub fn render_this_pc_dashboard(
                             }
                         });
                     }
-                    let _ = paint_disconnect_icon;
                 });
         });
 }

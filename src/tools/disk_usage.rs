@@ -115,9 +115,24 @@ fn scan_dir_recursive(dir: &Path, name: String, cancel: &AtomicBool) -> Result<D
     })
 }
 
+const DIR_PALETTE: [[u8; 3]; 8] = [
+    [76, 154, 245],  // Ocean Blue
+    [138, 108, 232], // Soft Violet
+    [45, 178, 160],  // Teal
+    [224, 148, 62],  // Warm Amber
+    [214, 96, 138],  // Rose
+    [72, 168, 104],  // Sage Green
+    [98, 132, 224],  // Indigo
+    [192, 118, 212], // Plum
+];
+
 fn category_color(node: &DiskNode) -> [u8; 3] {
     if node.is_dir {
-        return [88, 166, 255]; // Folder blue
+        let hash = node
+            .name
+            .bytes()
+            .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+        return DIR_PALETTE[hash % DIR_PALETTE.len()];
     }
     let ext = node
         .path

@@ -197,7 +197,7 @@ impl ThemePalette {
                 warning: Color32::from_rgb(0xF6, 0xC1, 0x77),
                 error: Color32::from_rgb(0xEB, 0x6F, 0x92),
                 error_fg: Color32::from_rgb(0x12, 0x10, 0x1B),
-                info: Color32::from_rgb(0x31, 0x74, 0x8F),
+                info: Color32::from_rgb(0x7C, 0xC4, 0xD4),
             },
             ThemeKind::MidnightEmerald => Self {
                 style: UiStyle::ModernFluent,
@@ -322,8 +322,8 @@ impl ThemePalette {
     pub fn btn_radius(&self) -> u8 {
         match self.style {
             UiStyle::ModernFluent => 7,
-            UiStyle::ArcSpatial => 10,
-            UiStyle::LinearMinimal => 5,
+            UiStyle::ArcSpatial => 11,
+            UiStyle::LinearMinimal => 3,
             UiStyle::BentoCards => 9,
         }
     }
@@ -331,8 +331,8 @@ impl ThemePalette {
     pub fn input_radius(&self) -> u8 {
         match self.style {
             UiStyle::ModernFluent => 7,
-            UiStyle::ArcSpatial => 10,
-            UiStyle::LinearMinimal => 5,
+            UiStyle::ArcSpatial => 11,
+            UiStyle::LinearMinimal => 3,
             UiStyle::BentoCards => 8,
         }
     }
@@ -340,26 +340,26 @@ impl ThemePalette {
     pub fn card_radius(&self) -> u8 {
         match self.style {
             UiStyle::ModernFluent => 10,
-            UiStyle::ArcSpatial => 14,
-            UiStyle::LinearMinimal => 6,
-            UiStyle::BentoCards => 14,
+            UiStyle::ArcSpatial => 16,
+            UiStyle::LinearMinimal => 4,
+            UiStyle::BentoCards => 12,
         }
     }
 
     pub fn modal_radius(&self) -> u8 {
         match self.style {
             UiStyle::ModernFluent => 12,
-            UiStyle::ArcSpatial => 16,
-            UiStyle::LinearMinimal => 8,
-            UiStyle::BentoCards => 16,
+            UiStyle::ArcSpatial => 18,
+            UiStyle::LinearMinimal => 6,
+            UiStyle::BentoCards => 14,
         }
     }
 
     pub fn pill_radius(&self) -> u8 {
         match self.style {
             UiStyle::ModernFluent => 8,
-            UiStyle::ArcSpatial => 14,
-            UiStyle::LinearMinimal => 5,
+            UiStyle::ArcSpatial => 15,
+            UiStyle::LinearMinimal => 3,
             UiStyle::BentoCards => 10,
         }
     }
@@ -373,16 +373,25 @@ impl ThemePalette {
     }
 
     pub fn card_stroke(&self) -> Stroke {
+        if self.border == Color32::WHITE {
+            return Stroke::new(1.0_f32, Color32::WHITE);
+        }
         match self.style {
-            UiStyle::ModernFluent | UiStyle::ArcSpatial => {
-                Stroke::new(1.0_f32, with_alpha(self.border, 130))
-            }
-            UiStyle::LinearMinimal | UiStyle::BentoCards => Stroke::new(1.0_f32, self.border),
+            UiStyle::ModernFluent => Stroke::new(1.0_f32, with_alpha(self.border, 125)),
+            UiStyle::ArcSpatial => Stroke::new(1.0_f32, with_alpha(self.accent, 52)),
+            UiStyle::LinearMinimal => Stroke::new(1.0_f32, self.border),
+            UiStyle::BentoCards => Stroke::new(1.1_f32, self.border_strong),
         }
     }
 
     pub fn control_stroke(&self) -> Stroke {
-        Stroke::new(1.0_f32, with_alpha(self.border, 105))
+        if self.border == Color32::WHITE {
+            Stroke::new(1.0_f32, Color32::WHITE)
+        } else if self.style == UiStyle::LinearMinimal {
+            Stroke::new(1.0_f32, with_alpha(self.border, 165))
+        } else {
+            Stroke::new(1.0_f32, with_alpha(self.border, 105))
+        }
     }
 
     /// Returns a subtle translucent tint derived from `accent` for active pills and badges.
@@ -429,15 +438,29 @@ impl ThemePalette {
 
     /// Semantic badge color for a `GitFileStatus`.
     pub fn git_color(&self, status: GitFileStatus) -> Color32 {
-        match status {
-            GitFileStatus::Modified => Color32::from_rgb(0xD2, 0x99, 0x22),
-            GitFileStatus::Added => Color32::from_rgb(0x3F, 0xB9, 0x50),
-            GitFileStatus::Untracked => Color32::from_rgb(0x58, 0xA6, 0xFF),
-            GitFileStatus::Deleted => Color32::from_rgb(0xF8, 0x51, 0x49),
-            GitFileStatus::Conflicted => Color32::from_rgb(0xFF, 0x4D, 0x4D),
-            GitFileStatus::Renamed => Color32::from_rgb(0xBC, 0x8C, 0xFF),
-            GitFileStatus::Ignored => self.text_muted,
-            GitFileStatus::Clean => self.success,
+        let is_light = self.bg_primary.r() > 128;
+        if is_light {
+            match status {
+                GitFileStatus::Modified => Color32::from_rgb(0x9A, 0x67, 0x00),
+                GitFileStatus::Added => Color32::from_rgb(0x11, 0x73, 0x26),
+                GitFileStatus::Untracked => Color32::from_rgb(0x05, 0x50, 0xAE),
+                GitFileStatus::Deleted => Color32::from_rgb(0xB6, 0x23, 0x24),
+                GitFileStatus::Conflicted => Color32::from_rgb(0xA4, 0x0E, 0x26),
+                GitFileStatus::Renamed => Color32::from_rgb(0x66, 0x39, 0xBA),
+                GitFileStatus::Ignored => self.text_muted,
+                GitFileStatus::Clean => self.success,
+            }
+        } else {
+            match status {
+                GitFileStatus::Modified => Color32::from_rgb(0xD2, 0x99, 0x22),
+                GitFileStatus::Added => Color32::from_rgb(0x3F, 0xB9, 0x50),
+                GitFileStatus::Untracked => Color32::from_rgb(0x58, 0xA6, 0xFF),
+                GitFileStatus::Deleted => Color32::from_rgb(0xF8, 0x51, 0x49),
+                GitFileStatus::Conflicted => Color32::from_rgb(0xFF, 0x4D, 0x4D),
+                GitFileStatus::Renamed => Color32::from_rgb(0xBC, 0x8C, 0xFF),
+                GitFileStatus::Ignored => self.text_muted,
+                GitFileStatus::Clean => self.success,
+            }
         }
     }
 }
@@ -561,7 +584,23 @@ pub fn status_bar_frame(palette: &ThemePalette) -> Frame {
 
 /// Left navigation sidebar frame (`bg_secondary` chrome surface).
 pub fn sidebar_frame(palette: &ThemePalette) -> Frame {
-    if palette.floating_islands() {
+    if palette.style == UiStyle::ArcSpatial {
+        Frame::new()
+            .fill(Color32::from_rgb(
+                ((palette.bg_secondary.r() as u16 * 15 + palette.accent.r() as u16) / 16) as u8,
+                ((palette.bg_secondary.g() as u16 * 15 + palette.accent.g() as u16) / 16) as u8,
+                ((palette.bg_secondary.b() as u16 * 15 + palette.accent.b() as u16) / 16) as u8,
+            ))
+            .stroke(palette.card_stroke())
+            .corner_radius(CornerRadius::same(palette.card_radius()))
+            .outer_margin(Margin {
+                left: 8,
+                right: 4,
+                top: 4,
+                bottom: 4,
+            })
+            .inner_margin(Margin::symmetric(10, 10))
+    } else if palette.floating_islands() {
         Frame::new()
             .fill(palette.bg_secondary)
             .stroke(palette.card_stroke())
@@ -583,7 +622,12 @@ pub fn sidebar_frame(palette: &ThemePalette) -> Frame {
 
 /// Primary file-list canvas frame (`bg_primary`, or floating elevated island in Spatial/Bento modes).
 pub fn canvas_frame(palette: &ThemePalette) -> Frame {
-    if palette.floating_islands() {
+    if palette.style == UiStyle::BentoCards {
+        Frame::new()
+            .fill(palette.bg_recessed)
+            .stroke(Stroke::NONE)
+            .inner_margin(Margin::symmetric(6, 6))
+    } else if palette.floating_islands() {
         Frame::new()
             .fill(palette.bg_recessed)
             .stroke(Stroke::NONE)

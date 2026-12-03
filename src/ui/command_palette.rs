@@ -1,9 +1,17 @@
 use crate::model::{
-    shortcut_for_id, tr, ActiveTool, Language, SortColumn, ThemeKind, UiDensity, ViewMode,
+    shortcut_for_id, tr, tr_fmt, ActiveTool, GroupBy, Language, SortColumn, ThemeKind, UiDensity,
+    ViewMode,
 };
+use crate::ui::icons::{
+    paint_folder_icon, paint_nav_icon, paint_palette_icon, paint_search_icon, paint_tools_icon,
+    paint_view_icon, paint_workspace_icon, NavIconKind, ViewIconKind,
+};
+use crate::ui::theme::with_alpha;
+use crate::ui::widgets::{modern_button_small, ButtonVariant};
 use crate::ui::{ActiveModal, NetworkHubTab, PowerToolState, UiAction, UiContextSnapshot};
 use egui::{
-    Align, Color32, CornerRadius, Id, Key, Layout, Margin, RichText, ScrollArea, Stroke, Vec2,
+    Align, Color32, CornerRadius, CursorIcon, Id, Key, Layout, Margin, RichText, ScrollArea,
+    Sense, Stroke, Vec2,
 };
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
@@ -106,17 +114,24 @@ fn build_commands(lang: Language, active_pane: usize) -> Vec<PaletteCommand> {
         ),
         make_cmd(
             cat_nav,
-            format!("{} (1)", tr(lang, "shortcut.switch_pane")),
+            tr(lang, "palette.focus_left").to_string(),
             "focus left pane sol panel",
-            reg_shortcut("switch_pane", Some(0)),
+            "",
             UiAction::FocusPane(0),
         ),
         make_cmd(
             cat_nav,
-            format!("{} (2)", tr(lang, "shortcut.switch_pane")),
+            tr(lang, "palette.focus_right").to_string(),
             "focus right pane sag panel",
-            reg_shortcut("switch_pane", Some(0)),
+            "",
             UiAction::FocusPane(1),
+        ),
+        make_cmd(
+            cat_nav,
+            tr(lang, "shortcut.switch_pane").to_string(),
+            "switch pane toggle diger panel gec",
+            "Tab",
+            UiAction::FocusPane(1 - active_pane),
         ),
         make_cmd(
             cat_nav,
@@ -221,7 +236,7 @@ fn build_commands(lang: Language, active_pane: usize) -> Vec<PaletteCommand> {
             cat_view,
             format!("{} — {}", tr(lang, "settings.default_view"), tr(lang, "view.details")),
             "view details table ayrintilar",
-            reg_shortcut("view_modes", None),
+            "Ctrl+1",
             UiAction::SetViewMode {
                 pane_id: active_pane,
                 mode: ViewMode::Details,
@@ -231,7 +246,7 @@ fn build_commands(lang: Language, active_pane: usize) -> Vec<PaletteCommand> {
             cat_view,
             format!("{} — {}", tr(lang, "settings.default_view"), tr(lang, "view.grid")),
             "view grid icons izgara",
-            reg_shortcut("view_modes", None),
+            "Ctrl+2",
             UiAction::SetViewMode {
                 pane_id: active_pane,
                 mode: ViewMode::Grid,
@@ -241,7 +256,7 @@ fn build_commands(lang: Language, active_pane: usize) -> Vec<PaletteCommand> {
             cat_view,
             format!("{} — {}", tr(lang, "settings.default_view"), tr(lang, "view.compact")),
             "view compact list kompakt",
-            reg_shortcut("view_modes", None),
+            "Ctrl+3",
             UiAction::SetViewMode {
                 pane_id: active_pane,
                 mode: ViewMode::CompactList,
@@ -299,6 +314,56 @@ fn build_commands(lang: Language, active_pane: usize) -> Vec<PaletteCommand> {
             UiAction::SetSort {
                 pane_id: active_pane,
                 col: SortColumn::Extension,
+            },
+        ),
+        make_cmd(
+            cat_view,
+            format!("{} — {}", tr(lang, "group.label"), tr(lang, "group.none")),
+            "group none clear gruplama yok",
+            "",
+            UiAction::SetGroupBy {
+                pane_id: active_pane,
+                group_by: GroupBy::None,
+            },
+        ),
+        make_cmd(
+            cat_view,
+            format!("{} — {}", tr(lang, "group.label"), tr(lang, "group.type")),
+            "group type kind tur",
+            "",
+            UiAction::SetGroupBy {
+                pane_id: active_pane,
+                group_by: GroupBy::Type,
+            },
+        ),
+        make_cmd(
+            cat_view,
+            format!("{} — {}", tr(lang, "group.label"), tr(lang, "group.date")),
+            "group date modified tarih",
+            "",
+            UiAction::SetGroupBy {
+                pane_id: active_pane,
+                group_by: GroupBy::DateModified,
+            },
+        ),
+        make_cmd(
+            cat_view,
+            format!("{} — {}", tr(lang, "group.label"), tr(lang, "group.size")),
+            "group size boyut",
+            "",
+            UiAction::SetGroupBy {
+                pane_id: active_pane,
+                group_by: GroupBy::Size,
+            },
+        ),
+        make_cmd(
+            cat_view,
+            format!("{} — {}", tr(lang, "group.label"), tr(lang, "group.name")),
+            "group name ad",
+            "",
+            UiAction::SetGroupBy {
+                pane_id: active_pane,
+                group_by: GroupBy::Name,
             },
         ),
         // File Operations & Clipboard
@@ -752,7 +817,8 @@ pub fn render_command_palette(
         return Some(UiAction::CloseTool);
     }
 
-    let palette_width = (screen.width() * 0.60).clamp(460.0, 640.0);
+    let pointer_moved = ctx.input(|i| i.pointer.delta().length_sq() > 0.5);
+    let palette_width = (screen.width() * 0.60).clamp(480.0, 660.0);
     let top_y = (screen.height() * 0.12).max(54.0);
 
     egui::Area::new(Id::new("velofm_command_palette"))
@@ -762,46 +828,65 @@ pub fn render_command_palette(
             egui::Frame::new()
                 .fill(palette.bg_elevated)
                 .stroke(Stroke::new(1.5_f32, palette.accent))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::same(10))
+                .corner_radius(CornerRadius::same(palette.card_radius().min(12)))
+                .inner_margin(Margin::same(12))
                 .show(ui, |ui| {
                     ui.set_width(palette_width);
 
-                    // Search input
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(">")
-                                .strong()
-                                .monospace()
-                                .color(palette.accent),
-                        );
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut tools.palette_query)
-                                .id(Id::new("velofm_palette_input"))
-                                .desired_width(palette_width - 36.0)
-                                .hint_text(tr(lang, "palette.placeholder")),
-                        );
-                        resp.request_focus();
-                        if resp.changed() {
-                            tools.palette_selected = 0;
-                            reset_scroll = true;
-                        }
-                    });
+                    // Spotlight Search input
+                    egui::Frame::new()
+                        .fill(palette.bg_secondary)
+                        .stroke(Stroke::new(1.2_f32, palette.accent))
+                        .corner_radius(CornerRadius::same(palette.input_radius().max(6)))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let (sr, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                                paint_search_icon(ui.painter(), sr, palette.accent);
+                                let clear_reserve = if tools.palette_query.is_empty() { 4.0 } else { 26.0 };
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut tools.palette_query)
+                                        .id(Id::new("velofm_palette_input"))
+                                        .frame(false)
+                                        .desired_width((ui.available_width() - clear_reserve).max(120.0))
+                                        .hint_text(tr(lang, "palette.placeholder")),
+                                );
+                                resp.request_focus();
+                                if resp.changed() {
+                                    tools.palette_selected = 0;
+                                    reset_scroll = true;
+                                }
+                                if !tools.palette_query.is_empty()
+                                    && modern_button_small(
+                                        ui,
+                                        "×",
+                                        ButtonVariant::Ghost,
+                                        true,
+                                        palette,
+                                    )
+                                    .clicked()
+                                {
+                                    tools.palette_query.clear();
+                                    tools.palette_selected = 0;
+                                    reset_scroll = true;
+                                }
+                            });
+                        });
 
                     ui.add_space(6.0);
-                    ui.separator();
+                    let match_count = ranked.len();
 
                     if ranked.is_empty() {
-                        ui.add_space(12.0);
+                        ui.add_space(14.0);
                         ui.centered_and_justified(|ui| {
                             ui.label(
                                 RichText::new(tr(lang, "palette.empty"))
                                     .color(palette.text_muted),
                             );
                         });
-                        ui.add_space(12.0);
+                        ui.add_space(14.0);
                     } else {
-                        let list_max_h = (screen.height() * 0.46).clamp(240.0, 326.0);
+                        let list_max_h = (screen.height() * 0.46).clamp(240.0, 340.0);
                         let mut scroll = ScrollArea::vertical()
                             .id_salt("velofm_palette_scroll")
                             .max_height(list_max_h)
@@ -809,6 +894,11 @@ pub fn render_command_palette(
                         if reset_scroll {
                             scroll = scroll.vertical_scroll_offset(0.0);
                         }
+                        let cat_nav_s = tr(lang, "palette.cat.navigation");
+                        let cat_file_s = tr(lang, "palette.cat.file");
+                        let cat_view_s = tr(lang, "palette.cat.view");
+                        let cat_tools_s = tr(lang, "palette.cat.tools");
+                        let cat_theme_s = tr(lang, "palette.cat.theme");
                         scroll.show(ui, |ui| {
                             for (row_idx, (cmd_idx, _score)) in ranked.drain(..).enumerate() {
                                 let cmd = &commands[cmd_idx];
@@ -818,36 +908,89 @@ pub fn render_command_palette(
                                 } else {
                                     Color32::TRANSPARENT
                                 };
+                                let cat_col = if cmd.category == cat_nav_s {
+                                    palette.info
+                                } else if cmd.category == cat_file_s {
+                                    palette.success
+                                } else if cmd.category == cat_view_s {
+                                    palette.accent
+                                } else if cmd.category == cat_tools_s {
+                                    palette.warning
+                                } else if cmd.category == cat_theme_s {
+                                    Color32::from_rgb(0xBC, 0x8C, 0xFF)
+                                } else {
+                                    palette.text_secondary
+                                };
 
                                 let resp = egui::Frame::new()
                                     .fill(row_bg)
-                                    .corner_radius(CornerRadius::same(5))
+                                    .stroke(if is_selected {
+                                        Stroke::new(1.0_f32, with_alpha(palette.accent, 110))
+                                    } else {
+                                        Stroke::NONE
+                                    })
+                                    .corner_radius(CornerRadius::same(6))
                                     .inner_margin(Margin::symmetric(8, 5))
                                     .show(ui, |ui| {
                                         ui.set_width(palette_width - 22.0);
                                         ui.horizontal(|ui| {
-                                            // Fixed-width 108px category pill for crisp vertical alignment
+                                            ui.spacing_mut().item_spacing.x = 7.0;
+                                            let (ir, _) = ui.allocate_exact_size(
+                                                Vec2::splat(13.0),
+                                                Sense::hover(),
+                                            );
+                                            if cmd.category == cat_nav_s {
+                                                paint_nav_icon(
+                                                    ui.painter(),
+                                                    ir,
+                                                    NavIconKind::Forward,
+                                                    cat_col,
+                                                );
+                                            } else if cmd.category == cat_file_s {
+                                                paint_folder_icon(
+                                                    ui.painter(),
+                                                    ir,
+                                                    cat_col,
+                                                    palette.border,
+                                                );
+                                            } else if cmd.category == cat_view_s {
+                                                paint_view_icon(
+                                                    ui.painter(),
+                                                    ir,
+                                                    ViewIconKind::Grid,
+                                                    cat_col,
+                                                );
+                                            } else if cmd.category == cat_tools_s {
+                                                paint_tools_icon(ui.painter(), ir, cat_col);
+                                            } else if cmd.category == cat_theme_s {
+                                                paint_palette_icon(ui.painter(), ir, cat_col);
+                                            } else {
+                                                paint_workspace_icon(ui.painter(), ir, cat_col);
+                                            }
+
+                                            // Color-coded 98px category pill
                                             ui.allocate_ui_with_layout(
-                                                Vec2::new(108.0, 20.0),
+                                                Vec2::new(98.0, 20.0),
                                                 Layout::centered_and_justified(
                                                     egui::Direction::LeftToRight,
                                                 ),
                                                 |ui| {
                                                     egui::Frame::new()
-                                                        .fill(palette.bg_secondary)
+                                                        .fill(with_alpha(cat_col, 24))
                                                         .stroke(Stroke::new(
                                                             1.0_f32,
-                                                            palette.border,
+                                                            with_alpha(cat_col, 80),
                                                         ))
-                                                        .corner_radius(CornerRadius::same(4))
-                                                        .inner_margin(Margin::symmetric(4, 1))
+                                                        .corner_radius(CornerRadius::same(8))
+                                                        .inner_margin(Margin::symmetric(5, 1))
                                                         .show(ui, |ui| {
-                                                            ui.set_width(100.0);
+                                                            ui.set_width(92.0);
                                                             ui.add(
                                                                 egui::Label::new(
                                                                     RichText::new(cmd.category)
                                                                         .small()
-                                                                        .color(palette.accent),
+                                                                        .strong()
+                                                                        .color(cat_col),
                                                                 )
                                                                 .truncate()
                                                                 .selectable(false),
@@ -896,12 +1039,13 @@ pub fn render_command_palette(
                                         });
                                     })
                                     .response
-                                    .interact(egui::Sense::click());
+                                    .interact(Sense::click())
+                                    .on_hover_cursor(CursorIcon::PointingHand);
 
                                 if is_selected && (up_pressed || down_pressed) {
                                     resp.scroll_to_me(Some(Align::Center));
                                 }
-                                if resp.hovered() {
+                                if resp.hovered() && pointer_moved {
                                     tools.palette_selected = row_idx;
                                 }
                                 if resp.clicked() {
@@ -909,8 +1053,22 @@ pub fn render_command_palette(
                                 }
                             }
                         });
-                        ui.add_space(4.0);
                     }
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(tr(lang, "palette.hint")).small().color(palette.text_muted));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let cnt_s = match_count.to_string();
+                            ui.label(
+                                RichText::new(tr_fmt(lang, "palette.matches", &[("count", &cnt_s)]))
+                                    .small()
+                                    .color(palette.text_muted),
+                            );
+                        });
+                    });
                 });
         });
 

@@ -22,6 +22,7 @@ const IO_REPARSE_TAG_CLOUD: u32 = 0x9000_0000;
 pub struct ScanOptions {
     pub show_hidden: bool,
     pub show_system: bool,
+    pub natural_sort: bool,
     pub sort: Option<(SortColumn, SortDirection, bool)>,
 }
 
@@ -30,6 +31,7 @@ impl Default for ScanOptions {
         Self {
             show_hidden: false,
             show_system: false,
+            natural_sort: true,
             sort: Some((SortColumn::Name, SortDirection::Ascending, true)),
         }
     }
@@ -156,7 +158,25 @@ pub fn sort_entries(
     direction: SortDirection,
     folders_first: bool,
 ) {
-    entries.sort_by(|a, b| {
+    sort_entries_with_mode(entries, column, direction, folders_first, true);
+}
+
+/// Sorts `entries` in-place with configurable natural vs lexicographic name ordering.
+pub fn sort_entries_with_mode(
+    entries: &mut [FileEntry],
+    column: SortColumn,
+    direction: SortDirection,
+    folders_first: bool,
+    natural: bool,
+) {
+    let cmp_name = |a: &str, b: &str| {
+        if natural {
+            natural_cmp(a, b)
+        } else {
+            cmp_ignore_case(a, b)
+        }
+    };
+    entries.sort_unstable_by(|a, b| {
         if folders_first {
             match (a.is_dir(), b.is_dir()) {
                 (true, false) => return Ordering::Less,
@@ -166,7 +186,7 @@ pub fn sort_entries(
         }
 
         let primary = match column {
-            SortColumn::Name => natural_cmp(&a.name, &b.name),
+            SortColumn::Name => cmp_name(&a.name, &b.name),
             SortColumn::Size => a.size.cmp(&b.size),
             SortColumn::Modified => a.modified.cmp(&b.modified),
             SortColumn::Type => a
@@ -182,7 +202,7 @@ pub fn sort_entries(
             SortDirection::Descending => primary.reverse(),
         };
 
-        directed.then_with(|| natural_cmp(&a.name, &b.name))
+        directed.then_with(|| cmp_name(&a.name, &b.name))
     });
 }
 
@@ -303,6 +323,7 @@ pub fn scan_directory(
         ScanOptions {
             show_hidden,
             show_system: show_hidden,
+            natural_sort: true,
             sort: Some((SortColumn::Name, SortDirection::Ascending, true)),
         },
         cancel,
@@ -350,7 +371,7 @@ pub fn scan_directory_with_options(
             })
             .collect();
         if let Some((col, dir, folders_first)) = options.sort {
-            sort_entries(&mut entries, col, dir, folders_first);
+            sort_entries_with_mode(&mut entries, col, dir, folders_first, options.natural_sort);
         }
         return Ok(entries);
     }
@@ -451,7 +472,7 @@ pub fn scan_directory_with_options(
     }
 
     if let Some((col, dir, folders_first)) = options.sort {
-        sort_entries(&mut entries, col, dir, folders_first);
+        sort_entries_with_mode(&mut entries, col, dir, folders_first, options.natural_sort);
     }
 
     Ok(entries)
@@ -604,6 +625,7 @@ mod tests {
             ScanOptions {
                 show_hidden: true,
                 show_system: false,
+                natural_sort: true,
                 sort: None,
             },
             &cancel,

@@ -13,7 +13,7 @@ use crate::ui::icons::{
 use crate::ui::theme::{apply_theme_with_style, install_system_fonts, ThemePalette};
 use crate::ui::widgets::{
     full_width_card, modal_footer_bar, modern_button, modern_button_small, modern_text_edit,
-    toggle_switch, ButtonVariant,
+    toggle_switch_only, ButtonVariant,
 };
 use crossbeam_channel::{unbounded, Receiver};
 use egui::{
@@ -872,19 +872,19 @@ impl SetupWizardApp {
                     );
                     let mut flags = Vec::new();
                     if self.plan.register_uninstall_entry {
-                        flags.push("Windows Programs Registry (HKCU)");
+                        flags.push(tr(lang, "setup.flag.registry"));
                     }
                     if self.plan.create_start_menu {
-                        flags.push("Start Menu");
+                        flags.push(tr(lang, "setup.flag.start_menu"));
                     }
                     if self.plan.create_desktop_shortcut {
-                        flags.push("Desktop");
+                        flags.push(tr(lang, "setup.flag.desktop"));
                     }
                     if self.plan.install_context_menu {
-                        flags.push("Explorer Context Menu");
+                        flags.push(tr(lang, "setup.flag.context_menu"));
                     }
                     if self.plan.set_default_explorer {
-                        flags.push("Default File Explorer (Win+E)");
+                        flags.push(tr(lang, "setup.flag.default_explorer"));
                     }
                     if !flags.is_empty() {
                         ui.label(
@@ -896,17 +896,20 @@ impl SetupWizardApp {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.push_id("setup_consent_confirm_sw", |ui| {
-                            toggle_switch(ui, &mut self.consent_accepted, "", &p);
+                            toggle_switch_only(ui, &mut self.consent_accepted, &p);
                         });
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(tr(lang, "setup.consent_confirm"))
-                                .strong()
-                                .color(if self.consent_accepted {
-                                    p.success
-                                } else {
-                                    p.text_primary
-                                }),
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(tr(lang, "setup.consent_confirm"))
+                                    .strong()
+                                    .color(if self.consent_accepted {
+                                        p.success
+                                    } else {
+                                        p.text_primary
+                                    }),
+                            )
+                            .wrap(),
                         );
                     });
                     if !self.consent_accepted {
@@ -977,9 +980,9 @@ impl SetupWizardApp {
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
                             ui.push_id("setup_launch_after_sw", |ui| {
-                                toggle_switch(ui, &mut self.launch_after_finish, "", &p);
+                                toggle_switch_only(ui, &mut self.launch_after_finish, &p);
                             });
-                            ui.add_space(4.0);
+                            ui.add_space(6.0);
                             ui.label(RichText::new(tr(lang, "setup.launch_after")).strong());
                         });
                     },
@@ -1007,30 +1010,32 @@ impl SetupWizardApp {
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         ui.push_id("uninstall_rm_cfg", |ui| {
-                            toggle_switch(
+                            toggle_switch_only(
                                 ui,
                                 &mut self.remove_user_config_on_uninstall,
-                                "",
                                 &p,
                             );
                         });
-                        ui.add_space(4.0);
-                        ui.label(tr(lang, "setup.uninstall_remove_cfg"));
+                        ui.add_space(6.0);
+                        ui.add(egui::Label::new(tr(lang, "setup.uninstall_remove_cfg")).wrap());
                     });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         ui.push_id("uninstall_confirm_sw", |ui| {
-                            toggle_switch(ui, &mut self.consent_accepted, "", &p);
+                            toggle_switch_only(ui, &mut self.consent_accepted, &p);
                         });
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(tr(lang, "setup.uninstall_confirm"))
-                                .strong()
-                                .color(if self.consent_accepted {
-                                    p.error
-                                } else {
-                                    p.text_primary
-                                }),
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(tr(lang, "setup.uninstall_confirm"))
+                                    .strong()
+                                    .color(if self.consent_accepted {
+                                        p.error
+                                    } else {
+                                        p.text_primary
+                                    }),
+                            )
+                            .wrap(),
                         );
                     });
                 });
@@ -1173,7 +1178,14 @@ impl SetupWizardApp {
                             act_close = true;
                         }
                     }
-                    WizardStep::Progress => {}
+                    WizardStep::Progress => {
+                        if self.worker_error.is_some()
+                            && modern_button(ui, tr(lang, "action.close"), ButtonVariant::Secondary, true, &p)
+                                .clicked()
+                        {
+                            act_close = true;
+                        }
+                    }
                     WizardStep::Finish => {
                         if modern_button(
                             ui,
@@ -1286,6 +1298,7 @@ fn render_version_tile(
         .inner_margin(Margin::same(12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.set_min_height(78.0);
             ui.label(RichText::new(title).small().color(p.text_muted));
             ui.add_space(4.0);
             ui.label(RichText::new(big_value).size(18.0).strong().color(accent_col));
@@ -1312,7 +1325,7 @@ fn consent_row(
         });
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
             ui.push_id(id, |ui| {
-                toggle_switch(ui, value, "", p);
+                toggle_switch_only(ui, value, p);
             });
         });
     });
@@ -1321,10 +1334,11 @@ fn consent_row(
 
 /// Launches the native Setup or Uninstall Wizard GUI window.
 pub fn run_setup_wizard(cli: CliOptions, mode: WizardMode, icon: Arc<IconData>) -> eframe::Result<()> {
+    let lang = cli.lang.unwrap_or_else(|| load_config().language);
     let title = if mode == WizardMode::Install {
-        "VeloFM Setup"
+        tr(lang, "setup.win_title.install")
     } else {
-        "Uninstall VeloFM"
+        tr(lang, "setup.win_title.uninstall")
     };
     let native_options = eframe::NativeOptions {
         persist_window: false,

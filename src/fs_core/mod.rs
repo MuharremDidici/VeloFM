@@ -308,6 +308,7 @@ pub fn spawn_duplicate_items(
 ) {
     spawn_io(move || {
         let mut created_paths = Vec::with_capacity(paths.len());
+        let mut pairs = Vec::with_capacity(paths.len());
         for src in &paths {
             let dst = operations::unique_auto_name(src);
             if let Err(err) = copy_entry_recursive(src, &dst) {
@@ -318,8 +319,10 @@ pub fn spawn_duplicate_items(
                 );
                 return;
             }
+            pairs.push((src.clone(), dst.clone()));
             created_paths.push(dst);
         }
+        operations::remember_copy_origins(&created_paths, pairs);
         let count = created_paths.len();
         let msg = match worker_language() {
             Language::En => format!("Duplicated {count} item(s)"),
@@ -469,16 +472,12 @@ fn dispatch_scan_dir(
     }
 
     spawn_io(move || {
-        // Skip sorting in scanner when caller uses custom/non-natural sort or computes folder sizes;
-        // when natural_sort is enabled, sort once inside the worker.
-        let sort_opt = if params.natural_sort {
-            Some((params.sort_column, params.sort_direction, params.folders_first))
-        } else {
-            None
-        };
+        // Sort once inside the worker thread using the tab's natural/lexicographic preference.
+        let sort_opt = Some((params.sort_column, params.sort_direction, params.folders_first));
         let opts = scanner::ScanOptions {
             show_hidden: params.show_hidden,
             show_system: params.show_system,
+            natural_sort: params.natural_sort,
             sort: sort_opt,
         };
         match scanner::scan_directory_with_options(&params.path, opts, &cancel) {
@@ -710,9 +709,8 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                         let tx = ev_tx.clone();
                         let ctx_c = ctx.clone();
                         spawn_io(move || {
-                            let drives = windows_api::enumerate_drives();
                             let known_folders = windows_api::known_folders();
-                            let wsl_distros = crate::platform::network::enumerate_wsl_distros();
+                            let drives = windows_api::enumerate_drives();
                             emit(
                                 &tx,
                                 &ctx_c,
@@ -721,9 +719,14 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                                     known_folders,
                                 },
                             );
+                        });
+                        let tx_wsl = ev_tx.clone();
+                        let ctx_wsl = ctx.clone();
+                        spawn_io(move || {
+                            let wsl_distros = crate::platform::network::enumerate_wsl_distros();
                             emit(
-                                &tx,
-                                &ctx_c,
+                                &tx_wsl,
+                                &ctx_wsl,
                                 WorkerEvent::WslDistrosLoaded {
                                     distros: wsl_distros,
                                 },

@@ -48,8 +48,10 @@ fn modern_button_sized(
     p: &ThemePalette,
 ) -> Response {
     let font_id = egui::FontId::proportional(font_size);
-    let galley = ui.painter().layout_no_wrap(label.to_string(), font_id.clone(), p.text_primary);
-    let desired = Vec2::new((galley.size().x + pad_x * 2.0).max(56.0), height);
+    let text_galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font_id, Color32::PLACEHOLDER);
+    let desired = Vec2::new((text_galley.size().x + pad_x * 2.0).max(56.0), height);
     let sense = if enabled {
         Sense::click()
     } else {
@@ -149,7 +151,6 @@ fn modern_button_sized(
     if stroke != Stroke::NONE {
         painter.rect_stroke(rect, radius, stroke, egui::StrokeKind::Inside);
     }
-    let text_galley = painter.layout_no_wrap(label.to_string(), font_id, fg);
     let text_pos = Pos2::new(
         rect.center().x - text_galley.size().x * 0.5,
         rect.center().y - text_galley.size().y * 0.5,
@@ -196,9 +197,31 @@ pub fn toggle_switch(ui: &mut Ui, value: &mut bool, label: &str, p: &ThemePalett
         Pos2::new(row_rect.right() - track_w - 8.0, row_rect.center().y - track_h * 0.5),
         Vec2::new(track_w, track_h),
     );
-    let track_fill = if *value { p.accent } else { p.bg_recessed };
+    paint_toggle_pill(painter, track_rect, *value, p);
+
+    resp
+}
+
+/// Compact pill toggle switch (`38x20`) without a full-width label row,
+/// safe to place inside horizontal flex layouts and narrow right-hand slots.
+pub fn toggle_switch_only(ui: &mut Ui, value: &mut bool, p: &ThemePalette) -> Response {
+    let track_w = 38.0_f32;
+    let track_h = 20.0_f32;
+    let (track_rect, resp) = ui.allocate_exact_size(Vec2::new(track_w, track_h), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if resp.clicked() {
+        *value = !*value;
+    }
+    paint_toggle_pill(ui.painter(), track_rect, *value, p);
+    resp
+}
+
+fn paint_toggle_pill(painter: &egui::Painter, track_rect: Rect, value: bool, p: &ThemePalette) {
+    let track_fill = if value { p.accent } else { p.bg_recessed };
     painter.rect_filled(track_rect, CornerRadius::same(10), track_fill);
-    if !*value {
+    if !value {
         painter.rect_stroke(
             track_rect,
             CornerRadius::same(10),
@@ -206,19 +229,17 @@ pub fn toggle_switch(ui: &mut Ui, value: &mut bool, label: &str, p: &ThemePalett
             egui::StrokeKind::Inside,
         );
     }
-    let thumb_x = if *value {
+    let thumb_x = if value {
         track_rect.right() - 10.0
     } else {
         track_rect.left() + 10.0
     };
-    let thumb_col = if *value {
+    let thumb_col = if value {
         contrast_fg(p.accent)
     } else {
         p.text_secondary
     };
     painter.circle_filled(Pos2::new(thumb_x, track_rect.center().y), 7.0, thumb_col);
-
-    resp
 }
 
 /// Recessed pill container with elevated sliding active segment.
@@ -232,17 +253,18 @@ pub fn segmented_control<T: Copy + PartialEq>(
 ) -> bool {
     let mut changed = false;
     let count = items.len().max(1);
+    let font = egui::FontId::proportional(12.5);
+    let galleys: Vec<std::sync::Arc<egui::Galley>> = items
+        .iter()
+        .map(|(_, lbl)| {
+            ui.painter()
+                .layout_no_wrap((*lbl).to_string(), font.clone(), Color32::PLACEHOLDER)
+        })
+        .collect();
     let outer_w = if full_width {
         ui.available_width().max(220.0)
     } else {
-        let mut w = 12.0;
-        for (_, lbl) in items {
-            let g = ui
-                .painter()
-                .layout_no_wrap((*lbl).to_string(), egui::FontId::proportional(12.5), p.text_primary);
-            w += g.size().x + 26.0;
-        }
-        w
+        galleys.iter().fold(12.0, |acc, g| acc + g.size().x + 26.0)
     };
     let seg_h = 34.0_f32;
     let pad = 3.0_f32;
@@ -295,8 +317,7 @@ pub fn segmented_control<T: Copy + PartialEq>(
         } else {
             p.text_secondary
         };
-        let font = egui::FontId::proportional(12.5);
-        let g = ui.painter().layout_no_wrap((*label).to_string(), font, fg);
+        let g = std::sync::Arc::clone(&galleys[idx]);
         let text_pos = Pos2::new(
             seg_rect.center().x - g.size().x * 0.5,
             seg_rect.center().y - g.size().y * 0.5,
@@ -524,10 +545,10 @@ pub fn tag_pill_chip(
     p: &ThemePalette,
 ) -> Response {
     let font = egui::FontId::proportional(12.0);
-    let galley = ui
+    let text_galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), font.clone(), p.text_primary);
-    let desired = Vec2::new(galley.size().x + 30.0, 26.0);
+        .layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
+    let desired = Vec2::new(text_galley.size().x + 30.0, 26.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -560,7 +581,6 @@ pub fn tag_pill_chip(
     } else {
         p.text_secondary
     };
-    let text_galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
     ui.painter().galley(
         Pos2::new(rect.left() + 21.0, rect.center().y - text_galley.size().y * 0.5),
         text_galley,

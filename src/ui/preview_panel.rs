@@ -1,11 +1,17 @@
 use crate::model::{
     format_bytes, tr, ArchiveEntry, Language, PreviewContent, PreviewData, PreviewStyledLine,
 };
-use crate::ui::theme::ThemePalette;
+use crate::ui::icons::{
+    icon_button, paint_chevron_left_icon, paint_folder_icon, paint_maximize_icon, paint_nav_icon,
+    paint_preview_icon, NavIconKind,
+};
+use crate::ui::theme::{with_alpha, ThemePalette};
+use crate::ui::widgets::{full_width_card, modal_hero_header, modern_button_small, ButtonVariant};
 use crate::ui::{UiAction, UiContextSnapshot};
 use egui::{
     text::LayoutJob, Align, Color32, ColorImage, CornerRadius, FontFamily, FontId, Id, Key,
-    Margin, RichText, ScrollArea, Stroke, TextFormat, TextureHandle, TextureOptions, Ui, Vec2,
+    Margin, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, TextFormat, TextureHandle,
+    TextureOptions, Ui, Vec2,
 };
 use std::path::{Path, PathBuf};
 
@@ -79,18 +85,30 @@ pub fn render_preview_panel(
                     .color(palette.text_primary),
             );
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .small_button("✕")
-                    .on_hover_text(tr(lang, "modal.close"))
-                    .clicked()
+                if icon_button(
+                    ui,
+                    Vec2::splat(22.0),
+                    true,
+                    false,
+                    palette,
+                    |painter, r, col| paint_nav_icon(painter, r, NavIconKind::Close, col),
+                )
+                .on_hover_text(tr(lang, "modal.close"))
+                .clicked()
                 {
                     actions.push(UiAction::TogglePreview);
                 }
                 if let Some(data) = preview {
-                    if ui
-                        .small_button("⛶")
-                        .on_hover_text(tr(lang, "action.quick_look"))
-                        .clicked()
+                    if icon_button(
+                        ui,
+                        Vec2::splat(22.0),
+                        true,
+                        false,
+                        palette,
+                        paint_maximize_icon,
+                    )
+                    .on_hover_text(tr(lang, "action.quick_look"))
+                    .clicked()
                     {
                         actions.push(UiAction::ToggleQuickLook(Some(data.path.clone())));
                     }
@@ -170,22 +188,36 @@ pub fn render_quick_look_modal(
         .unwrap_or_else(|| tr(lang, "action.quick_look").to_string());
 
     let mut open = true;
-    egui::Window::new(title)
+    egui::Window::new(title.clone())
         .id(Id::new("velofm_quick_look_window"))
+        .title_bar(false)
         .order(egui::Order::Foreground)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
         .resizable(true)
         .collapsible(false)
-        .open(&mut open)
         .fixed_size(modal_size)
         .frame(
             egui::Frame::window(&ctx.style())
                 .fill(palette.bg_elevated)
-                .stroke(Stroke::new(1.0_f32, palette.border))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::same(12)),
+                .stroke(Stroke::new(1.2_f32, palette.border_strong))
+                .corner_radius(CornerRadius::same(palette.card_radius().min(12)))
+                .inner_margin(Margin::same(14)),
         )
         .show(ctx, |ui| {
+            let mut close_now = false;
+            modal_hero_header(
+                ui,
+                &title,
+                None,
+                paint_preview_icon,
+                |_| {},
+                palette,
+                &mut close_now,
+            );
+            if close_now {
+                open = false;
+            }
+            ui.add_space(6.0);
             match preview {
                 None => render_empty_preview(ui, lang, palette),
                 Some(data) => render_preview_body(ui, data, snap, &mut actions, true),
@@ -234,12 +266,7 @@ fn render_preview_body(
         .unwrap_or_default();
 
     // Header Card
-    egui::Frame::new()
-        .fill(palette.bg_secondary)
-        .stroke(palette.card_stroke())
-        .corner_radius(CornerRadius::same(palette.card_radius()))
-        .inner_margin(Margin::same(10))
-        .show(ui, |ui| {
+    full_width_card(ui, None, palette, |ui| {
             ui.horizontal(|ui| {
                 ui.add(
                     egui::Label::new(
@@ -276,29 +303,41 @@ fn render_preview_body(
             .on_hover_text(&path_str);
 
             ui.add_space(4.0);
-            // Tidy single-row header action buttons with descriptive tooltips
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
+            // Wrapping action bar with vector prev/next and modern buttons
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(4.0);
                 if is_quick_look {
-                    if ui
-                        .small_button("◀")
-                        .on_hover_text(tr(lang, "nav.back"))
-                        .clicked()
+                    if icon_button(
+                        ui,
+                        Vec2::splat(22.0),
+                        true,
+                        false,
+                        palette,
+                        paint_chevron_left_icon,
+                    )
+                    .on_hover_text(tr(lang, "nav.back"))
+                    .clicked()
                     {
                         actions.push(UiAction::QuickLookPrev);
                     }
-                    if ui
-                        .small_button("▶")
-                        .on_hover_text(tr(lang, "nav.forward"))
-                        .clicked()
+                    if icon_button(
+                        ui,
+                        Vec2::splat(22.0),
+                        true,
+                        false,
+                        palette,
+                        |painter, r, col| paint_nav_icon(painter, r, NavIconKind::ChevronRight, col),
+                    )
+                    .on_hover_text(tr(lang, "nav.forward"))
+                    .clicked()
                     {
                         actions.push(UiAction::QuickLookNext);
                     }
                 }
-                if crate::ui::widgets::modern_button_small(
+                if modern_button_small(
                     ui,
                     tr(lang, "action.open"),
-                    crate::ui::widgets::ButtonVariant::SubtleAccent,
+                    ButtonVariant::SubtleAccent,
                     true,
                     palette,
                 )
@@ -310,10 +349,10 @@ fn render_preview_body(
                         path: data.path.clone(),
                     });
                 }
-                if crate::ui::widgets::modern_button_small(
+                if modern_button_small(
                     ui,
                     tr(lang, "action.copy_path"),
-                    crate::ui::widgets::ButtonVariant::Secondary,
+                    ButtonVariant::Secondary,
                     true,
                     palette,
                 )
@@ -324,10 +363,10 @@ fn render_preview_body(
                     actions.push(UiAction::CopyPathText(vec![data.path.clone()]));
                 }
                 if !is_dir
-                    && crate::ui::widgets::modern_button_small(
+                    && modern_button_small(
                         ui,
                         "#",
-                        crate::ui::widgets::ButtonVariant::Secondary,
+                        ButtonVariant::Secondary,
                         true,
                         palette,
                     )
@@ -338,10 +377,10 @@ fn render_preview_body(
                     actions.push(UiAction::ComputeHashes(data.path.clone()));
                 }
                 if !is_quick_look
-                    && crate::ui::widgets::modern_button_small(
+                    && modern_button_small(
                         ui,
                         tr(lang, "action.properties"),
-                        crate::ui::widgets::ButtonVariant::Secondary,
+                        ButtonVariant::Secondary,
                         true,
                         palette,
                     )
@@ -351,14 +390,36 @@ fn render_preview_body(
                     actions.push(UiAction::ShowProperties(data.path.clone()));
                 }
             });
-        });
+    });
 
     ui.add_space(6.0);
 
     // Content body
     match &data.content {
         PreviewContent::Empty => {
-            render_empty_preview(ui, lang, palette);
+            if data.path.as_os_str().is_empty() {
+                render_empty_preview(ui, lang, palette);
+            } else {
+                full_width_card(ui, None, palette, |ui| {
+                    ui.label(
+                        RichText::new(tr(lang, "preview.unsupported_binary"))
+                            .strong()
+                            .color(palette.text_secondary),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{}: {}  •  {}: {}",
+                            tr(lang, "col.name"),
+                            file_name,
+                            tr(lang, "props.size"),
+                            format_bytes(data.file_size),
+                        ))
+                        .small()
+                        .color(palette.text_muted),
+                    );
+                });
+            }
         }
         PreviewContent::SyntaxText {
             language,
@@ -382,9 +443,11 @@ fn render_preview_body(
         PreviewContent::Image {
             width,
             height,
+            orig_width,
+            orig_height,
             rgba,
         } => {
-            render_image_preview(ui, &data.path, *width, *height, rgba, snap);
+            render_image_preview(ui, &data.path, *width, *height, *orig_width, *orig_height, rgba, snap);
         }
         PreviewContent::HexDump { rows, truncated } => {
             render_hex_preview(ui, rows, *truncated, snap);
@@ -408,14 +471,14 @@ fn render_preview_body(
             );
         }
         PreviewContent::Error(err) => {
-            egui::Frame::new()
-                .fill(palette.bg_secondary)
-                .stroke(Stroke::new(1.0_f32, palette.error))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::same(10))
-                .show(ui, |ui| {
-                    ui.label(RichText::new(err).color(palette.error));
-                });
+            let display_err = if err == "__CLOUD_ONLY__" {
+                tr(lang, "preview.cloud_placeholder")
+            } else {
+                err.as_str()
+            };
+            crate::ui::widgets::full_width_card(ui, None, palette, |ui| {
+                ui.label(RichText::new(display_err).color(palette.error));
+            });
         }
     }
 }
@@ -493,7 +556,15 @@ fn render_syntax_or_markdown(
                         Language::Tr => "Biçimli",
                     }
                 };
-                if ui.small_button(label).clicked() {
+                if modern_button_small(
+                    ui,
+                    label,
+                    ButtonVariant::Secondary,
+                    true,
+                    palette,
+                )
+                .clicked()
+                {
                     md_state.rendered = !md_state.rendered;
                     ui.ctx()
                         .data_mut(|d| d.insert_temp(md_mode_id, md_state));
@@ -525,18 +596,20 @@ fn render_code_lines(
     snap: &UiContextSnapshot<'_>,
 ) {
     let palette = snap.palette;
-    let mono_size = snap.density.mono_font_size();
     let gutter_digits = lines.len().max(1).to_string().len().max(3);
+    let mono_size = (12.0 * snap.config.font_scale).clamp(10.0, 18.0);
     let mono_font = FontId::new(mono_size, FontFamily::Monospace);
+    let row_h = (mono_size * 1.42).max(15.0);
 
     ScrollArea::both()
         .id_salt(("velofm_code_scroll", path))
         .auto_shrink([false, false])
-        .show(ui, |ui| {
+        .show_rows(ui, row_h, lines.len(), |ui, row_range| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.spacing_mut().item_spacing.y = 0.0;
 
-            for (idx, line) in lines.iter().enumerate() {
+            for idx in row_range {
+                let line = &lines[idx];
                 let mut job = LayoutJob::default();
                 let line_num = format!("{:>width$} │ ", idx + 1, width = gutter_digits);
                 job.append(
@@ -572,7 +645,10 @@ fn render_code_lines(
                         );
                     }
                 }
-                ui.label(job);
+                ui.horizontal(|ui| {
+                    ui.set_min_height(row_h);
+                    ui.add(egui::Label::new(job));
+                });
             }
         });
 }
@@ -594,19 +670,15 @@ fn render_markdown_lines(ui: &mut Ui, lines: &[PreviewStyledLine], snap: &UiCont
 
                 if trimmed.trim_start().starts_with("```") {
                     if in_code_block {
-                        egui::Frame::new()
-                            .fill(palette.bg_secondary)
-                            .stroke(Stroke::new(1.0_f32, palette.border))
-                            .corner_radius(CornerRadius::same(4))
-                            .inner_margin(Margin::same(6))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(code_buf.trim_end())
-                                        .monospace()
-                                        .size(mono_size)
-                                        .color(palette.text_primary),
-                                );
-                            });
+                        let code_txt = code_buf.trim_end().to_string();
+                        full_width_card(ui, None, palette, |ui| {
+                            ui.label(
+                                RichText::new(&code_txt)
+                                    .monospace()
+                                    .size(mono_size)
+                                    .color(palette.text_primary),
+                            );
+                        });
                         code_buf.clear();
                         in_code_block = false;
                     } else {
@@ -655,11 +727,13 @@ fn render_markdown_lines(ui: &mut Ui, lines: &[PreviewStyledLine], snap: &UiCont
                             egui::Sense::hover(),
                         );
                         ui.painter().rect_filled(bar_rect, 1.0, palette.accent);
-                        ui.label(
-                            RichText::new(quote)
-                                .italics()
-                                .color(palette.text_secondary),
-                        );
+                        ui.label(render_inline_markdown_job(
+                            quote,
+                            base_size,
+                            mono_size,
+                            palette.text_secondary,
+                            palette,
+                        ));
                     });
                 } else if let Some(item) = trimmed
                     .strip_prefix("- ")
@@ -667,38 +741,64 @@ fn render_markdown_lines(ui: &mut Ui, lines: &[PreviewStyledLine], snap: &UiCont
                 {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("  •").color(palette.accent));
-                        ui.label(RichText::new(item).color(palette.text_primary));
+                        ui.label(render_inline_markdown_job(
+                            item,
+                            base_size,
+                            mono_size,
+                            palette.text_primary,
+                            palette,
+                        ));
+                    });
+                } else if let Some((num_prefix, rest)) = split_ordered_list_item(trimmed) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!("  {num_prefix}"))
+                                .strong()
+                                .color(palette.accent),
+                        );
+                        ui.label(render_inline_markdown_job(
+                            rest,
+                            base_size,
+                            mono_size,
+                            palette.text_primary,
+                            palette,
+                        ));
                     });
                 } else if trimmed.is_empty() {
                     ui.add_space(4.0);
                 } else {
-                    ui.label(RichText::new(trimmed).color(palette.text_primary));
+                    ui.label(render_inline_markdown_job(
+                        trimmed,
+                        base_size,
+                        mono_size,
+                        palette.text_primary,
+                        palette,
+                    ));
                 }
             }
 
             if in_code_block && !code_buf.is_empty() {
-                egui::Frame::new()
-                    .fill(palette.bg_secondary)
-                    .stroke(Stroke::new(1.0_f32, palette.border))
-                    .corner_radius(CornerRadius::same(4))
-                    .inner_margin(Margin::same(6))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(code_buf.trim_end())
-                                .monospace()
-                                .size(mono_size)
-                                .color(palette.text_primary),
-                        );
-                    });
+                let code_txt = code_buf.trim_end().to_string();
+                full_width_card(ui, None, palette, |ui| {
+                    ui.label(
+                        RichText::new(&code_txt)
+                            .monospace()
+                            .size(mono_size)
+                            .color(palette.text_primary),
+                    );
+                });
             }
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_image_preview(
     ui: &mut Ui,
     path: &Path,
     width: usize,
     height: usize,
+    orig_width: usize,
+    orig_height: usize,
     rgba: &[u8],
     snap: &UiContextSnapshot<'_>,
 ) {
@@ -745,35 +845,50 @@ fn render_image_preview(
     };
 
     let view_state_id = Id::new("velofm_preview_img_zoom");
+    let view_path_id = Id::new("velofm_preview_img_path");
     let mut state = ui
         .ctx()
         .data(|d| d.get_temp::<ImageViewState>(view_state_id))
         .unwrap_or_default();
+    let prev_path = ui.ctx().data(|d| d.get_temp::<PathBuf>(view_path_id));
+    if prev_path.as_deref() != Some(path) {
+        state = ImageViewState::default();
+        ui.ctx().data_mut(|d| d.insert_temp(view_path_id, path.to_path_buf()));
+    }
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::splat(4.0);
         ui.label(
-            RichText::new(format!("{width} × {height} px"))
+            RichText::new(format!("{orig_width} × {orig_height} px"))
                 .small()
                 .color(palette.text_secondary),
         );
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-            if ui.small_button("+").clicked() {
+            if modern_button_small(ui, "+", ButtonVariant::Secondary, true, palette).clicked() {
                 state.fit_to_panel = false;
                 state.zoom = (state.zoom * 1.25).clamp(0.1, 8.0);
             }
-            if ui.small_button("100%").clicked() {
+            if modern_button_small(ui, "100%", ButtonVariant::Secondary, true, palette).clicked() {
                 state.fit_to_panel = false;
                 state.zoom = 1.0;
             }
-            if ui.small_button("-").clicked() {
+            if modern_button_small(ui, "-", ButtonVariant::Secondary, true, palette).clicked() {
                 state.fit_to_panel = false;
                 state.zoom = (state.zoom / 1.25).clamp(0.1, 8.0);
             }
-            let fit_label = match lang {
-                Language::En => "Fit",
-                Language::Tr => "Sığdır",
-            };
-            if ui.selectable_label(state.fit_to_panel, fit_label).clicked() {
+            if modern_button_small(
+                ui,
+                tr(lang, "preview.img_fit"),
+                if state.fit_to_panel {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Secondary
+                },
+                true,
+                palette,
+            )
+            .clicked()
+            {
                 state.fit_to_panel = true;
             }
             if !state.fit_to_panel {
@@ -786,35 +901,188 @@ fn render_image_preview(
         });
     });
 
-    ui.ctx().data_mut(|d| d.insert_temp(view_state_id, state));
     ui.add_space(4.0);
 
     let avail = ui.available_size();
     let display_size = if state.fit_to_panel {
-        let nat_w = width as f32;
-        let nat_h = height as f32;
+        let nat_w = orig_width.max(1) as f32;
+        let nat_h = orig_height.max(1) as f32;
         let scale = ((avail.x - 16.0).max(64.0) / nat_w)
             .min((avail.y - 16.0).max(64.0) / nat_h)
             .min(1.0);
         Vec2::new(nat_w * scale, nat_h * scale)
     } else {
-        Vec2::new(width as f32 * state.zoom, height as f32 * state.zoom)
+        Vec2::new(orig_width.max(1) as f32 * state.zoom, orig_height.max(1) as f32 * state.zoom)
     };
 
-    egui::Frame::new()
+    let frame_resp = egui::Frame::new()
         .fill(palette.bg_primary)
         .stroke(Stroke::new(1.0_f32, palette.border))
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::same(6))
         .show(ui, |ui| {
             ScrollArea::both()
+                .id_salt(("velofm_preview_img_scroll", path))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.centered_and_justified(|ui| {
-                        ui.image((texture.id(), display_size));
+                        let (img_rect, _) = ui.allocate_exact_size(display_size, Sense::hover());
+                        paint_checkerboard(ui.painter_at(img_rect), img_rect, palette);
+                        egui::Image::new((texture.id(), display_size)).paint_at(ui, img_rect);
                     });
                 });
         });
+
+    if frame_resp.response.hovered() || ui.rect_contains_pointer(frame_resp.response.rect) {
+        let ctrl_wheel = ui.input(|i| {
+            if i.modifiers.ctrl {
+                i.raw_scroll_delta.y
+            } else {
+                0.0
+            }
+        });
+        if ctrl_wheel.abs() > 0.5 {
+            state.fit_to_panel = false;
+            let factor = if ctrl_wheel > 0.0 { 1.15 } else { 1.0 / 1.15 };
+            state.zoom = (state.zoom * factor).clamp(0.1, 8.0);
+        }
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(view_state_id, state));
+}
+
+fn paint_checkerboard(painter: egui::Painter, rect: Rect, p: &ThemePalette) {
+    let cell = 10.0_f32;
+    let light = with_alpha(p.text_muted, 34);
+    let dark = p.bg_recessed;
+    painter.rect_filled(rect, CornerRadius::ZERO, dark);
+    let cols = (rect.width() / cell).ceil() as i32;
+    let rows = (rect.height() / cell).ceil() as i32;
+    for r in 0..rows {
+        for c in 0..cols {
+            if (r + c) % 2 == 0 {
+                let x = rect.left() + c as f32 * cell;
+                let y = rect.top() + r as f32 * cell;
+                let sq = Rect::from_min_size(Pos2::new(x, y), Vec2::splat(cell)).intersect(rect);
+                if sq.width() > 0.0 && sq.height() > 0.0 {
+                    painter.rect_filled(sq, CornerRadius::ZERO, light);
+                }
+            }
+        }
+    }
+}
+
+fn split_ordered_list_item(line: &str) -> Option<(&str, &str)> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i > 0 && i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1] == b' ' {
+        Some((&line[..=i], &line[i + 2..]))
+    } else {
+        None
+    }
+}
+
+fn render_inline_markdown_job(
+    text: &str,
+    base_size: f32,
+    mono_size: f32,
+    base_color: Color32,
+    palette: &ThemePalette,
+) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    let mut rest = text;
+    let body_font = FontId::proportional(base_size);
+    let mono_font = FontId::new(mono_size, FontFamily::Monospace);
+
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("`") {
+            if let Some(end) = after.find('`') {
+                job.append(
+                    &after[..end],
+                    0.0,
+                    TextFormat {
+                        font_id: mono_font.clone(),
+                        color: palette.info,
+                        background: with_alpha(palette.bg_secondary, 180),
+                        ..Default::default()
+                    },
+                );
+                rest = &after[end + 1..];
+                continue;
+            }
+        }
+        if let Some(after) = rest.strip_prefix("**") {
+            if let Some(end) = after.find("**") {
+                job.append(
+                    &after[..end],
+                    0.0,
+                    TextFormat {
+                        font_id: FontId::proportional(base_size),
+                        color: palette.text_primary,
+                        underline: Stroke::NONE,
+                        ..Default::default()
+                    },
+                );
+                rest = &after[end + 2..];
+                continue;
+            }
+        }
+        if let Some(after) = rest.strip_prefix('*') {
+            if let Some(end) = after.find('*') {
+                if end > 0 {
+                    job.append(
+                        &after[..end],
+                        0.0,
+                        TextFormat {
+                            font_id: body_font.clone(),
+                            color: base_color,
+                            italics: true,
+                            ..Default::default()
+                        },
+                    );
+                    rest = &after[end + 1..];
+                    continue;
+                }
+            }
+        }
+        if let Some(after) = rest.strip_prefix('[') {
+            if let Some(mid) = after.find("](") {
+                if let Some(end) = after[mid + 2..].find(')') {
+                    let link_text = &after[..mid];
+                    job.append(
+                        link_text,
+                        0.0,
+                        TextFormat {
+                            font_id: body_font.clone(),
+                            color: palette.accent,
+                            underline: Stroke::new(1.0_f32, palette.accent),
+                            ..Default::default()
+                        },
+                    );
+                    rest = &after[mid + 2 + end + 1..];
+                    continue;
+                }
+            }
+        }
+
+        let next_special = rest[1..]
+            .find(['`', '*', '['])
+            .map(|i| i + 1)
+            .unwrap_or(rest.len());
+        job.append(
+            &rest[..next_special],
+            0.0,
+            TextFormat {
+                font_id: body_font.clone(),
+                color: base_color,
+                ..Default::default()
+            },
+        );
+        rest = &rest[next_special..];
+    }
+    job
 }
 
 fn render_hex_preview(
@@ -825,10 +1093,10 @@ fn render_hex_preview(
 ) {
     let palette = snap.palette;
     let lang = snap.lang;
-    let mono_size = snap.density.mono_font_size();
+    let mono_size = (snap.density.mono_font_size() * snap.config.font_scale).max(11.0);
     let mono_font = FontId::new(mono_size, FontFamily::Monospace);
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         badge_pill(
             ui,
             tr(lang, "preview.binary"),
@@ -852,6 +1120,19 @@ fn render_hex_preview(
                 contrast_fg(palette.warning),
             );
         }
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            if modern_button_small(
+                ui,
+                tr(lang, "preview.copy_code"),
+                ButtonVariant::Secondary,
+                !rows.is_empty(),
+                palette,
+            )
+            .clicked()
+            {
+                ui.ctx().copy_text(rows.join("\n"));
+            }
+        });
     });
     ui.add_space(4.0);
 
@@ -862,9 +1143,16 @@ fn render_hex_preview(
         .inner_margin(Margin::same(6))
         .show(ui, |ui| {
             ScrollArea::both()
+                .id_salt("velofm_preview_hex_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    ui.label(
+                        RichText::new("Offset   | 00 01 02 03 04 05 06 07  08 09 0A 0B 0C 0D 0E 0F | ASCII")
+                            .font(mono_font.clone())
+                            .color(palette.text_muted),
+                    );
+                    ui.separator();
                     for row in rows {
                         let mut job = LayoutJob::default();
                         if let Some((offset, rest)) = row.split_once(" | ") {
@@ -970,10 +1258,26 @@ fn render_archive_preview(
             .small()
             .color(palette.text_secondary),
         );
-        if ui
-            .small_button(tr(lang, "tool.archive"))
-            .on_hover_text(tr(lang, "archive.extract_all"))
-            .clicked()
+        if modern_button_small(
+            ui,
+            tr(lang, "preview.extract_here"),
+            ButtonVariant::Primary,
+            true,
+            palette,
+        )
+        .clicked()
+        {
+            actions.push(UiAction::ExtractArchiveHere(path.to_path_buf()));
+        }
+        if modern_button_small(
+            ui,
+            tr(lang, "tool.archive"),
+            ButtonVariant::Secondary,
+            true,
+            palette,
+        )
+        .on_hover_text(tr(lang, "archive.extract_all"))
+        .clicked()
         {
             actions.push(UiAction::OpenArchive(path.to_path_buf()));
         }
@@ -1011,7 +1315,7 @@ fn render_archive_preview(
                                             Vec2::splat(13.0),
                                             egui::Sense::hover(),
                                         );
-                                        crate::ui::icons::paint_folder_icon(
+                                        paint_folder_icon(
                                             ui.painter(),
                                             icon_r,
                                             palette.accent,
@@ -1065,18 +1369,7 @@ fn render_dir_summary(
     let palette = snap.palette;
     let lang = snap.lang;
 
-    egui::Frame::new()
-        .fill(palette.bg_secondary)
-        .stroke(Stroke::new(1.0_f32, palette.border))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::same(10))
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new(tr(lang, "preview.dir"))
-                    .strong()
-                    .color(palette.accent),
-            );
-            ui.add_space(6.0);
+    full_width_card(ui, Some(tr(lang, "preview.dir")), palette, |ui| {
             egui::Grid::new("velofm_dir_summary_grid")
                 .num_columns(2)
                 .spacing([16.0, 6.0])
@@ -1109,7 +1402,7 @@ fn render_dir_summary(
                     );
                     ui.end_row();
                 });
-        });
+    });
 }
 
 fn badge_pill(ui: &mut Ui, text: &str, bg: Color32, fg: Color32) {

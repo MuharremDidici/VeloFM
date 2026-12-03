@@ -4,11 +4,18 @@ use crate::model::{
 };
 use crate::tools::batch_rename::preview_batch_rename_fast;
 use crate::tools::disk_usage::compute_squarified_treemap_cached;
-use crate::ui::icons::paint_folder_icon;
+use crate::ui::icons::{
+    paint_copy_icon, paint_diff_icon, paint_drive_icon, paint_folder_icon, paint_pin_icon,
+    paint_rename_icon, paint_search_icon, paint_treemap_icon,
+};
+use crate::ui::theme::with_alpha;
+use crate::ui::widgets::{
+    full_width_card, modal_hero_header, modern_button_small, modern_text_edit, ButtonVariant,
+};
 use crate::ui::{shared_state, DragPathsPayload, PaneState, PowerToolState, UiAction, UiContextSnapshot};
 use egui::{
-    Align, Color32, CornerRadius, DragAndDrop, Id, Key, Layout, Margin, Pos2, Rect, RichText,
-    ScrollArea, Sense, Stroke, Ui, Vec2,
+    Align, Color32, CornerRadius, CursorIcon, DragAndDrop, FontId, Id, Key, Layout, Margin, Pos2,
+    Rect, RichText, ScrollArea, Sense, Stroke, Ui, Vec2,
 };
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -128,55 +135,85 @@ pub fn render_active_tool_panel(
         )
     };
 
-    // Dimmed backdrop
-    egui::Area::new(Id::new("velofm_tool_backdrop"))
+    // Dimmed click-to-close backdrop
+    let bd_resp = egui::Area::new(Id::new("velofm_tool_backdrop"))
         .order(egui::Order::Middle)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
-            let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
             ui.painter()
-                .rect_filled(rect, 0.0, Color32::from_black_alpha(120));
+                .rect_filled(rect, 0.0, Color32::from_black_alpha(132));
+            resp
         });
+    if bd_resp.inner.clicked() {
+        actions.push(UiAction::CloseTool);
+        return actions;
+    }
 
+    let subtitle_str = active_pane.current_tab().path.display().to_string();
     let mut open = true;
     egui::Window::new(title)
         .id(Id::new("velofm_power_tool_window"))
+        .title_bar(false)
         .order(egui::Order::Foreground)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
         .resizable(true)
         .collapsible(false)
-        .open(&mut open)
         .fixed_size(win_size)
         .frame(
             egui::Frame::window(&ctx.style())
                 .fill(palette.bg_elevated)
-                .stroke(Stroke::new(1.5_f32, palette.border))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::same(12)),
+                .stroke(Stroke::new(1.2_f32, palette.border_strong))
+                .corner_radius(CornerRadius::same(palette.card_radius().min(12)))
+                .inner_margin(Margin::same(14)),
         )
-        .show(ctx, |ui| match tool {
-            ActiveTool::Search => {
-                render_search_panel(ui, tools, active_pane, snap, &mut actions);
+        .show(ctx, |ui| {
+            let mut close_now = false;
+            modal_hero_header(
+                ui,
+                title,
+                Some(subtitle_str.as_str()),
+                |painter, r, col| match tool {
+                    ActiveTool::Search => paint_search_icon(painter, r, col),
+                    ActiveTool::Treemap => paint_treemap_icon(painter, r, col),
+                    ActiveTool::BatchRename => paint_rename_icon(painter, r, col),
+                    ActiveTool::Duplicates => paint_copy_icon(painter, r, col),
+                    ActiveTool::DirDiff => paint_diff_icon(painter, r, col),
+                    ActiveTool::QuickJump => paint_pin_icon(painter, r, col),
+                    _ => paint_folder_icon(painter, r, col, palette.border),
+                },
+                |_| {},
+                palette,
+                &mut close_now,
+            );
+            if close_now {
+                open = false;
             }
-            ActiveTool::Treemap => {
-                render_treemap_panel(ui, tools, active_pane, snap, &mut actions);
+            ui.add_space(6.0);
+            match tool {
+                ActiveTool::Search => {
+                    render_search_panel(ui, tools, active_pane, snap, &mut actions);
+                }
+                ActiveTool::Treemap => {
+                    render_treemap_panel(ui, tools, active_pane, snap, &mut actions);
+                }
+                ActiveTool::BatchRename => {
+                    render_batch_rename_panel(ui, tools, active_pane, snap, &mut actions);
+                }
+                ActiveTool::Duplicates => {
+                    render_duplicates_panel(ui, tools, active_pane, snap, &mut actions);
+                }
+                ActiveTool::DirDiff => {
+                    render_dir_diff_panel(ui, tools, left_pane, right_pane, snap, &mut actions);
+                }
+                ActiveTool::Archive => {
+                    render_archive_panel(ui, tools, active_pane, snap, &mut actions);
+                }
+                ActiveTool::QuickJump => {
+                    render_quick_jump_panel(ui, active_pane, snap, &mut actions);
+                }
+                ActiveTool::Palette | ActiveTool::Settings | ActiveTool::Network => {}
             }
-            ActiveTool::BatchRename => {
-                render_batch_rename_panel(ui, tools, active_pane, snap, &mut actions);
-            }
-            ActiveTool::Duplicates => {
-                render_duplicates_panel(ui, tools, active_pane, snap, &mut actions);
-            }
-            ActiveTool::DirDiff => {
-                render_dir_diff_panel(ui, tools, left_pane, right_pane, snap, &mut actions);
-            }
-            ActiveTool::Archive => {
-                render_archive_panel(ui, tools, active_pane, snap, &mut actions);
-            }
-            ActiveTool::QuickJump => {
-                render_quick_jump_panel(ui, active_pane, snap, &mut actions);
-            }
-            ActiveTool::Palette | ActiveTool::Settings | ActiveTool::Network => {}
         });
 
     if !open {
@@ -224,117 +261,147 @@ fn render_search_panel(
         ui_filters.root_text = query.root.display().to_string();
     }
 
-    egui::Frame::new()
-        .fill(palette.bg_secondary)
-        .stroke(Stroke::new(1.0_f32, palette.border))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::same(8))
-        .show(ui, |ui| {
-            egui::Grid::new("velofm_search_form")
-                .num_columns(4)
-                .spacing([10.0, 6.0])
-                .show(ui, |ui| {
-                    ui.label(tr(lang, "search.root"));
-                    let root_resp = ui.add(
-                        egui::TextEdit::singleline(&mut ui_filters.root_text).desired_width(280.0),
-                    );
-                    if root_resp.changed() {
-                        query.root = PathBuf::from(ui_filters.root_text.trim());
-                    }
-
-                    let ext_lbl = match lang {
-                        Language::En => "Extensions (e.g. rs,toml)",
-                        Language::Tr => "Uzantılar (ör. rs,toml)",
+    full_width_card(ui, None, palette, |ui| {
+        let mut enter_trigger = false;
+        ui.columns(2, |cols| {
+            cols[0].horizontal(|ui| {
+                ui.label(RichText::new(tr(lang, "search.root")).color(palette.text_secondary));
+                let w = (ui.available_width() - 6.0).max(120.0);
+                if modern_text_edit(
+                    ui,
+                    &mut ui_filters.root_text,
+                    "C:\\...",
+                    w,
+                    false,
+                    palette,
+                )
+                .changed()
+                {
+                    query.root = PathBuf::from(ui_filters.root_text.trim());
+                }
+            });
+            cols[0].add_space(6.0);
+            cols[0].horizontal(|ui| {
+                ui.label(RichText::new(tr(lang, "search.name_pattern")).color(palette.text_secondary));
+                let w = (ui.available_width() - 6.0).max(120.0);
+                let name_resp = modern_text_edit(
+                    ui,
+                    &mut query.name_pattern,
+                    "*.rs / Cargo*",
+                    w,
+                    false,
+                    palette,
+                );
+                if name_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    enter_trigger = true;
+                }
+            });
+            cols[0].add_space(6.0);
+            cols[0].horizontal(|ui| {
+                ui.label(RichText::new(tr(lang, "search.content_pattern")).color(palette.text_secondary));
+                let w = (ui.available_width() - 6.0).max(120.0);
+                let content_resp = modern_text_edit(
+                    ui,
+                    &mut ui_filters.content_text,
+                    "TODO|FIXME / fn main",
+                    w,
+                    false,
+                    palette,
+                );
+                if content_resp.changed() {
+                    let trimmed = ui_filters.content_text.trim();
+                    query.content_pattern = if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
                     };
-                    ui.label(ext_lbl);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut ui_filters.ext_filter)
-                            .desired_width(150.0)
-                            .hint_text("rs, toml, md"),
-                    );
-                    ui.end_row();
+                }
+                if content_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    enter_trigger = true;
+                }
+            });
 
-                    ui.label(tr(lang, "search.name_pattern"));
-                    let name_resp = ui.add(
-                        egui::TextEdit::singleline(&mut query.name_pattern)
-                            .desired_width(280.0)
-                            .hint_text("*.rs / Cargo*"),
-                    );
-
-                    ui.label(tr(lang, "dup.min_size"));
-                    ui.add(egui::DragValue::new(&mut ui_filters.min_size_kb).range(0..=1_000_000));
-                    ui.end_row();
-
-                    ui.label(tr(lang, "search.content_pattern"));
-                    let content_resp = ui.add(
-                        egui::TextEdit::singleline(&mut ui_filters.content_text)
-                            .desired_width(280.0)
-                            .hint_text("TODO|FIXME / fn main"),
-                    );
-                    if content_resp.changed() {
-                        let trimmed = ui_filters.content_text.trim();
-                        query.content_pattern = if trimmed.is_empty() {
-                            None
-                        } else {
-                            Some(trimmed.to_string())
-                        };
-                    }
-
-                    let max_hits_lbl = match lang {
-                        Language::En => "Max Hits",
-                        Language::Tr => "Maks. Sonuç",
-                    };
-                    ui.label(max_hits_lbl);
-                    ui.add(egui::DragValue::new(&mut query.max_results).range(50..=10_000));
-                    ui.end_row();
-
-                    if (name_resp.lost_focus() || content_resp.lost_focus())
-                        && ui.input(|i| i.key_pressed(Key::Enter))
-                        && !tools.search_running
-                    {
-                        tools.search_hits.clear();
-                        actions.push(UiAction::StartSearch(query.clone()));
-                    }
-                });
-
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
+            let ext_lbl = match lang {
+                Language::En => "Extensions (e.g. rs,toml)",
+                Language::Tr => "Uzantılar (ör. rs,toml)",
+            };
+            cols[1].horizontal(|ui| {
+                ui.label(RichText::new(ext_lbl).color(palette.text_secondary));
+                let w = (ui.available_width() - 4.0).max(100.0);
+                modern_text_edit(
+                    ui,
+                    &mut ui_filters.ext_filter,
+                    "rs, toml, md",
+                    w,
+                    false,
+                    palette,
+                );
+            });
+            cols[1].add_space(6.0);
+            cols[1].horizontal(|ui| {
+                ui.label(RichText::new(tr(lang, "dup.min_size")).color(palette.text_secondary));
+                ui.add(egui::DragValue::new(&mut ui_filters.min_size_kb).range(0..=1_000_000));
+                ui.add_space(12.0);
+                let max_hits_lbl = match lang {
+                    Language::En => "Max Hits",
+                    Language::Tr => "Maks. Sonuç",
+                };
+                ui.label(RichText::new(max_hits_lbl).color(palette.text_secondary));
+                ui.add(egui::DragValue::new(&mut query.max_results).range(50..=10_000));
+            });
+            cols[1].add_space(8.0);
+            cols[1].horizontal_wrapped(|ui| {
                 ui.checkbox(&mut query.use_regex, tr(lang, "search.regex"));
                 let case_lbl = match lang {
                     Language::En => "Case Sensitive",
-                    Language::Tr => "Büyük/Küçük Harf Duyarlı",
+                    Language::Tr => "Büyük/Küçük Harf",
                 };
                 ui.checkbox(&mut query.case_sensitive, case_lbl);
                 ui.checkbox(
                     &mut query.respect_gitignore,
                     tr(lang, "search.respect_gitignore"),
                 );
-
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if tools.search_running {
-                        if ui
-                            .button(RichText::new(tr(lang, "search.stop")).color(palette.error))
-                            .clicked()
-                        {
-                            if let Some(job_id) = tools.search_job_id {
-                                actions.push(UiAction::StopJob(job_id));
-                            }
-                        }
-                        ui.spinner();
-                    } else if ui
-                        .button(
-                            RichText::new(tr(lang, "search.start"))
-                                .strong()
-                                .color(palette.accent),
-                        )
-                        .clicked()
-                    {
-                        tools.search_hits.clear();
-                        actions.push(UiAction::StartSearch(query.clone()));
-                    }
-                });
             });
         });
+
+        if enter_trigger && !tools.search_running {
+            tools.search_hits.clear();
+            actions.push(UiAction::StartSearch(query.clone()));
+        }
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                if tools.search_running {
+                    if modern_button_small(
+                        ui,
+                        tr(lang, "search.stop"),
+                        ButtonVariant::Danger,
+                        true,
+                        palette,
+                    )
+                    .clicked()
+                    {
+                        if let Some(job_id) = tools.search_job_id {
+                            actions.push(UiAction::StopJob(job_id));
+                        }
+                    }
+                    ui.spinner();
+                } else if modern_button_small(
+                    ui,
+                    tr(lang, "search.start"),
+                    ButtonVariant::Primary,
+                    true,
+                    palette,
+                )
+                .clicked()
+                {
+                    tools.search_hits.clear();
+                    actions.push(UiAction::StartSearch(query.clone()));
+                }
+            });
+        });
+    });
 
     ui.ctx().data_mut(|d| d.insert_temp(filter_id, ui_filters.clone()));
 
@@ -516,17 +583,26 @@ fn render_treemap_panel(
             ui.spinner();
             ui.label(RichText::new(tr(lang, "treemap.scanning")).color(palette.info));
             if let Some(job_id) = tools.treemap_job_id {
-                if ui.button(tr(lang, "modal.cancel")).clicked() {
+                if modern_button_small(
+                    ui,
+                    tr(lang, "modal.cancel"),
+                    ButtonVariant::Danger,
+                    true,
+                    palette,
+                )
+                .clicked()
+                {
                     actions.push(UiAction::StopJob(job_id));
                 }
             }
-        } else if ui
-            .button(
-                RichText::new(tr(lang, "treemap.scan"))
-                    .strong()
-                    .color(palette.accent),
-            )
-            .clicked()
+        } else if modern_button_small(
+            ui,
+            tr(lang, "treemap.scan"),
+            ButtonVariant::Primary,
+            true,
+            palette,
+        )
+        .clicked()
         {
             actions.push(UiAction::StartTreemapScan(active_dir.clone()));
         }
@@ -541,7 +617,14 @@ fn render_treemap_panel(
 
             let crumbs = build_treemap_breadcrumbs(root, &focus_path);
             if crumbs.len() > 1
-                && ui.small_button(format!("⬆ {}", tr(lang, "treemap.up"))).clicked()
+                && modern_button_small(
+                    ui,
+                    tr(lang, "treemap.up"),
+                    ButtonVariant::Secondary,
+                    true,
+                    palette,
+                )
+                .clicked()
             {
                 let parent = crumbs[crumbs.len() - 2].clone();
                 tools.treemap_focus_path = Some(parent.clone());
@@ -687,7 +770,7 @@ fn render_treemap_panel(
                                 sub_area.width(),
                                 sub_area.height(),
                             );
-                            for sr in sub_rects.iter() {
+                            for (sub_idx, sr) in sub_rects.iter().enumerate() {
                                 if sr.w < 3.0 || sr.h < 3.0 {
                                     continue;
                                 }
@@ -699,36 +782,65 @@ fn render_treemap_panel(
                                 if sr_rect.width() <= 0.0 || sr_rect.height() <= 0.0 {
                                     continue;
                                 }
+                                let sr_resp = ui.interact(
+                                    sr_rect,
+                                    Id::new(("velofm_treemap_sub", idx, sub_idx, &sr.path)),
+                                    Sense::click(),
+                                );
                                 let sub_base =
                                     Color32::from_rgb(sr.color[0], sr.color[1], sr.color[2]);
-                                let sub_fill = sub_base.gamma_multiply(if resp.hovered() {
+                                let sub_fill = sub_base.gamma_multiply(if sr_resp.hovered() {
+                                    0.95
+                                } else if resp.hovered() {
                                     0.78
                                 } else {
-                                    0.62
+                                    0.64
                                 });
                                 painter.rect_filled(sr_rect, 2.0, sub_fill);
                                 painter.rect_stroke(
                                     sr_rect,
                                     2.0,
                                     Stroke::new(
-                                        0.7_f32,
-                                        Color32::from_rgba_unmultiplied(
-                                            palette.bg_primary.r(),
-                                            palette.bg_primary.g(),
-                                            palette.bg_primary.b(),
-                                            150,
-                                        ),
+                                        if sr_resp.hovered() { 1.4_f32 } else { 0.7_f32 },
+                                        if sr_resp.hovered() {
+                                            palette.accent
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(
+                                                palette.bg_primary.r(),
+                                                palette.bg_primary.g(),
+                                                palette.bg_primary.b(),
+                                                150,
+                                            )
+                                        },
                                     ),
                                     egui::StrokeKind::Inside,
                                 );
                                 if sr_rect.width() > 46.0 && sr_rect.height() > 16.0 {
-                                    painter.text(
-                                        sr_rect.min + Vec2::new(3.0, 2.0),
-                                        egui::Align2::LEFT_TOP,
-                                        &sr.name,
-                                        egui::FontId::proportional(10.0),
-                                        contrast_fg(sub_fill),
+                                    let sub_painter = ui.painter_at(sr_rect);
+                                    let fg = contrast_fg(sub_fill);
+                                    let mut job = egui::text::LayoutJob::single_section(
+                                        sr.name.clone(),
+                                        egui::TextFormat {
+                                            font_id: FontId::proportional(10.0),
+                                            color: fg,
+                                            ..Default::default()
+                                        },
                                     );
+                                    job.wrap = egui::text::TextWrapping {
+                                        max_width: (sr_rect.width() - 6.0).max(8.0),
+                                        max_rows: 1,
+                                        break_anywhere: true,
+                                        overflow_character: Some('…'),
+                                    };
+                                    let g = sub_painter.layout_job(job);
+                                    sub_painter.galley(sr_rect.min + Vec2::new(3.0, 2.0), g, fg);
+                                }
+                                let sr_pct = sr.size as f64 / total_size as f64 * 100.0;
+                                if sr_resp.hovered() {
+                                    hovered_info = Some((sr.path.display().to_string(), sr.size, sr_pct));
+                                }
+                                if sr_resp.clicked() && sr.is_dir {
+                                    pending_drill = Some(sr.path.clone());
                                 }
                                 drew_subrects = true;
                             }
@@ -744,7 +856,7 @@ fn render_treemap_panel(
                 egui::StrokeKind::Inside,
             );
 
-            // Proportional label
+            // Clipped proportional label
             if screen_r.width() > 54.0 && screen_r.height() > 26.0 {
                 let pct = r.size as f64 / total_size as f64 * 100.0;
                 let text = if !drew_subrects && screen_r.height() > 42.0 {
@@ -752,13 +864,24 @@ fn render_treemap_panel(
                 } else {
                     format!("{} ({pct:.0}%)", r.name)
                 };
-                painter.text(
-                    screen_r.min + Vec2::new(5.0, 3.0),
-                    egui::Align2::LEFT_TOP,
+                let tile_painter = ui.painter_at(screen_r);
+                let fg = contrast_fg(fill);
+                let mut job = egui::text::LayoutJob::single_section(
                     text,
-                    egui::FontId::proportional(11.5),
-                    contrast_fg(fill),
+                    egui::TextFormat {
+                        font_id: FontId::proportional(11.5),
+                        color: fg,
+                        ..Default::default()
+                    },
                 );
+                job.wrap = egui::text::TextWrapping {
+                    max_width: (screen_r.width() - 10.0).max(12.0),
+                    max_rows: if drew_subrects { 1 } else { 2 },
+                    break_anywhere: true,
+                    overflow_character: Some('…'),
+                };
+                let g = tile_painter.layout_job(job);
+                tile_painter.galley(screen_r.min + Vec2::new(5.0, 3.0), g, fg);
             }
 
             let pct = r.size as f64 / total_size as f64 * 100.0;
@@ -917,9 +1040,33 @@ fn render_treemap_panel(
                                         .stroke(Stroke::NONE)
                                         .wrap_mode(egui::TextWrapMode::Truncate),
                                     );
-                                    if resp.clicked() && child.is_dir {
-                                        pending_drill = Some(child.path.clone());
+                                    if resp.clicked() {
+                                        if child.is_dir {
+                                            pending_drill = Some(child.path.clone());
+                                        } else {
+                                            actions.push(UiAction::OpenEntry {
+                                                pane_id: snap.active_pane,
+                                                path: child.path.clone(),
+                                            });
+                                        }
                                     }
+                                    resp.context_menu(|ui| {
+                                        if ui.button(tr(lang, "action.open")).clicked() {
+                                            actions.push(UiAction::OpenEntry {
+                                                pane_id: snap.active_pane,
+                                                path: child.path.clone(),
+                                            });
+                                            ui.close_menu();
+                                        }
+                                        if ui.button(tr(lang, "action.reveal_explorer")).clicked() {
+                                            actions.push(UiAction::RevealInExplorer(child.path.clone()));
+                                            ui.close_menu();
+                                        }
+                                        if ui.button(tr(lang, "action.copy_path")).clicked() {
+                                            actions.push(UiAction::CopyPathText(vec![child.path.clone()]));
+                                            ui.close_menu();
+                                        }
+                                    });
                                 });
                                 ui.horizontal(|ui| {
                                     let bar_w = (inner_sidebar_w - 110.0).max(56.0);
@@ -1066,173 +1213,161 @@ fn render_batch_rename_panel(
 
     let mut rules_changed = false;
 
-    egui::Frame::new()
-        .fill(palette.bg_secondary)
-        .stroke(Stroke::new(1.0_f32, palette.border))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::same(8))
-        .show(ui, |ui| {
-            let panel_w = ui.available_width();
-            let input_w = ((panel_w * 0.5) - 170.0).clamp(150.0, 340.0);
-            ui.columns(2, |cols| {
-                egui::Grid::new("velofm_rename_rules_left")
-                    .num_columns(2)
-                    .spacing([10.0, 6.0])
-                    .show(&mut cols[0], |ui| {
-                        ui.label(tr(lang, "rename.find"));
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(&mut tools.rename_rules.find)
-                                    .desired_width(input_w),
-                            )
-                            .changed()
-                        {
-                            rules_changed = true;
-                        }
-                        ui.end_row();
+    full_width_card(ui, None, palette, |ui| {
+        let panel_w = ui.available_width();
+        let input_w = ((panel_w * 0.5) - 170.0).clamp(150.0, 340.0);
+        ui.columns(2, |cols| {
+            egui::Grid::new("velofm_rename_rules_left")
+                .num_columns(2)
+                .spacing([10.0, 6.0])
+                .show(&mut cols[0], |ui| {
+                    ui.label(tr(lang, "rename.find"));
+                    if modern_text_edit(ui, &mut tools.rename_rules.find, "", input_w, false, palette).changed() {
+                        rules_changed = true;
+                    }
+                    ui.end_row();
 
-                        ui.label(tr(lang, "rename.template"));
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(&mut tools.rename_rules.template)
-                                    .desired_width(input_w)
-                                    .hint_text("{name}_{counter:03}.{ext}"),
-                            )
-                            .changed()
-                        {
-                            rules_changed = true;
-                        }
-                        ui.end_row();
+                    ui.label(tr(lang, "rename.template"));
+                    if modern_text_edit(
+                        ui,
+                        &mut tools.rename_rules.template,
+                        "{name}_{counter:03}.{ext}",
+                        input_w,
+                        false,
+                        palette,
+                    )
+                    .changed()
+                    {
+                        rules_changed = true;
+                    }
+                    ui.end_row();
 
-                        let prefix_lbl = match lang {
-                            Language::En => "Prefix",
-                            Language::Tr => "Ön Ek",
-                        };
-                        ui.label(prefix_lbl);
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(&mut tools.rename_rules.prefix)
-                                    .desired_width(input_w),
-                            )
-                            .changed()
-                        {
-                            rules_changed = true;
-                        }
-                        ui.end_row();
-                    });
+                    let prefix_lbl = match lang {
+                        Language::En => "Prefix",
+                        Language::Tr => "Ön Ek",
+                    };
+                    ui.label(prefix_lbl);
+                    if modern_text_edit(ui, &mut tools.rename_rules.prefix, "", input_w, false, palette).changed() {
+                        rules_changed = true;
+                    }
+                    ui.end_row();
+                });
 
-                egui::Grid::new("velofm_rename_rules_right")
-                    .num_columns(2)
-                    .spacing([10.0, 6.0])
-                    .show(&mut cols[1], |ui| {
-                        ui.label(tr(lang, "rename.replace"));
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(&mut tools.rename_rules.replace)
-                                    .desired_width(input_w),
-                            )
-                            .changed()
-                        {
-                            rules_changed = true;
-                        }
-                        ui.end_row();
+            egui::Grid::new("velofm_rename_rules_right")
+                .num_columns(2)
+                .spacing([10.0, 6.0])
+                .show(&mut cols[1], |ui| {
+                    ui.label(tr(lang, "rename.replace"));
+                    if modern_text_edit(ui, &mut tools.rename_rules.replace, "", input_w, false, palette).changed() {
+                        rules_changed = true;
+                    }
+                    ui.end_row();
 
-                        ui.label(tr(lang, "rename.case"));
-                        egui::ComboBox::from_id_salt("velofm_rename_case_combo")
-                            .width(input_w)
-                            .selected_text(case_label(lang, tools.rename_rules.case_transform))
-                            .show_ui(ui, |ui| {
-                                for ct in [
-                                    CaseTransform::None,
-                                    CaseTransform::Lowercase,
-                                    CaseTransform::Uppercase,
-                                    CaseTransform::TitleCase,
-                                    CaseTransform::SnakeCase,
-                                    CaseTransform::KebabCase,
-                                ] {
-                                    if ui
-                                        .selectable_value(
-                                            &mut tools.rename_rules.case_transform,
-                                            ct,
-                                            case_label(lang, ct),
-                                        )
-                                        .changed()
-                                    {
-                                        rules_changed = true;
-                                    }
+                    ui.label(tr(lang, "rename.case"));
+                    egui::ComboBox::from_id_salt("velofm_rename_case_combo")
+                        .width(input_w)
+                        .selected_text(case_label(lang, tools.rename_rules.case_transform))
+                        .show_ui(ui, |ui| {
+                            for ct in [
+                                CaseTransform::None,
+                                CaseTransform::Lowercase,
+                                CaseTransform::Uppercase,
+                                CaseTransform::TitleCase,
+                                CaseTransform::SnakeCase,
+                                CaseTransform::KebabCase,
+                            ] {
+                                if ui
+                                    .selectable_value(
+                                        &mut tools.rename_rules.case_transform,
+                                        ct,
+                                        case_label(lang, ct),
+                                    )
+                                    .changed()
+                                {
+                                    rules_changed = true;
                                 }
-                            });
-                        ui.end_row();
+                            }
+                        });
+                    ui.end_row();
 
-                        let suffix_lbl = match lang {
-                            Language::En => "Suffix",
-                            Language::Tr => "Son Ek",
-                        };
-                        ui.label(suffix_lbl);
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(&mut tools.rename_rules.suffix)
-                                    .desired_width(input_w),
-                            )
-                            .changed()
-                        {
-                            rules_changed = true;
-                        }
-                        ui.end_row();
-                    });
-            });
+                    let suffix_lbl = match lang {
+                        Language::En => "Suffix",
+                        Language::Tr => "Son Ek",
+                    };
+                    ui.label(suffix_lbl);
+                    if modern_text_edit(ui, &mut tools.rename_rules.suffix, "", input_w, false, palette).changed() {
+                        rules_changed = true;
+                    }
+                    ui.end_row();
+                });
+        });
 
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .checkbox(&mut tools.rename_rules.use_regex, tr(lang, "rename.regex"))
-                    .changed()
-                {
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            let tok_lbl = match lang {
+                Language::En => "Tokens:",
+                Language::Tr => "Şablon:",
+            };
+            ui.label(RichText::new(tok_lbl).small().color(palette.text_muted));
+            for token in ["{name}", "{ext}", "{counter:03}", "{date}"] {
+                if modern_button_small(ui, token, ButtonVariant::Ghost, true, palette).clicked() {
+                    tools.rename_rules.template.push_str(token);
                     rules_changed = true;
                 }
-                let trim_lbl = match lang {
-                    Language::En => "Trim Whitespace",
-                    Language::Tr => "Boşlukları Kırp",
-                };
-                if ui
-                    .checkbox(&mut tools.rename_rules.trim_whitespace, trim_lbl)
-                    .changed()
-                {
-                    rules_changed = true;
-                }
-                ui.separator();
-                let counter_lbl = match lang {
-                    Language::En => "Counter Start",
-                    Language::Tr => "Sayaç Başlangıcı",
-                };
-                ui.label(counter_lbl);
-                if ui
-                    .add(egui::DragValue::new(&mut tools.rename_rules.counter_start).range(0..=99999))
-                    .changed()
-                {
-                    rules_changed = true;
-                }
-                let step_lbl = match lang {
-                    Language::En => "Step",
-                    Language::Tr => "Adım",
-                };
-                ui.label(step_lbl);
-                if ui
-                    .add(egui::DragValue::new(&mut tools.rename_rules.counter_step).range(1..=1000))
-                    .changed()
-                {
-                    rules_changed = true;
-                }
+            }
+        });
 
-                let reset_lbl = match lang {
-                    Language::En => "Reset",
-                    Language::Tr => "Sıfırla",
-                };
-                if ui.small_button(reset_lbl).clicked() {
-                    tools.rename_rules = BatchRenameRule {
-                        counter_start: 1,
-                        counter_step: 1,
-                        ..Default::default()
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .checkbox(&mut tools.rename_rules.use_regex, tr(lang, "rename.regex"))
+                .changed()
+            {
+                rules_changed = true;
+            }
+            let trim_lbl = match lang {
+                Language::En => "Trim Whitespace",
+                Language::Tr => "Boşlukları Kırp",
+            };
+            if ui
+                .checkbox(&mut tools.rename_rules.trim_whitespace, trim_lbl)
+                .changed()
+            {
+                rules_changed = true;
+            }
+            ui.separator();
+            let counter_lbl = match lang {
+                Language::En => "Counter Start",
+                Language::Tr => "Sayaç Başlangıcı",
+            };
+            ui.label(counter_lbl);
+            if ui
+                .add(egui::DragValue::new(&mut tools.rename_rules.counter_start).range(0..=99999))
+                .changed()
+            {
+                rules_changed = true;
+            }
+            let step_lbl = match lang {
+                Language::En => "Step",
+                Language::Tr => "Adım",
+            };
+            ui.label(step_lbl);
+            if ui
+                .add(egui::DragValue::new(&mut tools.rename_rules.counter_step).range(1..=1000))
+                .changed()
+            {
+                rules_changed = true;
+            }
+
+            let reset_lbl = match lang {
+                Language::En => "Reset",
+                Language::Tr => "Sıfırla",
+            };
+            if modern_button_small(ui, reset_lbl, ButtonVariant::Secondary, true, palette).clicked() {
+                tools.rename_rules = BatchRenameRule {
+                    counter_start: 1,
+                    counter_step: 1,
+                    ..Default::default()
                     };
                     rules_changed = true;
                 }
@@ -1455,104 +1590,140 @@ fn render_duplicates_panel(
         tools.dup_roots.push(active_dir);
     }
 
-    let mut root_str = tools
-        .dup_roots
-        .iter()
-        .map(|p| p.display().to_string())
-        .collect::<Vec<_>>()
-        .join("; ");
+    if tools.dup_roots_text.trim().is_empty() && !tools.dup_roots.is_empty() {
+        tools.dup_roots_text = tools
+            .dup_roots
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join("; ");
+    }
 
-    egui::Frame::new()
-        .fill(palette.bg_secondary)
-        .stroke(Stroke::new(1.0_f32, palette.border))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::same(8))
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(tr(lang, "search.root"));
-                if ui
-                    .add(egui::TextEdit::singleline(&mut root_str).desired_width(300.0))
-                    .changed()
-                {
-                    tools.dup_roots = root_str
-                        .split(';')
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(PathBuf::from)
-                        .collect();
-                }
+    full_width_card(ui, None, palette, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr(lang, "search.root"));
+            if modern_text_edit(
+                ui,
+                &mut tools.dup_roots_text,
+                "C:\\FolderA; D:\\FolderB",
+                320.0,
+                false,
+                palette,
+            )
+            .changed()
+            {
+                tools.dup_roots = tools
+                    .dup_roots_text
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .collect();
+            }
 
-                ui.label(tr(lang, "dup.min_size"));
-                ui.add(egui::DragValue::new(&mut tools.dup_min_size_kb).range(0..=1_000_000));
+            ui.label(tr(lang, "dup.min_size"));
+            ui.add(egui::DragValue::new(&mut tools.dup_min_size_kb).range(0..=1_000_000));
 
-                if tools.dup_scanning {
-                    ui.spinner();
-                    let (done, total) = tools.dup_progress;
-                    let stage_lbl = match lang {
-                        Language::En => "Stage",
-                        Language::Tr => "Aşama",
-                    };
-                    ui.label(
-                        RichText::new(format!("{stage_lbl} {}/3 ({done}/{total})", tools.dup_stage))
-                            .color(palette.info),
-                    );
-                    if let Some(job_id) = tools.dup_job_id {
-                        if ui.button(tr(lang, "modal.cancel")).clicked() {
-                            actions.push(UiAction::StopJob(job_id));
-                        }
-                    }
-                } else if ui
-                    .button(
-                        RichText::new(tr(lang, "dup.scan"))
-                            .strong()
-                            .color(palette.accent),
+            if tools.dup_scanning {
+                ui.spinner();
+                let (done, total) = tools.dup_progress;
+                let stage_lbl = match lang {
+                    Language::En => "Stage",
+                    Language::Tr => "Aşama",
+                };
+                ui.label(
+                    RichText::new(format!("{stage_lbl} {}/3 ({done}/{total})", tools.dup_stage))
+                        .color(palette.info),
+                );
+                if let Some(job_id) = tools.dup_job_id {
+                    if modern_button_small(
+                        ui,
+                        tr(lang, "modal.cancel"),
+                        ButtonVariant::Danger,
+                        true,
+                        palette,
                     )
                     .clicked()
-                {
-                    actions.push(UiAction::StartDuplicateScan {
-                        roots: tools.dup_roots.clone(),
-                        min_size_kb: tools.dup_min_size_kb,
-                    });
+                    {
+                        actions.push(UiAction::StopJob(job_id));
+                    }
                 }
-            });
+            } else if modern_button_small(
+                ui,
+                tr(lang, "dup.scan"),
+                ButtonVariant::Primary,
+                true,
+                palette,
+            )
+            .clicked()
+            {
+                tools.dup_roots = tools
+                    .dup_roots_text
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .collect();
+                actions.push(UiAction::StartDuplicateScan {
+                    roots: tools.dup_roots.clone(),
+                    min_size_kb: tools.dup_min_size_kb,
+                });
+            }
+        });
 
-            if !tools.dup_groups.is_empty() {
-                ui.add_space(4.0);
-                let total_wasted: u64 = tools
-                    .dup_groups
-                    .iter()
-                    .map(|g| g.file_size * g.entries.len().saturating_sub(1) as u64)
-                    .sum();
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "{}: {}",
-                            tr(lang, "dup.wasted"),
-                            format_bytes(total_wasted)
-                        ))
-                        .strong()
-                        .color(palette.warning),
-                    );
-                    ui.separator();
-                    let keep_first_lbl = match lang {
-                        Language::En => "Keep First / Select Rest",
-                        Language::Tr => "İlkini Koru / Diğerlerini Seç",
-                    };
-                    if ui.small_button(keep_first_lbl).clicked() {
-                        tools.dup_selected.clear();
-                        for g in &tools.dup_groups {
-                            for entry in g.entries.iter().skip(1) {
-                                tools.dup_selected.insert(entry.path.clone());
-                            }
+        if !tools.dup_groups.is_empty() {
+            ui.add_space(6.0);
+            let total_wasted: u64 = tools
+                .dup_groups
+                .iter()
+                .map(|g| g.file_size * g.entries.len().saturating_sub(1) as u64)
+                .sum();
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{}: {}",
+                        tr(lang, "dup.wasted"),
+                        format_bytes(total_wasted)
+                    ))
+                    .strong()
+                    .color(palette.warning),
+                );
+                ui.separator();
+                let keep_first_lbl = match lang {
+                    Language::En => "Keep First / Select Rest",
+                    Language::Tr => "İlkini Koru / Diğerlerini Seç",
+                };
+                if modern_button_small(ui, keep_first_lbl, ButtonVariant::Secondary, true, palette).clicked() {
+                    tools.dup_selected.clear();
+                    for g in &tools.dup_groups {
+                        for entry in g.entries.iter().skip(1) {
+                            tools.dup_selected.insert(entry.path.clone());
                         }
                     }
-                    if ui.small_button(tr(lang, "dup.keep_oldest")).clicked() {
-                        actions.push(UiAction::DuplicateSelectKeepOldest);
-                    }
-                    if ui.small_button(tr(lang, "dup.keep_newest")).clicked() {
-                        actions.push(UiAction::DuplicateSelectKeepNewest);
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                }
+                if modern_button_small(
+                    ui,
+                    tr(lang, "dup.keep_oldest"),
+                    ButtonVariant::Secondary,
+                    true,
+                    palette,
+                )
+                .clicked()
+                {
+                    actions.push(UiAction::DuplicateSelectKeepOldest);
+                }
+                if modern_button_small(
+                    ui,
+                    tr(lang, "dup.keep_newest"),
+                    ButtonVariant::Secondary,
+                    true,
+                    palette,
+                )
+                .clicked()
+                {
+                    actions.push(UiAction::DuplicateSelectKeepNewest);
+                }
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         let sel_count = tools.dup_selected.len();
                         if ui
                             .add_enabled(
@@ -1665,79 +1836,136 @@ fn render_dir_diff_panel(
         .data(|d| d.get_temp::<DiffUiFilters>(filter_id))
         .unwrap_or_default();
 
-    egui::Frame::new()
-        .fill(palette.bg_secondary)
-        .stroke(Stroke::new(1.0_f32, palette.border))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::same(8))
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(format!("L: {}", left_path.display())).monospace().small());
-                ui.label(RichText::new("⇄").color(palette.accent));
-                ui.label(RichText::new(format!("R: {}", right_path.display())).monospace().small());
-            });
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut tools.diff_recursive, tr(lang, "diff.recursive"));
-                ui.checkbox(&mut tools.diff_verify_hash, tr(lang, "diff.verify_hash"));
-                if tools.diff_running {
-                    ui.spinner();
-                } else if ui
-                    .button(
-                        RichText::new(tr(lang, "diff.compare"))
-                            .strong()
-                            .color(palette.accent),
-                    )
-                    .clicked()
-                {
-                    actions.push(UiAction::StartDirDiff {
-                        recursive: tools.diff_recursive,
-                        verify_hash: tools.diff_verify_hash,
-                    });
-                }
+    full_width_card(ui, None, palette, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(format!("L: {}", left_path.display())).monospace().small());
+            ui.label(RichText::new("⇄").color(palette.accent));
+            ui.label(RichText::new(format!("R: {}", right_path.display())).monospace().small());
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut tools.diff_recursive, tr(lang, "diff.recursive"));
+            ui.checkbox(&mut tools.diff_verify_hash, tr(lang, "diff.verify_hash"));
+            if tools.diff_running {
+                ui.spinner();
+            } else if modern_button_small(
+                ui,
+                tr(lang, "diff.compare"),
+                ButtonVariant::Primary,
+                true,
+                palette,
+            )
+            .clicked()
+            {
+                actions.push(UiAction::StartDirDiff {
+                    recursive: tools.diff_recursive,
+                    verify_hash: tools.diff_verify_hash,
+                });
+            }
 
-                ui.separator();
-                ui.checkbox(&mut filters.show_left_only, tr(lang, "diff.left_only"));
-                ui.checkbox(&mut filters.show_right_only, tr(lang, "diff.right_only"));
-                ui.checkbox(&mut filters.show_newer_left, tr(lang, "diff.newer_left"));
-                ui.checkbox(&mut filters.show_newer_right, tr(lang, "diff.newer_right"));
-                ui.checkbox(&mut filters.show_different, tr(lang, "diff.different"));
-                ui.checkbox(&mut filters.show_same, tr(lang, "diff.same"));
-            });
+            ui.separator();
+            ui.checkbox(&mut filters.show_left_only, tr(lang, "diff.left_only"));
+            ui.checkbox(&mut filters.show_right_only, tr(lang, "diff.right_only"));
+            ui.checkbox(&mut filters.show_newer_left, tr(lang, "diff.newer_left"));
+            ui.checkbox(&mut filters.show_newer_right, tr(lang, "diff.newer_right"));
+            ui.checkbox(&mut filters.show_different, tr(lang, "diff.different"));
+            ui.checkbox(&mut filters.show_same, tr(lang, "diff.same"));
+        });
 
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let sel: Vec<String> = filters.selected.iter().cloned().collect();
-                if ui
-                    .add_enabled(!sel.is_empty(), egui::Button::new(tr(lang, "diff.sync_lr")))
-                    .clicked()
-                {
-                    actions.push(UiAction::SyncDiffItems {
-                        left_to_right: true,
-                        items: sel.clone(),
-                    });
+        if !tools.diff_items.is_empty() {
+            let (mut c_lo, mut c_ro, mut c_nl, mut c_nr, mut c_diff, mut c_same) =
+                (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+            for item in &tools.diff_items {
+                match item.status {
+                    DiffStatus::LeftOnly => c_lo += 1,
+                    DiffStatus::RightOnly => c_ro += 1,
+                    DiffStatus::NewerLeft => c_nl += 1,
+                    DiffStatus::NewerRight => c_nr += 1,
+                    DiffStatus::Different => c_diff += 1,
+                    DiffStatus::Same => c_same += 1,
                 }
-                if ui
-                    .add_enabled(!sel.is_empty(), egui::Button::new(tr(lang, "diff.sync_rl")))
-                    .clicked()
-                {
-                    actions.push(UiAction::SyncDiffItems {
-                        left_to_right: false,
-                        items: sel,
-                    });
+            }
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                for (count, label, col) in [
+                    (c_lo, tr(lang, "diff.left_only"), palette.info),
+                    (c_ro, tr(lang, "diff.right_only"), palette.accent),
+                    (c_nl, tr(lang, "diff.newer_left"), palette.success),
+                    (c_nr, tr(lang, "diff.newer_right"), palette.warning),
+                    (c_diff, tr(lang, "diff.different"), palette.error),
+                    (c_same, tr(lang, "diff.same"), palette.text_muted),
+                ] {
+                    egui::Frame::new()
+                        .fill(with_alpha(col, 24))
+                        .stroke(Stroke::new(1.0_f32, with_alpha(col, 90)))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(7, 2))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(format!("{label}: {count}")).small().strong().color(col));
+                        });
                 }
-                if ui.small_button(tr(lang, "action.select_all")).clicked() {
-                    for item in &tools.diff_items {
-                        if item.status != DiffStatus::Same {
-                            filters.selected.insert(item.relative_path.clone());
-                        }
+            });
+        }
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let sel: Vec<String> = filters.selected.iter().cloned().collect();
+            if modern_button_small(
+                ui,
+                tr(lang, "diff.sync_lr"),
+                ButtonVariant::Primary,
+                !sel.is_empty(),
+                palette,
+            )
+            .clicked()
+            {
+                actions.push(UiAction::SyncDiffItems {
+                    left_to_right: true,
+                    items: sel.clone(),
+                });
+            }
+            if modern_button_small(
+                ui,
+                tr(lang, "diff.sync_rl"),
+                ButtonVariant::Secondary,
+                !sel.is_empty(),
+                palette,
+            )
+            .clicked()
+            {
+                actions.push(UiAction::SyncDiffItems {
+                    left_to_right: false,
+                    items: sel,
+                });
+            }
+            if modern_button_small(
+                ui,
+                tr(lang, "action.select_all"),
+                ButtonVariant::Ghost,
+                true,
+                palette,
+            )
+            .clicked()
+            {
+                for item in &tools.diff_items {
+                    if item.status != DiffStatus::Same {
+                        filters.selected.insert(item.relative_path.clone());
                     }
                 }
-                if ui.small_button(tr(lang, "action.clear_selection")).clicked() {
-                    filters.selected.clear();
-                }
-            });
+            }
+            if modern_button_small(
+                ui,
+                tr(lang, "action.clear_selection"),
+                ButtonVariant::Ghost,
+                true,
+                palette,
+            )
+            .clicked()
+            {
+                filters.selected.clear();
+            }
         });
+    });
 
     ui.add_space(6.0);
 
@@ -1747,6 +1975,16 @@ fn render_dir_diff_panel(
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::same(6))
         .show(ui, |ui| {
+            if tools.diff_items.is_empty() && !tools.diff_running {
+                ui.centered_and_justified(|ui| {
+                    let hint = match lang {
+                        Language::En => "Click 'Compare Folders' to inspect differences between left and right panes.",
+                        Language::Tr => "Sol ve sağ panellerdeki farkları görmek için 'Klasörleri Karşılaştır'a tıklayın.",
+                    };
+                    ui.label(RichText::new(hint).color(palette.text_muted));
+                });
+                return;
+            }
             ScrollArea::both()
                 .id_salt("velofm_dir_diff_scroll")
                 .auto_shrink([false, false])
@@ -1877,12 +2115,7 @@ fn render_archive_panel(
 
     let mut dest_str = tools.archive_extract_dest.display().to_string();
 
-    egui::Frame::new()
-        .fill(palette.bg_secondary)
-        .stroke(Stroke::new(1.0_f32, palette.border))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::same(8))
-        .show(ui, |ui| {
+    full_width_card(ui, None, palette, |ui| {
             // Row 1: Archive path + browse quick archives + Create ZIP toggle
             ui.horizontal_wrapped(|ui| {
                 let archive_lbl = match lang {
@@ -1890,13 +2123,22 @@ fn render_archive_panel(
                     Language::Tr => "Arşiv (.zip):",
                 };
                 ui.label(archive_lbl);
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.open_archive_input)
-                        .desired_width(280.0)
-                        .hint_text("C:\\path\\to\\file.zip"),
+                modern_text_edit(
+                    ui,
+                    &mut state.open_archive_input,
+                    "C:\\path\\to\\file.zip",
+                    280.0,
+                    false,
+                    palette,
                 );
-                if ui.button(tr(lang, "action.open")).clicked()
-                    && !state.open_archive_input.trim().is_empty()
+                if modern_button_small(
+                    ui,
+                    tr(lang, "action.open"),
+                    ButtonVariant::Primary,
+                    !state.open_archive_input.trim().is_empty(),
+                    palette,
+                )
+                .clicked()
                 {
                     let chosen = PathBuf::from(state.open_archive_input.trim());
                     state.last_synced_archive = Some(chosen.clone());
@@ -1912,7 +2154,7 @@ fn render_archive_panel(
                     .map(|e| e.path.clone())
                     .collect();
                 if !tab_zips.is_empty() {
-                    ui.menu_button(tr(lang, "archive.browse_dest"), |ui| {
+                    ui.menu_button(tr(lang, "archive.choose_zip"), |ui| {
                         for zp in tab_zips {
                             let label = zp
                                 .file_name()
@@ -1928,7 +2170,15 @@ fn render_archive_panel(
                     });
                 }
 
-                if ui.button(tr(lang, "archive.create")).clicked() {
+                if modern_button_small(
+                    ui,
+                    tr(lang, "archive.create"),
+                    ButtonVariant::Secondary,
+                    true,
+                    palette,
+                )
+                .clicked()
+                {
                     state.create_zip_open = !state.create_zip_open;
                     if state.create_zip_open && state.create_zip_dest.trim().is_empty() {
                         state.create_zip_dest = tab.path.join("archive.zip").display().to_string();
@@ -1942,8 +2192,13 @@ fn render_archive_panel(
                 let selected_sources: Vec<PathBuf> = tab.selected.iter().cloned().collect();
                 ui.horizontal_wrapped(|ui| {
                     ui.label(tr(lang, "archive.filename_prompt"));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.create_zip_dest).desired_width(280.0),
+                    modern_text_edit(
+                        ui,
+                        &mut state.create_zip_dest,
+                        "archive.zip",
+                        280.0,
+                        false,
+                        palette,
                     );
                     ui.label(
                         RichText::new(format!(
@@ -1954,16 +2209,14 @@ fn render_archive_panel(
                         .small()
                         .color(palette.text_secondary),
                     );
-                    if ui
-                        .add_enabled(
-                            !selected_sources.is_empty() && !state.create_zip_dest.trim().is_empty(),
-                            egui::Button::new(
-                                RichText::new(tr(lang, "modal.create"))
-                                    .strong()
-                                    .color(palette.accent),
-                            ),
-                        )
-                        .clicked()
+                    if modern_button_small(
+                        ui,
+                        tr(lang, "modal.create"),
+                        ButtonVariant::Primary,
+                        !selected_sources.is_empty() && !state.create_zip_dest.trim().is_empty(),
+                        palette,
+                    )
+                    .clicked()
                     {
                         actions.push(UiAction::CreateArchive {
                             sources: selected_sources,
@@ -1978,15 +2231,12 @@ fn render_archive_panel(
             // Row 2: Destination + quick folder browse presets + overwrite policy + extract actions
             ui.horizontal_wrapped(|ui| {
                 ui.label(tr(lang, "archive.extract_to"));
-                if ui
-                    .add(egui::TextEdit::singleline(&mut dest_str).desired_width(250.0))
-                    .changed()
-                {
+                if modern_text_edit(ui, &mut dest_str, "", 250.0, false, palette).changed() {
                     tools.archive_extract_dest = PathBuf::from(dest_str.trim());
                 }
 
                 // Destination folder browse presets
-                ui.menu_button(tr(lang, "archive.browse_dest"), |ui| {
+                ui.menu_button(tr(lang, "archive.choose_dest"), |ui| {
                     if ui.button(tab.path.display().to_string()).clicked() {
                         tools.archive_extract_dest = tab.path.clone();
                         ui.close_menu();
@@ -2016,7 +2266,12 @@ fn render_archive_panel(
                     if !pinned.is_empty() || !known.is_empty() {
                         ui.separator();
                         for (lbl, p) in pinned.into_iter().chain(known).take(10) {
-                            if ui.button(format!("{lbl} ({})", p.display())).clicked() {
+                            let disp = if lbl.starts_with("folder.") {
+                                tr(lang, &lbl).to_string()
+                            } else {
+                                lbl
+                            };
+                            if ui.button(format!("{disp} ({})", p.display())).clicked() {
                                 tools.archive_extract_dest = p;
                                 ui.close_menu();
                             }
@@ -2239,21 +2494,34 @@ fn render_quick_jump_panel(
         )
     };
 
-    let mut items: Vec<(&'static str, String, PathBuf)> = Vec::new();
+    #[derive(Clone, Copy)]
+    enum JumpKind {
+        Pinned,
+        Known,
+        Drive,
+        Recent,
+    }
+
+    let mut items: Vec<(JumpKind, &'static str, String, PathBuf)> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
     for (lbl, p) in pinned {
         if seen.insert(p.clone()) {
-            items.push((tr(lang, "sidebar.pinned"), lbl, p));
+            items.push((JumpKind::Pinned, tr(lang, "sidebar.pinned"), lbl, p));
         }
     }
     for (lbl, p) in known {
         if seen.insert(p.clone()) {
-            items.push((tr(lang, "sidebar.quick_access"), lbl, p));
+            let disp = if lbl.starts_with("folder.") {
+                tr(lang, &lbl).to_string()
+            } else {
+                lbl
+            };
+            items.push((JumpKind::Known, tr(lang, "sidebar.quick_access"), disp, p));
         }
     }
     for (lbl, p) in drives {
         if seen.insert(p.clone()) {
-            items.push((tr(lang, "sidebar.drive_fallback"), lbl, p));
+            items.push((JumpKind::Drive, tr(lang, "sidebar.drive_fallback"), lbl, p));
         }
     }
     for p in recent {
@@ -2267,14 +2535,14 @@ fn render_quick_jump_panel(
                 Language::En => "RECENT",
                 Language::Tr => "SON ZİYARET",
             };
-            items.push((recent_lbl, lbl, p));
+            items.push((JumpKind::Recent, recent_lbl, lbl, p));
         }
     }
 
     let q_lower = query.trim().to_ascii_lowercase();
-    let filtered: Vec<&(&'static str, String, PathBuf)> = items
+    let filtered: Vec<&(JumpKind, &'static str, String, PathBuf)> = items
         .iter()
-        .filter(|(cat, lbl, p)| {
+        .filter(|(_, cat, lbl, p)| {
             if q_lower.is_empty() {
                 return true;
             }
@@ -2308,15 +2576,37 @@ fn render_quick_jump_panel(
     }
 
     let hint_txt = match lang {
-        Language::En => "Type folder name or path to jump (Enter to open, Ctrl+Enter new tab)...",
-        Language::Tr => "Atlamak için klasör adı veya yol yazın (Enter: aç, Ctrl+Enter: yeni sekme)...",
+        Language::En => "Type folder name or path to jump...",
+        Language::Tr => "Atlamak için klasör adı veya yol yazın...",
     };
-    let edit = egui::TextEdit::singleline(&mut query)
-        .id(input_id)
-        .desired_width(ui.available_width())
-        .hint_text(hint_txt);
-    let resp = ui.add(edit);
-    resp.request_focus();
+    egui::Frame::new()
+        .fill(palette.bg_secondary)
+        .stroke(Stroke::new(1.2_f32, palette.accent))
+        .corner_radius(CornerRadius::same(palette.input_radius().max(6)))
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (sr, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                paint_search_icon(ui.painter(), sr, palette.accent);
+                let clear_reserve = if query.is_empty() { 4.0 } else { 26.0 };
+                let edit = egui::TextEdit::singleline(&mut query)
+                    .id(input_id)
+                    .frame(false)
+                    .desired_width((ui.available_width() - clear_reserve).max(120.0))
+                    .hint_text(hint_txt);
+                let resp = ui.add(edit);
+                resp.request_focus();
+                if resp.changed() {
+                    selected = 0;
+                }
+                if !query.is_empty()
+                    && modern_button_small(ui, "×", ButtonVariant::Ghost, true, palette).clicked()
+                {
+                    query.clear();
+                    selected = 0;
+                }
+            });
+        });
     ui.add_space(6.0);
 
     let mut chosen: Option<PathBuf> = None;
@@ -2324,7 +2614,7 @@ fn render_quick_jump_panel(
 
     ScrollArea::vertical()
         .id_salt("velofm_quick_jump_scroll")
-        .max_height(380.0)
+        .max_height((ui.available_height() - 34.0).max(160.0))
         .auto_shrink([false, false])
         .show(ui, |ui| {
             if filtered.is_empty() {
@@ -2332,38 +2622,76 @@ fn render_quick_jump_panel(
                     RichText::new(tr(lang, "palette.empty")).color(palette.text_muted),
                 );
             } else {
-                for (idx, (cat, lbl, p)) in filtered.iter().enumerate() {
+                for (idx, (kind, cat, lbl, p)) in filtered.iter().enumerate() {
                     let is_sel = idx == selected;
+                    let (cat_col, row_icon_col) = match kind {
+                        JumpKind::Pinned => (palette.accent, palette.accent),
+                        JumpKind::Known => (palette.info, palette.info),
+                        JumpKind::Drive => (palette.success, palette.success),
+                        JumpKind::Recent => (palette.warning, palette.text_secondary),
+                    };
                     let frame = egui::Frame::new()
                         .fill(if is_sel {
                             palette.bg_selected
                         } else {
                             Color32::TRANSPARENT
                         })
-                        .corner_radius(CornerRadius::same(5))
+                        .stroke(if is_sel {
+                            Stroke::new(1.0_f32, with_alpha(palette.accent, 120))
+                        } else {
+                            Stroke::NONE
+                        })
+                        .corner_radius(CornerRadius::same(6))
                         .inner_margin(Margin::symmetric(8, 5));
                     let r = frame
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(*cat)
-                                        .small()
-                                        .strong()
-                                        .color(palette.accent),
+                                ui.spacing_mut().item_spacing.x = 7.0;
+                                let (ir, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                                match kind {
+                                    JumpKind::Pinned => paint_pin_icon(ui.painter(), ir, row_icon_col),
+                                    JumpKind::Drive => paint_drive_icon(
+                                        ui.painter(),
+                                        ir,
+                                        crate::model::DriveKind::Fixed,
+                                        palette,
+                                    ),
+                                    JumpKind::Known | JumpKind::Recent => paint_folder_icon(
+                                        ui.painter(),
+                                        ir,
+                                        row_icon_col,
+                                        palette.border,
+                                    ),
+                                }
+                                egui::Frame::new()
+                                    .fill(with_alpha(cat_col, 26))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(Margin::symmetric(6, 1))
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new(*cat).small().strong().color(cat_col));
+                                    });
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(lbl).strong().color(palette.text_primary),
+                                    )
+                                    .truncate(),
                                 );
-                                ui.label(RichText::new(lbl).strong().color(palette.text_primary));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(
-                                        RichText::new(p.display().to_string())
-                                            .small()
-                                            .monospace()
-                                            .color(palette.text_muted),
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(p.display().to_string())
+                                                .small()
+                                                .monospace()
+                                                .color(palette.text_muted),
+                                        )
+                                        .truncate(),
                                     );
                                 });
                             });
                         })
                         .response
-                        .interact(Sense::click());
+                        .interact(Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand);
                     if is_sel && (up || down) {
                         r.scroll_to_me(None);
                     }
@@ -2374,8 +2702,19 @@ fn render_quick_jump_panel(
             }
         });
 
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(3.0);
+    ui.horizontal(|ui| {
+        let footer = match lang {
+            Language::En => "Enter: Open  •  Ctrl+Enter: New Tab  •  ↑↓: Navigate  •  Esc: Close",
+            Language::Tr => "Enter: Aç  •  Ctrl+Enter: Yeni Sekme  •  ↑↓: Gezin  •  Esc: Kapat",
+        };
+        ui.label(RichText::new(footer).small().color(palette.text_muted));
+    });
+
     if enter && !filtered.is_empty() {
-        chosen = Some(filtered[selected].2.clone());
+        chosen = Some(filtered[selected].3.clone());
     }
 
     if let Some(target) = chosen {
@@ -2532,16 +2871,51 @@ pub fn render_file_shelf_bar(
                 });
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.small_button("×").clicked() {
+                if modern_button_small(ui, "×", ButtonVariant::Ghost, true, palette).clicked() {
                     actions.push(UiAction::ShelfToggle);
                 }
-                if ui.small_button(tr(lang, "shelf.clear")).clicked() {
+                if modern_button_small(
+                    ui,
+                    tr(lang, "shelf.clear"),
+                    ButtonVariant::Ghost,
+                    true,
+                    palette,
+                )
+                .clicked()
+                {
                     actions.push(UiAction::ShelfClear);
                 }
-                if ui.small_button(tr(lang, "shelf.move_here")).clicked() {
+                if modern_button_small(
+                    ui,
+                    tr(lang, "shelf.zip_here"),
+                    ButtonVariant::Secondary,
+                    true,
+                    palette,
+                )
+                .clicked()
+                {
+                    actions.push(UiAction::ShelfZipHere(active_pane_id));
+                }
+                if modern_button_small(
+                    ui,
+                    tr(lang, "shelf.move_here"),
+                    ButtonVariant::Secondary,
+                    true,
+                    palette,
+                )
+                .clicked()
+                {
                     actions.push(UiAction::ShelfMoveAllHere(active_pane_id));
                 }
-                if ui.small_button(tr(lang, "shelf.copy_here")).clicked() {
+                if modern_button_small(
+                    ui,
+                    tr(lang, "shelf.copy_here"),
+                    ButtonVariant::Primary,
+                    true,
+                    palette,
+                )
+                .clicked()
+                {
                     actions.push(UiAction::ShelfCopyAllHere(active_pane_id));
                 }
             });

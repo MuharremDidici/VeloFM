@@ -1,10 +1,78 @@
 use crate::model::{tr, TerminalApp};
-use crate::ui::{TerminalDrawerState, UiAction, UiContextSnapshot};
+use crate::ui::icons::{
+    icon_button, paint_maximize_icon, paint_nav_icon, paint_terminal_icon, NavIconKind,
+};
+use crate::ui::theme::ThemePalette;
+use crate::ui::widgets::{modern_button_small, ButtonVariant};
+use crate::ui::{shared_state, TerminalDrawerState, ToastItem, ToastKind, UiAction, UiContextSnapshot};
 use egui::{
-    Align, Color32, CornerRadius, FontId, Id, Key, Layout, Rect, RichText, ScrollArea, Stroke,
-    UiBuilder,
+    text::LayoutJob, Align, Color32, CornerRadius, FontId, Id, Key, Layout, Rect, RichText,
+    ScrollArea, Sense, Stroke, TextFormat, UiBuilder, Vec2,
 };
 use std::path::Path;
+use std::time::Instant;
+
+/// Parses basic ANSI SGR escapes (`\x1b[...m`) into colored spans so console output renders cleanly.
+fn build_ansi_log_job(
+    text: &str,
+    font_id: FontId,
+    default_color: Color32,
+    p: &ThemePalette,
+) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    let mut cur_color = default_color;
+    let mut rest = text;
+    while let Some(esc_idx) = rest.find('\x1b') {
+        if esc_idx > 0 {
+            job.append(
+                &rest[..esc_idx],
+                0.0,
+                TextFormat {
+                    font_id: font_id.clone(),
+                    color: cur_color,
+                    ..Default::default()
+                },
+            );
+        }
+        let after = &rest[esc_idx + 1..];
+        if let Some(csi) = after.strip_prefix('[') {
+            if let Some(end_idx) = csi.find(|c: char| ('@'..='~').contains(&c)) {
+                let params = &csi[..end_idx];
+                let cmd = csi.as_bytes()[end_idx] as char;
+                if cmd == 'm' {
+                    for code in params.split(';') {
+                        match code {
+                            "" | "0" | "39" => cur_color = default_color,
+                            "31" | "91" => cur_color = p.error,
+                            "32" | "92" => cur_color = p.success,
+                            "33" | "93" => cur_color = p.warning,
+                            "34" | "94" | "36" | "96" => cur_color = p.info,
+                            "35" | "95" => cur_color = p.accent,
+                            "90" => cur_color = p.text_muted,
+                            "37" | "97" => cur_color = p.text_primary,
+                            _ => {}
+                        }
+                    }
+                }
+                rest = &csi[end_idx + 1..];
+                continue;
+            }
+        }
+        rest = after;
+    }
+    if !rest.is_empty() {
+        job.append(
+            rest,
+            0.0,
+            TextFormat {
+                font_id,
+                color: cur_color,
+                ..Default::default()
+            },
+        );
+    }
+    job
+}
 
 /// Returns black or white foreground text ensuring >= 4.5:1 contrast against `bg`.
 fn contrast_fg(bg: Color32) -> Color32 {
@@ -79,7 +147,12 @@ pub fn render_terminal_drawer(
     let chip_bg = palette.bg_elevated;
 
     let cursor_id = Id::new("velofm_terminal_history_cursor");
+    let draft_id = Id::new("velofm_terminal_history_draft");
     let mut hist_cursor = ui.ctx().data(|d| d.get_temp::<Option<usize>>(cursor_id)).flatten();
+    let mut hist_draft = ui
+        .ctx()
+        .data(|d| d.get_temp::<String>(draft_id))
+        .unwrap_or_default();
 
     let full_rect = ui.available_rect_before_wrap();
     const HEADER_H: f32 = 28.0;
@@ -118,36 +191,41 @@ pub fn render_terminal_drawer(
             ui.set_clip_rect(header_rect.intersect(ui.clip_rect()));
             ui.spacing_mut().item_spacing.x = 6.0;
 
-            if ui
-                .add(
-                    egui::Button::new(RichText::new("✕").color(palette.text_secondary))
-                        .fill(Color32::TRANSPARENT)
-                        .stroke(Stroke::new(1.0_f32, palette.border))
-                        .corner_radius(CornerRadius::same(4))
-                        .min_size(egui::vec2(24.0, 22.0)),
-                )
-                .on_hover_text(format!("{} (Ctrl+` / Esc)", tr(lang, "modal.close")))
-                .clicked()
+            if icon_button(
+                ui,
+                Vec2::splat(22.0),
+                true,
+                false,
+                palette,
+                |painter, r, col| paint_nav_icon(painter, r, NavIconKind::Close, col),
+            )
+            .on_hover_text(format!("{} (Ctrl+` / Esc)", tr(lang, "modal.close")))
+            .clicked()
             {
                 actions.push(UiAction::ToggleTerminal);
             }
 
-            let expand_icon = if state.expanded { "⬇" } else { "⬆" };
             let expand_tip = if state.expanded {
                 tr(lang, "terminal.restore")
             } else {
                 tr(lang, "terminal.expand")
             };
-            if ui
-                .add(
-                    egui::Button::new(RichText::new(expand_icon).small().color(palette.text_primary))
-                        .fill(chip_bg)
-                        .stroke(Stroke::new(1.0_f32, palette.border))
-                        .corner_radius(CornerRadius::same(4))
-                        .min_size(egui::vec2(26.0, 22.0)),
-                )
-                .on_hover_text(expand_tip)
-                .clicked()
+            if icon_button(
+                ui,
+                Vec2::splat(22.0),
+                true,
+                state.expanded,
+                palette,
+                |painter, r, col| {
+                    if state.expanded {
+                        paint_nav_icon(painter, r, NavIconKind::ChevronDown, col);
+                    } else {
+                        paint_maximize_icon(painter, r, col);
+                    }
+                },
+            )
+            .on_hover_text(expand_tip)
+            .clicked()
             {
                 state.expanded = !state.expanded;
                 if !state.expanded {
@@ -155,39 +233,29 @@ pub fn render_terminal_drawer(
                 }
             }
 
-            if ui
-                .add_enabled(
-                    !state.log.is_empty(),
-                    egui::Button::new(
-                        RichText::new(tr(lang, "terminal.clear"))
-                            .small()
-                            .color(palette.text_primary),
-                    )
-                    .fill(chip_bg)
-                    .stroke(Stroke::new(1.0_f32, palette.border))
-                    .corner_radius(CornerRadius::same(4)),
-                )
-                .on_hover_text("Ctrl+L")
-                .clicked()
+            if modern_button_small(
+                ui,
+                tr(lang, "terminal.clear"),
+                ButtonVariant::Secondary,
+                !state.log.is_empty(),
+                palette,
+            )
+            .on_hover_text("Ctrl+L")
+            .clicked()
             {
                 state.log.clear();
                 actions.push(UiAction::ClearTerminal);
             }
 
-            if ui
-                .add_enabled(
-                    !state.log.is_empty(),
-                    egui::Button::new(
-                        RichText::new(tr(lang, "terminal.copy"))
-                            .small()
-                            .color(palette.text_primary),
-                    )
-                    .fill(chip_bg)
-                    .stroke(Stroke::new(1.0_f32, palette.border))
-                    .corner_radius(CornerRadius::same(4)),
-                )
-                .on_hover_text(tr(lang, "terminal.copy"))
-                .clicked()
+            if modern_button_small(
+                ui,
+                tr(lang, "terminal.copy"),
+                ButtonVariant::Secondary,
+                !state.log.is_empty(),
+                palette,
+            )
+            .on_hover_text(tr(lang, "terminal.copy"))
+            .clicked()
             {
                 let combined = state
                     .log
@@ -202,19 +270,22 @@ pub fn render_terminal_drawer(
                     .collect::<Vec<_>>()
                     .join("\n\n");
                 ui.ctx().copy_text(combined);
+                if let Ok(mut s) = shared_state(ui.ctx()).lock() {
+                    s.toasts.push(ToastItem {
+                        message: tr(lang, "toast.copied_output").to_string(),
+                        kind: ToastKind::Success,
+                        created_at: Instant::now(),
+                    });
+                }
             }
 
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new(format!("↗ {}", tr(lang, "terminal.external")))
-                            .small()
-                            .color(palette.text_primary),
-                    )
-                    .fill(chip_bg)
-                    .stroke(Stroke::new(1.0_f32, palette.border))
-                    .corner_radius(CornerRadius::same(4)),
-                )
+            let narrow_header = header_rect.width() < 650.0;
+            let ext_lbl = if narrow_header {
+                "Ext".to_string()
+            } else {
+                tr(lang, "terminal.external").to_string()
+            };
+            if modern_button_small(ui, &ext_lbl, ButtonVariant::Secondary, true, palette)
                 .on_hover_text(format!(
                     "{}: {ext_term_hint}",
                     tr(lang, "settings.external_terminal")
@@ -242,49 +313,50 @@ pub fn render_terminal_drawer(
                         .layout(Layout::left_to_right(Align::Center)),
                     |ui| {
                         ui.set_clip_rect(left_header_rect.intersect(ui.clip_rect()));
-                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.spacing_mut().item_spacing.x = 6.0;
 
-                        ui.label(
-                            RichText::new(format!(">_ {}", tr(lang, "terminal.title")))
-                                .strong()
-                                .color(palette.accent),
-                        );
+                        let (tir, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                        paint_terminal_icon(ui.painter(), tir, palette.accent);
+
+                        if left_header_rect.width() > 220.0 {
+                            ui.label(
+                                RichText::new(tr(lang, "terminal.title"))
+                                    .strong()
+                                    .color(palette.accent),
+                            );
+                        }
 
                         let full_cwd = cwd.display().to_string();
-                        let short_cwd = elide_left(&full_cwd, 36);
-                        let cwd_resp = ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(short_cwd)
-                                        .small()
-                                        .monospace()
-                                        .color(palette.text_secondary),
-                                )
-                                .fill(chip_bg)
-                                .stroke(Stroke::new(1.0_f32, palette.border))
-                                .corner_radius(CornerRadius::same(4)),
-                            )
-                            .on_hover_text(format!("{full_cwd}\n{}", tr(lang, "action.copy_path")));
-                        if cwd_resp.clicked() {
+                        let max_chars = ((left_header_rect.width() - 120.0) / 7.5).clamp(14.0, 42.0) as usize;
+                        let short_cwd = elide_left(&full_cwd, max_chars);
+                        if modern_button_small(
+                            ui,
+                            &short_cwd,
+                            ButtonVariant::Ghost,
+                            true,
+                            palette,
+                        )
+                        .on_hover_text(format!("{full_cwd}\n{}", tr(lang, "action.copy_path")))
+                        .clicked()
+                        {
                             ui.ctx().copy_text(full_cwd);
                         }
 
-                        if ui.available_width() > 95.0 {
+                        if ui.available_width() > 130.0 && !narrow_header {
                             ui.separator();
                             for preset in ["git status", "ls", "pwd"] {
-                                if ui.available_width() < 64.0 {
+                                if ui.available_width() < 70.0 {
                                     break;
                                 }
-                                let chip = egui::Button::new(
-                                    RichText::new(preset)
-                                        .small()
-                                        .monospace()
-                                        .color(palette.text_secondary),
+                                if modern_button_small(
+                                    ui,
+                                    preset,
+                                    ButtonVariant::Secondary,
+                                    !state.running,
+                                    palette,
                                 )
-                                .fill(chip_bg)
-                                .stroke(Stroke::new(1.0_f32, palette.border))
-                                .corner_radius(CornerRadius::same(4));
-                                if ui.add_enabled(!state.running, chip).clicked() {
+                                .clicked()
+                                {
                                     actions.push(UiAction::RunTerminalCommand(preset.to_string()));
                                     hist_cursor = None;
                                 }
@@ -387,19 +459,17 @@ pub fn render_terminal_drawer(
 
                                     let trimmed_out = output.trim_end();
                                     if !trimmed_out.is_empty() {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(trimmed_out)
-                                                    .monospace()
-                                                    .size(mono_size)
-                                                    .color(if *is_err {
-                                                        palette.error
-                                                    } else {
-                                                        palette.text_secondary
-                                                    }),
-                                            )
-                                            .selectable(true),
+                                        let job = build_ansi_log_job(
+                                            trimmed_out,
+                                            FontId::monospace(mono_size),
+                                            if *is_err {
+                                                palette.error
+                                            } else {
+                                                palette.text_secondary
+                                            },
+                                            palette,
                                         );
+                                        ui.add(egui::Label::new(job).selectable(true));
                                     }
                                     ui.add_space(6.0);
                                 }
@@ -438,7 +508,9 @@ pub fn render_terminal_drawer(
     );
 
     let bar_inner = input_rect.shrink2(egui::vec2(8.0, 5.0));
-    let btn_w = 96.0_f32.min((bar_inner.width() * 0.30).max(72.0));
+    let run_label = tr(lang, "terminal.run");
+    let desired_btn_w = (run_label.chars().count() as f32 * 8.0 + 36.0).max(88.0);
+    let btn_w = desired_btn_w.min((bar_inner.width() * 0.36).max(88.0));
     let btn_rect = Rect::from_min_max(
         egui::pos2((bar_inner.max.x - btn_w).max(bar_inner.min.x), bar_inner.min.y),
         bar_inner.max,
@@ -502,6 +574,9 @@ pub fn render_terminal_drawer(
                 } else if !state.history.is_empty() && (up || down) {
                     let mut changed = false;
                     if up {
+                        if hist_cursor.is_none() {
+                            hist_draft = state.input.clone();
+                        }
                         let next = match hist_cursor {
                             None => state.history.len() - 1,
                             Some(0) => 0,
@@ -520,7 +595,7 @@ pub fn render_terminal_drawer(
                             }
                             Some(_) => {
                                 hist_cursor = None;
-                                state.input.clear();
+                                state.input = std::mem::take(&mut hist_draft);
                                 changed = true;
                             }
                             None => {}
@@ -576,6 +651,7 @@ pub fn render_terminal_drawer(
         if !cmd.is_empty() {
             actions.push(UiAction::RunTerminalCommand(cmd));
             state.input.clear();
+            hist_draft.clear();
             hist_cursor = None;
             state.focus_input = true;
             ui.ctx().memory_mut(|m| m.request_focus(input_id));
@@ -585,6 +661,9 @@ pub fn render_terminal_drawer(
         }
     }
 
-    ui.ctx().data_mut(|d| d.insert_temp(cursor_id, hist_cursor));
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(cursor_id, hist_cursor);
+        d.insert_temp(draft_id, hist_draft);
+    });
     actions
 }

@@ -54,6 +54,8 @@ pub struct CliOptions {
     pub dir: Option<PathBuf>,
     pub select_file: Option<PathBuf>,
     pub open_recycle_bin: bool,
+    pub open_this_pc: bool,
+    pub open_terminal: bool,
     pub explorer_fallback_args: Vec<String>,
     pub lang: Option<Language>,
     pub theme: Option<ThemeKind>,
@@ -90,11 +92,14 @@ fn clean_windows_path_arg(raw: &str) -> String {
     }
 }
 
+fn is_this_pc_shell_target(lower: &str) -> bool {
+    lower.contains("{20d04fe0-3aea-1069-a2d8-08002b30309d}") || lower == "shell:mycomputerfolder"
+}
+
 fn is_this_pc_or_home_shell_target(lower: &str) -> bool {
-    lower.contains("{20d04fe0-3aea-1069-a2d8-08002b30309d}")
+    is_this_pc_shell_target(lower)
         || lower.contains("{679f85cb-0220-4080-b29b-5540cc05aab6}")
         || lower.contains("{f874310e-b6b7-47dc-bc84-b9e6b38f5903}")
-        || lower == "shell:mycomputerfolder"
 }
 
 fn is_recycle_bin_shell_target(lower: &str) -> bool {
@@ -180,6 +185,8 @@ impl CliOptions {
                     }
                 }
                 "--open-recycle-bin" => opts.open_recycle_bin = true,
+                "--open-this-pc" => opts.open_this_pc = true,
+                "--terminal" => opts.open_terminal = true,
                 "--install-default" => opts.install_default = true,
                 "--uninstall-default" => opts.uninstall_default = true,
                 "--install-context-menu" => opts.install_context_menu = true,
@@ -214,21 +221,22 @@ impl CliOptions {
                     let cleaned = clean_windows_path_arg(target_raw);
                     if !cleaned.is_empty() {
                         let p = PathBuf::from(&cleaned);
-                        if p.is_dir() {
-                            opts.dir = Some(p);
-                        } else {
-                            if let Some(parent) = p.parent() {
-                                if !parent.as_os_str().is_empty() {
-                                    opts.dir = Some(parent.to_path_buf());
-                                }
+                        if let Some(parent) = p.parent() {
+                            if !parent.as_os_str().is_empty() {
+                                opts.dir = Some(parent.to_path_buf());
                             }
-                            opts.select_file = Some(p);
                         }
+                        if opts.dir.is_none() && p.is_dir() {
+                            opts.dir = Some(p.clone());
+                        }
+                        opts.select_file = Some(p);
                     }
                 }
                 _ if lower.starts_with("::") || lower.starts_with("shell:") => {
                     if is_recycle_bin_shell_target(&lower) {
                         opts.open_recycle_bin = true;
+                    } else if is_this_pc_shell_target(&lower) {
+                        opts.open_this_pc = true;
                     } else if is_this_pc_or_home_shell_target(&lower) {
                         // Open VeloFM natively (home/first drive)
                     } else {
@@ -393,6 +401,8 @@ pub enum PreviewContent {
     Image {
         width: usize,
         height: usize,
+        orig_width: usize,
+        orig_height: usize,
         rgba: Vec<u8>,
     },
     HexDump {

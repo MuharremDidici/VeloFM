@@ -1,10 +1,14 @@
-use crate::model::{tr, ActiveTool, Language, ThemeKind, UiDensity, ViewMode};
+use crate::model::{
+    tr, ActiveTool, GroupBy, Language, SortColumn, ThemeKind, UiDensity, ViewMode,
+};
 use crate::ui::icons::{
-    icon_button, paint_command_icon, paint_copy_icon, paint_folder_icon, paint_folder_plus_icon,
-    paint_linux_icon, paint_nav_icon, paint_network_icon, paint_palette_icon, paint_paste_icon,
-    paint_preview_icon, paint_rename_icon, paint_server_icon, paint_settings_icon,
-    paint_split_icon, paint_this_pc_icon, paint_trash_icon, paint_view_icon, NavIconKind,
-    ViewIconKind,
+    icon_button, paint_command_icon, paint_copy_icon, paint_cut_icon, paint_diff_icon,
+    paint_folder_icon, paint_folder_plus_icon, paint_linux_icon, paint_nav_icon,
+    paint_network_icon, paint_palette_icon, paint_paste_icon, paint_pin_icon,
+    paint_preview_icon, paint_rename_icon, paint_search_icon, paint_server_icon,
+    paint_settings_icon, paint_sort_icon, paint_split_icon, paint_terminal_icon,
+    paint_this_pc_icon, paint_tools_icon, paint_trash_icon, paint_treemap_icon,
+    paint_view_icon, NavIconKind, ViewIconKind,
 };
 use crate::ui::pane::resolve_drop_is_copy;
 use crate::ui::theme::ThemePalette;
@@ -120,14 +124,19 @@ pub fn render_toolbar(
 
         // Compute right-cluster width dynamically from measured labels & responsive breakpoints.
         let avail_after_nav = ui.available_width();
-        let show_quick_ops = avail_after_nav >= 940.0;
-        let compact_toggles = avail_after_nav < 720.0;
-        let filter_w = if avail_after_nav < 640.0 {
-            100.0
-        } else if avail_after_nav < 820.0 {
-            125.0
+        let show_quick_ops = avail_after_nav >= 980.0;
+        let compact_toggles = avail_after_nav < 760.0;
+        let filter_w = if avail_after_nav < 660.0 {
+            92.0
+        } else if avail_after_nav < 860.0 {
+            115.0
         } else {
-            150.0
+            142.0
+        };
+        let filter_clear_w = if active_pane.current_tab().filter_text.is_empty() {
+            0.0
+        } else {
+            (btn_h - 6.0).max(16.0) + 4.0
         };
 
         let dual_label = tr(lang, "action.dual_pane");
@@ -142,24 +151,24 @@ pub fn render_toolbar(
         } else {
             measure_text_width(ui, prev_label) + btn_h + 14.0
         };
-        let lang_w = measure_text_width(ui, "EN") + 16.0;
+        let lang_w = measure_text_width(ui, "EN").max(22.0) + 16.0;
         let view_group_w = btn_h * 3.0 + 6.0;
         let quick_ops_w = if show_quick_ops {
-            (btn_h + spacing_x) * 5.0 + 10.0
+            (btn_h + spacing_x) * 6.0 + 12.0
         } else {
             0.0
         };
-        let right_fixed_w = (filter_w + 16.0)
+        let right_fixed_w = (filter_w + filter_clear_w + 18.0)
             + quick_ops_w
             + view_group_w
             + dual_w
             + prev_w
-            + (btn_h * 4.0) // network, palette, theme, settings
+            + (btn_h * 6.0) // sort/group, network, palette, theme, tools, settings
             + lang_w
-            + spacing_x * 11.0
-            + 16.0;
+            + spacing_x * 13.0
+            + 18.0;
 
-        let bar_w = (avail_after_nav - right_fixed_w).clamp(150.0, 900.0);
+        let bar_w = (avail_after_nav - right_fixed_w).clamp(140.0, 900.0);
 
         // 2. Breadcrumb / Editable Address Bar
         let addr_frame = Frame::new()
@@ -171,6 +180,9 @@ pub fn render_toolbar(
             })
             .corner_radius(CornerRadius::same(p.input_radius()))
             .inner_margin(Margin::symmetric(8, 2));
+
+        let mut breadcrumbs_end_x = f32::MAX;
+        let mut edit_btn_x = f32::MAX;
 
         let addr_resp = addr_frame.show(ui, |ui| {
             ui.set_width(bar_w);
@@ -293,7 +305,7 @@ pub fn render_toolbar(
                             path: target,
                         });
                     }
-                } else if esc_pressed {
+                } else if esc_pressed || (output.response.lost_focus() && !enter_pressed && !ui.ctx().is_pointer_over_area()) {
                     active_pane.address_editing = false;
                     autocomplete_selected = None;
                 }
@@ -339,10 +351,10 @@ pub fn render_toolbar(
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
                     // Leading vector origin badge (This PC / WSL / UNC Server / Local Drive)
-                    let (badge_rect, _) = ui.allocate_exact_size(
-                        Vec2::splat((btn_h - 8.0).max(14.0)),
-                        Sense::hover(),
-                    );
+                    let badge_sz = (btn_h - 8.0).max(14.0);
+                    let edit_sz = (btn_h - 6.0).max(18.0);
+                    let (badge_rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(badge_sz), Sense::hover());
                     let path_lc = current_path.to_string_lossy().to_ascii_lowercase();
                     if is_this_pc {
                         paint_this_pc_icon(ui.painter(), badge_rect, p.accent);
@@ -354,10 +366,12 @@ pub fn render_toolbar(
                         paint_folder_icon(ui.painter(), badge_rect, p.accent, p.border);
                     }
 
+                    let scroll_w = (bar_w - badge_sz - edit_sz - 14.0).max(40.0);
                     egui::ScrollArea::horizontal()
                         .id_salt(("breadcrumb_scroll", pane_id))
                         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                        .max_width((bar_w - 48.0).max(60.0))
+                        .stick_to_right(true)
+                        .max_width(scroll_w)
                         .show(ui, |ui| {
                             ui.horizontal_centered(|ui| {
                                 ui.spacing_mut().item_spacing.x = 2.0;
@@ -478,8 +492,8 @@ pub fn render_toolbar(
                                         }
                                     }
 
-                                    // Clickable sibling-folder chevron between segments
-                                    if !is_last {
+                                    // Clickable sibling/child-folder chevron on every segment
+                                    {
                                         let chev_id = Id::new(("breadcrumb_chev_popup", pane_id, idx));
                                         let chev_resp = icon_button(
                                             ui,
@@ -497,6 +511,7 @@ pub fn render_toolbar(
                                             },
                                         )
                                         .on_hover_text(tr(lang, "breadcrumb.siblings"));
+                                        breadcrumbs_end_x = chev_resp.rect.right();
 
                                         if chev_resp.clicked() {
                                             ui.memory_mut(|m| m.toggle_popup(chev_id));
@@ -608,7 +623,7 @@ pub fn render_toolbar(
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let edit_resp = icon_button(
                             ui,
-                            Vec2::splat((btn_h - 6.0).max(18.0)),
+                            Vec2::splat(edit_sz),
                             true,
                             false,
                             p,
@@ -617,6 +632,7 @@ pub fn render_toolbar(
                             },
                         )
                         .on_hover_text(tr(lang, "breadcrumb.edit_path"));
+                        edit_btn_x = edit_resp.rect.left();
                         if edit_resp.clicked() {
                             active_pane.address_editing = true;
                             active_pane.address_input = current_path.display().to_string();
@@ -627,11 +643,25 @@ pub fn render_toolbar(
             }
         });
 
-        // Double-clicking empty area in breadcrumb frame switches to edit mode with select-all
+        // Clicking trailing empty space (or double-clicking) in breadcrumb bar switches to edit mode
+        let clicked_trailing_space = ui.input(|i| {
+            let dbl = i.pointer.button_double_clicked(egui::PointerButton::Primary);
+            let single = i.pointer.button_clicked(egui::PointerButton::Primary);
+            let pos = i.pointer.interact_pos();
+            dbl || (single
+                && pos.is_some_and(|pt| pt.x > breadcrumbs_end_x + 4.0 && pt.x < edit_btn_x - 2.0))
+        });
         if !active_pane.address_editing
-            && ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary))
+            && clicked_trailing_space
             && ui.rect_contains_pointer(addr_resp.response.rect)
-            && !actions.iter().any(|a| matches!(a, UiAction::Navigate { .. }))
+            && !actions.iter().any(|a| {
+                matches!(
+                    a,
+                    UiAction::Navigate { .. }
+                        | UiAction::OpenThisPc(_)
+                        | UiAction::RequestSiblingDirs { .. }
+                )
+            })
         {
             active_pane.address_editing = true;
             active_pane.address_input = active_pane.current_tab().path.display().to_string();
@@ -706,6 +736,15 @@ pub fn render_toolbar(
             .clicked()
             {
                 actions.push(UiAction::CopySelected(pane_id));
+            }
+
+            if icon_button(ui, icon_sz, has_selection, false, p, |painter, r, col| {
+                paint_cut_icon(painter, r, col);
+            })
+            .on_hover_text(format!("{} (Ctrl+X)", tr(lang, "action.cut")))
+            .clicked()
+            {
+                actions.push(UiAction::CutSelected(pane_id));
             }
 
             if icon_button(ui, icon_sz, true, false, p, |painter, r, col| {
@@ -866,51 +905,69 @@ pub fn render_toolbar(
                                 for &t in group_slice {
                                     let tp = ThemePalette::from_theme(t);
                                     let selected = snap.theme == t;
-                                    let row_clicked = ui
-                                        .horizontal(|ui| {
-                                            let (sw_r, _) = ui.allocate_exact_size(
-                                                Vec2::new(18.0, 12.0),
-                                                Sense::hover(),
-                                            );
-                                            let left_r = Rect::from_min_size(
-                                                sw_r.min,
-                                                Vec2::new(9.0, 12.0),
-                                            );
-                                            let right_r = Rect::from_min_size(
-                                                Pos2::new(sw_r.min.x + 9.0, sw_r.min.y),
-                                                Vec2::new(9.0, 12.0),
-                                            );
-                                            ui.painter().rect_filled(
-                                                left_r,
-                                                CornerRadius {
-                                                    nw: 3,
-                                                    sw: 3,
-                                                    ne: 0,
-                                                    se: 0,
-                                                },
-                                                tp.bg_primary,
-                                            );
-                                            ui.painter().rect_filled(
-                                                right_r,
-                                                CornerRadius {
-                                                    nw: 0,
-                                                    sw: 0,
-                                                    ne: 3,
-                                                    se: 3,
-                                                },
-                                                tp.accent,
-                                            );
-                                            ui.painter().rect_stroke(
-                                                sw_r,
-                                                CornerRadius::same(3),
-                                                Stroke::new(1.0_f32, p.border),
-                                                egui::StrokeKind::Inside,
-                                            );
-                                            ui.selectable_label(selected, tr(lang, t.i18n_key()))
-                                                .clicked()
-                                        })
-                                        .inner;
-                                    if row_clicked {
+                                    let row_w = ui.available_width().max(190.0);
+                                    let (row_r, row_resp) =
+                                        ui.allocate_exact_size(Vec2::new(row_w, 24.0), Sense::click());
+                                    if row_resp.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if selected {
+                                        ui.painter().rect_filled(
+                                            row_r,
+                                            CornerRadius::same(p.btn_radius().min(6)),
+                                            p.bg_selected,
+                                        );
+                                    } else if row_resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            row_r,
+                                            CornerRadius::same(p.btn_radius().min(6)),
+                                            p.bg_hover,
+                                        );
+                                    }
+                                    let sw_r = Rect::from_min_size(
+                                        Pos2::new(row_r.left() + 6.0, row_r.center().y - 6.0),
+                                        Vec2::new(18.0, 12.0),
+                                    );
+                                    let left_r = Rect::from_min_size(sw_r.min, Vec2::new(9.0, 12.0));
+                                    let right_r = Rect::from_min_size(
+                                        Pos2::new(sw_r.min.x + 9.0, sw_r.min.y),
+                                        Vec2::new(9.0, 12.0),
+                                    );
+                                    ui.painter().rect_filled(
+                                        left_r,
+                                        CornerRadius { nw: 3, sw: 3, ne: 0, se: 0 },
+                                        tp.bg_primary,
+                                    );
+                                    ui.painter().rect_filled(
+                                        right_r,
+                                        CornerRadius { nw: 0, sw: 0, ne: 3, se: 3 },
+                                        tp.accent,
+                                    );
+                                    ui.painter().rect_stroke(
+                                        sw_r,
+                                        CornerRadius::same(3),
+                                        Stroke::new(1.0_f32, p.border),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    ui.painter().text(
+                                        Pos2::new(sw_r.right() + 8.0, row_r.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        tr(lang, t.i18n_key()),
+                                        egui::FontId::proportional(12.5),
+                                        if selected || row_resp.hovered() {
+                                            p.text_primary
+                                        } else {
+                                            p.text_secondary
+                                        },
+                                    );
+                                    if selected {
+                                        ui.painter().circle_filled(
+                                            Pos2::new(row_r.right() - 10.0, row_r.center().y),
+                                            3.0,
+                                            p.accent,
+                                        );
+                                    }
+                                    if row_resp.clicked() {
                                         actions.push(UiAction::SetTheme(t));
                                         ui.memory_mut(|m| m.close_popup());
                                     }
@@ -926,7 +983,18 @@ pub fn render_toolbar(
                             );
                             for d in UiDensity::ALL {
                                 let selected = snap.density == d;
-                                if ui.selectable_label(selected, tr(lang, d.i18n_key())).clicked() {
+                                if toolbar_menu_row(
+                                    ui,
+                                    tr(lang, d.i18n_key()),
+                                    None,
+                                    selected,
+                                    p,
+                                    |painter, r, col| {
+                                        paint_view_icon(painter, r, ViewIconKind::Details, col);
+                                    },
+                                )
+                                .clicked()
+                                {
                                     actions.push(UiAction::SetDensity(d));
                                     ui.memory_mut(|m| m.close_popup());
                                 }
@@ -935,13 +1003,23 @@ pub fn render_toolbar(
                 },
             );
 
-            // Power Tools & Settings menu (vector gear icon)
+            // Direct Settings Studio button (gear icon opens Settings immediately)
+            if icon_button(ui, icon_sz, true, false, p, |painter, r, col| {
+                paint_settings_icon(painter, r, col);
+            })
+            .on_hover_text(format!("{} (Ctrl+,)", tr(lang, "action.settings")))
+            .clicked()
+            {
+                actions.push(UiAction::OpenModal(crate::ui::ActiveModal::Settings));
+            }
+
+            // Dedicated Power Tools & More menu button (discoverable 2x2 grid icon)
             let tools_popup_id = Id::new(("velofm_tools_menu", pane_id));
             let tools_open = ui.memory(|m| m.is_popup_open(tools_popup_id));
             let tools_btn = icon_button(ui, icon_sz, true, tools_open, p, |painter, r, col| {
-                paint_settings_icon(painter, r, col);
+                paint_tools_icon(painter, r, col);
             })
-            .on_hover_text(tr(lang, "action.settings"));
+            .on_hover_text(tr(lang, "action.more_tools"));
             if tools_btn.clicked() {
                 ui.memory_mut(|m| m.toggle_popup(tools_popup_id));
             }
@@ -951,83 +1029,305 @@ pub fn render_toolbar(
                 &tools_btn,
                 PopupCloseBehavior::CloseOnClickOutside,
                 |ui| {
-                    ui.set_min_width(235.0);
-                    if ui.button(format!("{} (Ctrl+Shift+F)", tr(lang, "tool.search"))).clicked() {
+                    ui.set_min_width(268.0);
+                    ui.label(
+                        RichText::new(tr(lang, "action.more_tools"))
+                            .small()
+                            .strong()
+                            .color(p.accent),
+                    );
+                    ui.add_space(4.0);
+                    if toolbar_menu_row(
+                        ui,
+                        tr(lang, "tool.search"),
+                        Some("Ctrl+Shift+F"),
+                        false,
+                        p,
+                        paint_search_icon,
+                    )
+                    .clicked()
+                    {
                         actions.push(UiAction::OpenTool(ActiveTool::Search));
                         ui.memory_mut(|m| m.close_popup());
                     }
-                    if ui.button(tr(lang, "tool.treemap")).clicked() {
+                    if toolbar_menu_row(
+                        ui,
+                        tr(lang, "tool.treemap"),
+                        None,
+                        false,
+                        p,
+                        paint_treemap_icon,
+                    )
+                    .clicked()
+                    {
                         actions.push(UiAction::OpenTool(ActiveTool::Treemap));
                         ui.memory_mut(|m| m.close_popup());
                     }
-                    if ui.button(format!("{} (Ctrl+M)", tr(lang, "tool.batch_rename"))).clicked() {
+                    if toolbar_menu_row(
+                        ui,
+                        tr(lang, "tool.batch_rename"),
+                        Some("Ctrl+M"),
+                        false,
+                        p,
+                        paint_rename_icon,
+                    )
+                    .clicked()
+                    {
                         actions.push(UiAction::OpenTool(ActiveTool::BatchRename));
                         ui.memory_mut(|m| m.close_popup());
                     }
-                    if ui.button(tr(lang, "tool.duplicates")).clicked() {
+                    if toolbar_menu_row(
+                        ui,
+                        tr(lang, "tool.duplicates"),
+                        None,
+                        false,
+                        p,
+                        paint_copy_icon,
+                    )
+                    .clicked()
+                    {
                         actions.push(UiAction::OpenTool(ActiveTool::Duplicates));
                         ui.memory_mut(|m| m.close_popup());
                     }
-                    if ui.button(tr(lang, "tool.archive")).clicked() {
+                    if toolbar_menu_row(
+                        ui,
+                        tr(lang, "tool.archive"),
+                        None,
+                        false,
+                        p,
+                        |painter, r, col| paint_folder_icon(painter, r, col, p.border),
+                    )
+                    .clicked()
+                    {
                         actions.push(UiAction::OpenTool(ActiveTool::Archive));
                         ui.memory_mut(|m| m.close_popup());
                     }
-                    if ui.button(format!("{} (Ctrl+D)", tr(lang, "tool.dir_diff"))).clicked() {
+                    if toolbar_menu_row(
+                        ui,
+                        tr(lang, "tool.dir_diff"),
+                        Some("Ctrl+D"),
+                        false,
+                        p,
+                        paint_diff_icon,
+                    )
+                    .clicked()
+                    {
                         actions.push(UiAction::OpenTool(ActiveTool::DirDiff));
                         ui.memory_mut(|m| m.close_popup());
                     }
-                    if ui.button(format!("{} (Ctrl+G)", tr(lang, "tool.quick_jump"))).clicked() {
+                    if toolbar_menu_row(
+                        ui,
+                        tr(lang, "tool.quick_jump"),
+                        Some("Ctrl+G"),
+                        false,
+                        p,
+                        paint_command_icon,
+                    )
+                    .clicked()
+                    {
                         actions.push(UiAction::OpenTool(ActiveTool::QuickJump));
                         ui.memory_mut(|m| m.close_popup());
                     }
-                    if ui.button(format!("{} (Ctrl+Shift+K)", tr(lang, "net.hub_title"))).clicked() {
+                    if toolbar_menu_row(
+                        ui,
+                        tr(lang, "net.hub_title"),
+                        Some("Ctrl+Shift+K"),
+                        false,
+                        p,
+                        paint_network_icon,
+                    )
+                    .clicked()
+                    {
                         actions.push(UiAction::OpenNetworkHub(NetworkHubTab::Connect));
                         ui.memory_mut(|m| m.close_popup());
                     }
-                    if ui.button(format!("{} (Alt+Home)", tr(lang, "nav.this_pc"))).clicked() {
+                    if toolbar_menu_row(
+                        ui,
+                        tr(lang, "nav.this_pc"),
+                        Some("Alt+Home"),
+                        false,
+                        p,
+                        paint_this_pc_icon,
+                    )
+                    .clicked()
+                    {
                         actions.push(UiAction::OpenThisPc(pane_id));
                         ui.memory_mut(|m| m.close_popup());
                     }
-                    if ui.button(format!("{} (Ctrl+B)", tr(lang, "tool.shelf"))).clicked() {
+                    if toolbar_menu_row(
+                        ui,
+                        tr(lang, "tool.shelf"),
+                        Some("Ctrl+B"),
+                        false,
+                        p,
+                        paint_pin_icon,
+                    )
+                    .clicked()
+                    {
                         actions.push(UiAction::ShelfToggle);
                         ui.memory_mut(|m| m.close_popup());
                     }
-                    if ui
-                        .button(format!("{} (Alt+Shift+S)", tr(lang, "tool.folder_sizes")))
-                        .clicked()
+                    if toolbar_menu_row(
+                        ui,
+                        tr(lang, "tool.folder_sizes"),
+                        Some("Alt+Shift+S"),
+                        false,
+                        p,
+                        paint_sort_icon,
+                    )
+                    .clicked()
                     {
                         actions.push(UiAction::ComputeFolderSizes(pane_id));
                         ui.memory_mut(|m| m.close_popup());
                     }
+
                     ui.separator();
-                    if ui.button(tr(lang, "action.new_folder")).clicked() {
-                        actions.push(UiAction::RequestNewFolder(pane_id));
-                        ui.memory_mut(|m| m.close_popup());
+                    if !show_quick_ops {
+                        if toolbar_menu_row(
+                            ui,
+                            tr(lang, "action.new_folder"),
+                            Some("Ctrl+Shift+N"),
+                            false,
+                            p,
+                            paint_folder_plus_icon,
+                        )
+                        .clicked()
+                        {
+                            actions.push(UiAction::RequestNewFolder(pane_id));
+                            ui.memory_mut(|m| m.close_popup());
+                        }
+                        if has_selection
+                            && toolbar_menu_row(
+                                ui,
+                                tr(lang, "action.copy"),
+                                Some("Ctrl+C"),
+                                false,
+                                p,
+                                paint_copy_icon,
+                            )
+                            .clicked()
+                        {
+                            actions.push(UiAction::CopySelected(pane_id));
+                            ui.memory_mut(|m| m.close_popup());
+                        }
+                        if has_selection
+                            && toolbar_menu_row(
+                                ui,
+                                tr(lang, "action.cut"),
+                                Some("Ctrl+X"),
+                                false,
+                                p,
+                                paint_cut_icon,
+                            )
+                            .clicked()
+                        {
+                            actions.push(UiAction::CutSelected(pane_id));
+                            ui.memory_mut(|m| m.close_popup());
+                        }
+                        if toolbar_menu_row(
+                            ui,
+                            tr(lang, "action.paste"),
+                            Some("Ctrl+V"),
+                            false,
+                            p,
+                            paint_paste_icon,
+                        )
+                        .clicked()
+                        {
+                            actions.push(UiAction::PasteInto(pane_id));
+                            ui.memory_mut(|m| m.close_popup());
+                        }
+                    } else {
+                        if toolbar_menu_row(
+                            ui,
+                            tr(lang, "action.new_folder"),
+                            Some("Ctrl+Shift+N"),
+                            false,
+                            p,
+                            paint_folder_plus_icon,
+                        )
+                        .clicked()
+                        {
+                            actions.push(UiAction::RequestNewFolder(pane_id));
+                            ui.memory_mut(|m| m.close_popup());
+                        }
                     }
-                    if ui.button(tr(lang, "action.new_file")).clicked() {
+                    if toolbar_menu_row(
+                        ui,
+                        tr(lang, "action.new_file"),
+                        Some("Ctrl+Alt+N"),
+                        false,
+                        p,
+                        paint_rename_icon,
+                    )
+                    .clicked()
+                    {
                         actions.push(UiAction::RequestNewFile(pane_id));
                         ui.memory_mut(|m| m.close_popup());
                     }
-                    let mut show_hidden = snap.show_hidden;
-                    if ui.checkbox(&mut show_hidden, tr(lang, "action.hidden_files")).clicked() {
+                    if toolbar_menu_row(
+                        ui,
+                        tr(lang, "action.hidden_files"),
+                        Some("Ctrl+H"),
+                        snap.show_hidden,
+                        p,
+                        paint_preview_icon,
+                    )
+                    .clicked()
+                    {
                         actions.push(UiAction::ToggleHidden);
                         ui.memory_mut(|m| m.close_popup());
                     }
-                    let mut show_ext = snap.show_extensions;
-                    if ui.checkbox(&mut show_ext, tr(lang, "action.extensions")).clicked() {
+                    if toolbar_menu_row(
+                        ui,
+                        tr(lang, "action.extensions"),
+                        None,
+                        snap.show_extensions,
+                        p,
+                        paint_command_icon,
+                    )
+                    .clicked()
+                    {
                         actions.push(UiAction::ToggleExtensions);
                         ui.memory_mut(|m| m.close_popup());
                     }
                     ui.separator();
-                    if ui.button(format!("{} (Ctrl+`)", tr(lang, "action.open_terminal"))).clicked() {
+                    if toolbar_menu_row(
+                        ui,
+                        tr(lang, "action.open_terminal"),
+                        Some("Ctrl+`"),
+                        false,
+                        p,
+                        paint_terminal_icon,
+                    )
+                    .clicked()
+                    {
                         actions.push(UiAction::ToggleTerminal);
                         ui.memory_mut(|m| m.close_popup());
                     }
-                    if ui.button(format!("{} (Ctrl+,)", tr(lang, "action.settings"))).clicked() {
+                    if toolbar_menu_row(
+                        ui,
+                        tr(lang, "action.settings"),
+                        Some("Ctrl+,"),
+                        false,
+                        p,
+                        paint_settings_icon,
+                    )
+                    .clicked()
+                    {
                         actions.push(UiAction::OpenModal(crate::ui::ActiveModal::Settings));
                         ui.memory_mut(|m| m.close_popup());
                     }
-                    if ui.button(format!("{} (F1)", tr(lang, "action.shortcuts"))).clicked() {
+                    if toolbar_menu_row(
+                        ui,
+                        tr(lang, "action.shortcuts"),
+                        Some("F1"),
+                        false,
+                        p,
+                        paint_command_icon,
+                    )
+                    .clicked()
+                    {
                         actions.push(UiAction::OpenModal(crate::ui::ActiveModal::Shortcuts));
                         ui.memory_mut(|m| m.close_popup());
                     }
@@ -1081,6 +1381,98 @@ pub fn render_toolbar(
             {
                 actions.push(UiAction::ToggleDualPane);
             }
+
+            // Sort & Group dropdown (crucial in Grid and Compact views)
+            let sort_popup_id = Id::new(("velofm_sort_group_menu", pane_id));
+            let sort_open = ui.memory(|m| m.is_popup_open(sort_popup_id));
+            let active_group = active_pane.current_tab().group_by;
+            let sort_btn = icon_button(
+                ui,
+                icon_sz,
+                true,
+                sort_open || active_group != GroupBy::None,
+                p,
+                |painter, r, col| {
+                    paint_sort_icon(painter, r, col);
+                },
+            )
+            .on_hover_text(tr(lang, "action.sort_group"));
+            if sort_btn.clicked() {
+                ui.memory_mut(|m| m.toggle_popup(sort_popup_id));
+            }
+            egui::popup_below_widget(
+                ui,
+                sort_popup_id,
+                &sort_btn,
+                PopupCloseBehavior::CloseOnClickOutside,
+                |ui| {
+                    ui.set_min_width(210.0);
+                    let tab_ref = active_pane.current_tab();
+                    ui.label(
+                        RichText::new(tr(lang, "settings.default_sort_col"))
+                            .small()
+                            .strong()
+                            .color(p.accent),
+                    );
+                    for (col, key) in [
+                        (SortColumn::Name, "col.name"),
+                        (SortColumn::Size, "col.size"),
+                        (SortColumn::Modified, "col.modified"),
+                        (SortColumn::Type, "col.type"),
+                        (SortColumn::Extension, "col.ext"),
+                    ] {
+                        let is_col = tab_ref.sort_column == col;
+                        let arrow = if is_col {
+                            Some(if tab_ref.sort_direction == crate::model::SortDirection::Ascending {
+                                "▲"
+                            } else {
+                                "▼"
+                            })
+                        } else {
+                            None
+                        };
+                        if toolbar_menu_row(
+                            ui,
+                            tr(lang, key),
+                            arrow,
+                            is_col,
+                            p,
+                            paint_sort_icon,
+                        )
+                        .clicked()
+                        {
+                            actions.push(UiAction::SetSort { pane_id, col });
+                            ui.memory_mut(|m| m.close_popup());
+                        }
+                    }
+                    ui.separator();
+                    ui.label(
+                        RichText::new(tr(lang, "group.label"))
+                            .small()
+                            .strong()
+                            .color(p.accent),
+                    );
+                    for g in GroupBy::ALL {
+                        let is_g = tab_ref.group_by == g;
+                        if toolbar_menu_row(
+                            ui,
+                            tr(lang, g.i18n_key()),
+                            None,
+                            is_g,
+                            p,
+                            paint_tools_icon,
+                        )
+                        .clicked()
+                        {
+                            actions.push(UiAction::SetGroupBy {
+                                pane_id,
+                                group_by: g,
+                            });
+                            ui.memory_mut(|m| m.close_popup());
+                        }
+                    }
+                },
+            );
 
             // Segmented [Details | Grid | Compact] pill group
             let vm = active_pane.current_tab().view_mode;
@@ -1142,16 +1534,69 @@ pub fn render_toolbar(
         });
     });
 
-    let bar_rect = ui.max_rect();
-    ui.painter().line_segment(
-        [
-            Pos2::new(bar_rect.left() - 8.0, bar_rect.bottom() + 2.0),
-            Pos2::new(bar_rect.right() + 8.0, bar_rect.bottom() + 2.0),
-        ],
-        Stroke::new(1.0_f32, p.border_subtle),
-    );
+    if !p.floating_islands() {
+        let bar_rect = ui.max_rect();
+        ui.painter().line_segment(
+            [
+                Pos2::new(bar_rect.left() - 8.0, bar_rect.bottom() + 2.0),
+                Pos2::new(bar_rect.right() + 8.0, bar_rect.bottom() + 2.0),
+            ],
+            Stroke::new(1.0_f32, p.border_subtle),
+        );
+    }
 
     actions
+}
+
+fn toolbar_menu_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    shortcut: Option<&str>,
+    checked: bool,
+    p: &ThemePalette,
+    paint_icon: impl FnOnce(&egui::Painter, Rect, Color32),
+) -> egui::Response {
+    let row_w = ui.available_width().max(190.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, 26.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if checked {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(p.btn_radius().min(6)), p.bg_selected);
+    } else if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(p.btn_radius().min(6)), p.bg_hover);
+    }
+    let icon_rect = Rect::from_min_size(
+        Pos2::new(rect.left() + 8.0, rect.center().y - 6.5),
+        Vec2::splat(13.0),
+    );
+    let icon_col = if checked { p.accent } else { p.text_secondary };
+    paint_icon(ui.painter(), icon_rect, icon_col);
+
+    let fg = if checked || resp.hovered() {
+        p.text_primary
+    } else {
+        p.text_secondary
+    };
+    ui.painter().text(
+        Pos2::new(icon_rect.right() + 7.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(12.5),
+        fg,
+    );
+    if let Some(sc) = shortcut {
+        ui.painter().text(
+            Pos2::new(rect.right() - 8.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            sc,
+            egui::FontId::monospace(10.5),
+            if checked { p.accent } else { p.text_muted },
+        );
+    }
+    resp
 }
 
 fn measure_text_width(ui: &egui::Ui, text: &str) -> f32 {
@@ -1171,12 +1616,8 @@ fn breadcrumb_segment_pill(
     p: &ThemePalette,
 ) -> egui::Response {
     let font_id = egui::TextStyle::Body.resolve(ui.style());
-    let text_w = ui.fonts(|f| {
-        f.layout_no_wrap(label.to_owned(), font_id.clone(), p.text_primary)
-            .size()
-            .x
-    });
-    let size = Vec2::new(text_w + 10.0, height.max(18.0));
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font_id, Color32::PLACEHOLDER);
+    let size = Vec2::new(galley.size().x + 10.0, height.max(18.0));
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     if resp.hovered() {
         ui.painter().rect_filled(rect, CornerRadius::same(4), p.bg_hover);
@@ -1186,13 +1627,11 @@ fn breadcrumb_segment_pill(
     } else {
         p.text_secondary
     };
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        label,
-        font_id,
-        color,
+    let text_pos = Pos2::new(
+        rect.center().x - galley.size().x * 0.5,
+        rect.center().y - galley.size().y * 0.5,
     );
+    ui.painter().galley(text_pos, galley, color);
     resp
 }
 
@@ -1205,13 +1644,9 @@ fn toggle_icon_pill(
     paint_icon: impl FnOnce(&egui::Painter, Rect, Color32),
 ) -> egui::Response {
     let font_id = egui::TextStyle::Button.resolve(ui.style());
-    let text_w = ui.fonts(|f| {
-        f.layout_no_wrap(label.to_owned(), font_id.clone(), p.text_primary)
-            .size()
-            .x
-    });
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font_id, Color32::PLACEHOLDER);
     let icon_size = 13.0_f32;
-    let total_w = 8.0 + icon_size + 5.0 + text_w + 8.0;
+    let total_w = 8.0 + icon_size + 5.0 + galley.size().x + 8.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, height), Sense::click());
 
     let fill = if active {
@@ -1243,11 +1678,9 @@ fn toggle_icon_pill(
     };
     let icon_color = if active { p.accent } else { text_color };
     paint_icon(ui.painter(), icon_rect, icon_color);
-    ui.painter().text(
-        Pos2::new(icon_rect.right() + 5.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        label,
-        font_id,
+    ui.painter().galley(
+        Pos2::new(icon_rect.right() + 5.0, rect.center().y - galley.size().y * 0.5),
+        galley,
         text_color,
     );
     resp

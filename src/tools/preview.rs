@@ -1,6 +1,6 @@
 use crate::model::{PreviewContent, PreviewData, PreviewStyledLine};
 use crate::tools::archive::list_zip_entries;
-use image::ImageReader;
+use image::{DynamicImage, ImageDecoder, ImageReader};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
@@ -176,10 +176,20 @@ fn load_image_preview(path: &Path) -> PreviewContent {
         Ok(r) => r,
         Err(e) => return PreviewContent::Error(format!("Unknown image format: {e}")),
     };
-    let img = match reader.decode() {
+    let mut decoder = match reader.into_decoder() {
+        Ok(d) => d,
+        Err(e) => return PreviewContent::Error(format!("Failed to decode image: {e}")),
+    };
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img = match DynamicImage::from_decoder(decoder) {
         Ok(i) => i,
         Err(e) => return PreviewContent::Error(format!("Failed to decode image: {e}")),
     };
+    img.apply_orientation(orientation);
+    let orig_width = img.width() as usize;
+    let orig_height = img.height() as usize;
 
     let bounded = if img.width() > MAX_IMAGE_DIM || img.height() > MAX_IMAGE_DIM {
         img.thumbnail(MAX_IMAGE_DIM, MAX_IMAGE_DIM)
@@ -191,6 +201,8 @@ fn load_image_preview(path: &Path) -> PreviewContent {
     PreviewContent::Image {
         width: rgba.width() as usize,
         height: rgba.height() as usize,
+        orig_width,
+        orig_height,
         rgba: rgba.into_raw(),
     }
 }
@@ -368,9 +380,7 @@ pub fn load_preview_with_options(path: &Path, options: &PreviewOptions) -> Previ
             return PreviewData {
                 path: path.to_path_buf(),
                 file_size,
-                content: PreviewContent::Error(
-                    "OneDrive cloud-only file — double-click to download & open / Bulut dosyası (OneDrive) — açmak için çift tıklayın".to_string(),
-                ),
+                content: PreviewContent::Error("__CLOUD_ONLY__".to_string()),
             };
         }
     }
@@ -561,10 +571,14 @@ mod tests {
             PreviewContent::Image {
                 width,
                 height,
+                orig_width,
+                orig_height,
                 rgba,
             } => {
                 assert_eq!(width, 4);
                 assert_eq!(height, 3);
+                assert_eq!(orig_width, 4);
+                assert_eq!(orig_height, 3);
                 assert_eq!(rgba.len(), 4 * 3 * 4);
             }
             other => panic!("unexpected preview: {other:?}"),

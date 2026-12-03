@@ -2,7 +2,7 @@ use crate::model::config::Language;
 
 /// Looks up a localized UI string for `lang` and `key`.
 /// Falls back to `key` itself if an unknown key is requested so UI never panics.
-pub fn tr(lang: Language, key: &'static str) -> &'static str {
+pub fn tr(lang: Language, key: &str) -> &str {
     match lang {
         Language::En => en(key),
         Language::Tr => tr_str(key),
@@ -10,7 +10,7 @@ pub fn tr(lang: Language, key: &'static str) -> &'static str {
 }
 
 /// Looks up a localized template string and replaces `{name}` placeholders using `args`.
-pub fn tr_fmt(lang: Language, key: &'static str, args: &[(&str, &str)]) -> String {
+pub fn tr_fmt(lang: Language, key: &str, args: &[(&str, &str)]) -> String {
     let mut out = tr(lang, key).to_string();
     for (k, v) in args {
         let needle = format!("{{{k}}}");
@@ -21,7 +21,7 @@ pub fn tr_fmt(lang: Language, key: &'static str, args: &[(&str, &str)]) -> Strin
     out
 }
 
-fn en(key: &'static str) -> &'static str {
+fn en(key: &str) -> &str {
     match key {
         // App & Navigation
         "app.title" => "VeloFM",
@@ -750,11 +750,72 @@ fn en(key: &'static str) -> &'static str {
         "props.attr.system" => "System",
         "props.attr.archive" => "Archive",
 
+        // Localization, UX Polish & Group By
+        "network.remove_saved" => "Remove Saved Location",
+        "network.wsl_default" => "(default)",
+        "settings.preview.synced" => "Synced",
+        "template.txt" => "Text Document (.txt)",
+        "template.md" => "Markdown Note (.md)",
+        "template.json" => "JSON Data (.json)",
+        "template.ps1" => "PowerShell Script (.ps1)",
+        "setup.flag.registry" => "Windows Programs Registry (HKCU)",
+        "setup.flag.start_menu" => "Start Menu",
+        "setup.flag.desktop" => "Desktop",
+        "setup.flag.context_menu" => "Explorer Context Menu",
+        "setup.flag.default_explorer" => "Default File Explorer (Win+E)",
+        "setup.win_title.install" => "VeloFM Setup",
+        "setup.win_title.uninstall" => "Uninstall VeloFM",
+        "preview.cloud_placeholder" => "OneDrive cloud-only file — double-click to download & open",
+        "preview.word_wrap" => "Wrap",
+        "preview.copy_code" => "Copy",
+        "preview.unsupported_binary" => "Binary or unsupported preview format",
+        "preview.img_fit" => "Fit",
+        "preview.extract_here" => "Extract Here",
+        "group.label" => "Group By",
+        "group.none" => "None",
+        "group.type" => "Type",
+        "group.date" => "Date Modified",
+        "group.size" => "Size",
+        "group.name" => "Name (A–Z)",
+        "group.today" => "Today",
+        "group.this_week" => "This Week",
+        "group.this_month" => "This Month",
+        "group.earlier" => "Earlier",
+        "group.empty" => "Empty (0 B)",
+        "group.tiny" => "Small (< 100 KB)",
+        "group.medium" => "Medium (< 10 MB)",
+        "group.large" => "Large (< 100 MB)",
+        "group.huge" => "Huge (100 MB+)",
+        "group.folders" => "Folders",
+        "group.code" => "Code",
+        "group.images" => "Images",
+        "group.documents" => "Documents",
+        "group.archives" => "Archives",
+        "group.media" => "Media",
+        "group.other" => "Other",
+        "action.copy_relative_path" => "Copy Relative Path",
+        "action.open_ext_terminal" => "Open in External Terminal",
+        "action.more_tools" => "Power Tools",
+        "action.sort_group" => "Sort & Group",
+        "view.no_matches" => "No matching items",
+        "view.clear_filter" => "Clear Filter",
+        "status.tile_zoom" => "Zoom",
+        "palette.hint" => "↑↓ Navigate  •  Enter Run  •  Esc Close",
+        "palette.focus_left" => "Focus Left Pane",
+        "palette.focus_right" => "Focus Right Pane",
+        "palette.matches" => "{count} commands",
+        "net.confirm_delete" => "Confirm deleting remote item?",
+        "recycle.confirm_empty" => "Permanently empty Recycle Bin?",
+        "archive.choose_zip" => "Choose ZIP...",
+        "archive.choose_dest" => "Destination...",
+        "sidebar.show_more" => "+{count} more",
+        "toast.copied_output" => "Copied output to clipboard",
+
         _ => key,
     }
 }
 
-fn tr_str(key: &'static str) -> &'static str {
+fn tr_str(key: &str) -> &str {
     match key {
         // App & Navigation
         "app.title" => "VeloFM",
@@ -842,7 +903,7 @@ fn tr_str(key: &'static str) -> &'static str {
         "tool.compress_zip" => "ZIP Olarak Sıkıştır...",
         "tool.extract_zip" => "ZIP Buraya Çıkar",
         "tool.quick_jump" => "Hızlı Klasör Geçişi",
-        "tool.shelf" => "Dosya Rafı (Staging)",
+        "tool.shelf" => "Dosya Rafı",
         "tool.folder_sizes" => "Klasör Boyutlarını Hesapla",
 
         // Sidebar
@@ -1482,6 +1543,67 @@ fn tr_str(key: &'static str) -> &'static str {
         "props.attr.hidden" => "Gizli",
         "props.attr.system" => "Sistem",
         "props.attr.archive" => "Arşiv",
+
+        // Yerelleştirme, UX İyileştirmeleri ve Gruplama
+        "network.remove_saved" => "Kayıtlı Konumu Kaldır",
+        "network.wsl_default" => "(varsayılan)",
+        "settings.preview.synced" => "Eşitlendi",
+        "template.txt" => "Metin Belgesi (.txt)",
+        "template.md" => "Markdown Notu (.md)",
+        "template.json" => "JSON Verisi (.json)",
+        "template.ps1" => "PowerShell Betiği (.ps1)",
+        "setup.flag.registry" => "Windows Program Kaydı (HKCU)",
+        "setup.flag.start_menu" => "Başlat Menüsü",
+        "setup.flag.desktop" => "Masaüstü",
+        "setup.flag.context_menu" => "Gezgin Sağ Tık Menüsü",
+        "setup.flag.default_explorer" => "Varsayılan Dosya Gezgini (Win+E)",
+        "setup.win_title.install" => "VeloFM Kurulum",
+        "setup.win_title.uninstall" => "VeloFM Kaldırma",
+        "preview.cloud_placeholder" => "OneDrive bulut dosyası — indirmek ve açmak için çift tıklayın",
+        "preview.word_wrap" => "Satır Kaydır",
+        "preview.copy_code" => "Kopyala",
+        "preview.unsupported_binary" => "İkili dosya veya önizleme desteklenmiyor",
+        "preview.img_fit" => "Sığdır",
+        "preview.extract_here" => "Buraya Çıkar",
+        "group.label" => "Grupla",
+        "group.none" => "Yok",
+        "group.type" => "Tür",
+        "group.date" => "Değiştirme Tarihi",
+        "group.size" => "Boyut",
+        "group.name" => "Ad (A–Z)",
+        "group.today" => "Bugün",
+        "group.this_week" => "Bu Hafta",
+        "group.this_month" => "Bu Ay",
+        "group.earlier" => "Daha Eski",
+        "group.empty" => "Boş (0 B)",
+        "group.tiny" => "Küçük (< 100 KB)",
+        "group.medium" => "Orta (< 10 MB)",
+        "group.large" => "Büyük (< 100 MB)",
+        "group.huge" => "Çok Büyük (100 MB+)",
+        "group.folders" => "Klasörler",
+        "group.code" => "Kod",
+        "group.images" => "Görseller",
+        "group.documents" => "Belgeler",
+        "group.archives" => "Arşivler",
+        "group.media" => "Medya",
+        "group.other" => "Diğer",
+        "action.copy_relative_path" => "Göreli Yolu Kopyala",
+        "action.open_ext_terminal" => "Harici Terminalde Aç",
+        "action.more_tools" => "Güçlü Araçlar",
+        "action.sort_group" => "Sırala ve Grupla",
+        "view.no_matches" => "Eşleşen öğe yok",
+        "view.clear_filter" => "Filtreyi Temizle",
+        "status.tile_zoom" => "Yakınlaştır",
+        "palette.hint" => "↑↓ Gezin  •  Enter Çalıştır  •  Esc Kapat",
+        "palette.focus_left" => "Sol Panele Odaklan",
+        "palette.focus_right" => "Sağ Panele Odaklan",
+        "palette.matches" => "{count} komut",
+        "net.confirm_delete" => "Uzak öğe silinsin mi?",
+        "recycle.confirm_empty" => "Geri Dönüşüm Kutusu kalıcı olarak boşaltılsın mı?",
+        "archive.choose_zip" => "ZIP Seç...",
+        "archive.choose_dest" => "Hedef Seç...",
+        "sidebar.show_more" => "+{count} daha",
+        "toast.copied_output" => "Çıktı panoya kopyalandı",
 
         _ => key,
     }
