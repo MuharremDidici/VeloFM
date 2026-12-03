@@ -40,6 +40,7 @@ fn is_setup_executable_name() -> bool {
 
 fn main() -> eframe::Result<()> {
     std::hint::black_box(velofm::VELOFM_VERSION_MARKER);
+    velofm::platform::windows_api::set_process_app_user_model_id("VeloFM.FileExplorer");
     let cli = CliOptions::parse_args();
 
     // Instant CLI info/update-check modes (no GUI window).

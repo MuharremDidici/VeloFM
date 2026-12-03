@@ -3584,7 +3584,7 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "velofm"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "bitflags 2.13.2",
  "blake3",

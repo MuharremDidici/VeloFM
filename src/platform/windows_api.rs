@@ -63,6 +63,7 @@ extern "system" {
         b_initial_owner: i32,
         lp_name: *const u16,
     ) -> HANDLE;
+    fn GetModuleHandleW(lp_module_name: *const u16) -> HINSTANCE;
 }
 
 struct ThreadErrorModeGuard {
@@ -132,6 +133,7 @@ struct ShellExecuteInfoW {
 #[link(name = "shell32")]
 extern "system" {
     fn ShellExecuteExW(pexecinfo: *mut ShellExecuteInfoW) -> i32;
+    fn SetCurrentProcessExplicitAppUserModelID(app_id: *const u16) -> i32;
 }
 
 #[link(name = "user32")]
@@ -140,6 +142,17 @@ extern "system" {
     fn EnumWindows(lp_enum_func: extern "system" fn(HWND, isize) -> i32, l_param: isize) -> i32;
     fn GetWindowThreadProcessId(h_wnd: HWND, lpdw_process_id: *mut u32) -> u32;
     fn IsWindowVisible(h_wnd: HWND) -> i32;
+    fn LoadImageW(
+        h_inst: HINSTANCE,
+        name: *const u16,
+        r#type: u32,
+        cx: i32,
+        cy: i32,
+        fu_load: u32,
+    ) -> HANDLE;
+    fn GetSystemMetrics(n_index: i32) -> i32;
+    fn SendMessageW(h_wnd: HWND, msg: u32, w_param: usize, l_param: isize) -> isize;
+    fn SetClassLongPtrW(h_wnd: HWND, n_index: i32, dw_new_long: isize) -> usize;
 }
 
 struct FindOwnWindowState {
@@ -261,6 +274,71 @@ pub fn set_dark_titlebar(hwnd: isize, dark: bool) {
     apply_window_chrome_impl(hwnd, dark, None);
 }
 
+static ICON_APPLIED_HWNDS: OnceLock<Mutex<Vec<isize>>> = OnceLock::new();
+
+/// Sets an explicit Windows AppUserModelID so Taskbar & Start Menu group VeloFM cleanly.
+pub fn set_process_app_user_model_id(app_id: &str) {
+    let wide = to_wide_null(app_id);
+    // SAFETY: Valid null-terminated UTF-16 string pointer.
+    unsafe {
+        let _ = SetCurrentProcessExplicitAppUserModelID(wide.as_ptr());
+    }
+}
+
+/// Applies the embedded PE resource icon (`ID 1`) to both `ICON_BIG` (Taskbar/Alt-Tab) and
+/// `ICON_SMALL` (Titlebar) as well as window class icon pointers (`GCLP_HICON` / `GCLP_HICONSM`).
+fn apply_window_icons(target: HWND) {
+    const IMAGE_ICON: u32 = 1;
+    const LR_SHARED: u32 = 0x8000;
+    const WM_SETICON: u32 = 0x0080;
+    const ICON_SMALL: usize = 0;
+    const ICON_BIG: usize = 1;
+    const GCLP_HICON: i32 = -14;
+    const GCLP_HICONSM: i32 = -34;
+    const SM_CXICON: i32 = 11;
+    const SM_CYICON: i32 = 12;
+    const SM_CXSMICON: i32 = 49;
+    const SM_CYSMICON: i32 = 50;
+
+    let hwnd_key = target as isize;
+    let applied = ICON_APPLIED_HWNDS.get_or_init(|| Mutex::new(Vec::new()));
+    if applied.lock().unwrap().contains(&hwnd_key) {
+        return;
+    }
+
+    // SAFETY: `target` is a valid non-null HWND from Win32 and `LoadImageW` loads shared PE icon ID 1.
+    unsafe {
+        let hinst = GetModuleHandleW(null());
+        if hinst.is_null() {
+            return;
+        }
+        let big_w = GetSystemMetrics(SM_CXICON).max(32);
+        let big_h = GetSystemMetrics(SM_CYICON).max(32);
+        let sm_w = GetSystemMetrics(SM_CXSMICON).max(16);
+        let sm_h = GetSystemMetrics(SM_CYSMICON).max(16);
+
+        // MAKEINTRESOURCEW(1): Win32 integer resource ID 1 encoded in low 16 bits of pointer.
+        let icon_res_id = std::ptr::without_provenance::<u16>(1);
+        let hicon_big = LoadImageW(hinst, icon_res_id, IMAGE_ICON, big_w, big_h, LR_SHARED);
+        let hicon_small = LoadImageW(hinst, icon_res_id, IMAGE_ICON, sm_w, sm_h, LR_SHARED);
+
+        let mut any_applied = false;
+        if !hicon_big.is_null() {
+            SendMessageW(target, WM_SETICON, ICON_BIG, hicon_big as isize);
+            SetClassLongPtrW(target, GCLP_HICON, hicon_big as isize);
+            any_applied = true;
+        }
+        if !hicon_small.is_null() {
+            SendMessageW(target, WM_SETICON, ICON_SMALL, hicon_small as isize);
+            SetClassLongPtrW(target, GCLP_HICONSM, hicon_small as isize);
+            any_applied = true;
+        }
+        if any_applied {
+            applied.lock().unwrap().push(hwnd_key);
+        }
+    }
+}
+
 /// Applies theme-synchronized Windows 11 DWM titlebar caption, text, and border colors
 /// alongside dark/light immersive mode. Gracefully no-ops on Windows 10 for unsupported attributes.
 pub fn apply_window_chrome(
@@ -306,6 +384,7 @@ fn apply_window_chrome_impl(
         if target.is_null() {
             return;
         }
+        apply_window_icons(target);
         let use_dark: i32 = i32::from(dark);
         let hr = DwmSetWindowAttribute(
             target,

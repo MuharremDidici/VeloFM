@@ -10,7 +10,9 @@ use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
-use windows_sys::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
+use windows_sys::Win32::UI::Shell::{
+    SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNE_UPDATEITEM, SHCNF_FLUSH, SHCNF_IDLIST, SHCNF_PATHW,
+};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -207,6 +209,43 @@ fn notify_shell_assoc_changed() {
     }
 }
 
+fn notify_shell_item_updated(path: &Path) {
+    let path_w = to_wide_null(&path.display().to_string());
+    // SAFETY: Valid null-terminated UTF-16 path passed with SHCNF_PATHW | SHCNF_FLUSH.
+    unsafe {
+        SHChangeNotify(
+            SHCNE_UPDATEITEM as i32,
+            SHCNF_PATHW | SHCNF_FLUSH,
+            path_w.as_ptr().cast(),
+            null(),
+        );
+    }
+}
+
+/// Companion `.ico` path stored alongside the installed `velofm.exe`.
+pub fn installed_icon_path_for(exe_path: &Path) -> PathBuf {
+    exe_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("velofm.ico")
+}
+
+/// Writes the embedded `velofm.ico` file alongside `exe_path` so Start Menu / Explorer bypass stale EXE icon caches.
+pub fn write_brand_icon_beside(exe_path: &Path) -> Option<PathBuf> {
+    let ico_path = installed_icon_path_for(exe_path);
+    if let Some(parent) = ico_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if fs::write(&ico_path, crate::ui::widgets::VELOFM_BRAND_ICON_ICO).is_ok() {
+        notify_shell_item_updated(&ico_path);
+        Some(ico_path)
+    } else if ico_path.exists() {
+        Some(ico_path)
+    } else {
+        None
+    }
+}
+
 /// Default per-user installation directory (`%LOCALAPPDATA%\VeloFM`).
 pub fn default_install_dir() -> PathBuf {
     dirs::data_local_dir()
@@ -295,6 +334,8 @@ pub fn install_binary_from_to(source_exe: &Path, dest_dir: &Path) -> Result<Path
         _ => false,
     };
     if same_file {
+        let _ = write_brand_icon_beside(&dest);
+        notify_shell_item_updated(&dest);
         heal_crushed_eframe_window_state();
         return Ok(dest);
     }
@@ -315,6 +356,8 @@ pub fn install_binary_from_to(source_exe: &Path, dest_dir: &Path) -> Result<Path
     }
     fs::rename(&tmp, &dest)
         .map_err(|e| format!("Failed to move binary into {}: {e}", dest.display()))?;
+    let _ = write_brand_icon_beside(&dest);
+    notify_shell_item_updated(&dest);
     heal_crushed_eframe_window_state();
     Ok(dest)
 }
@@ -332,8 +375,12 @@ pub fn create_shortcut_at(lnk: &Path, exe_path: &Path) -> Result<PathBuf, String
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create shortcut folder {}: {e}", parent.display()))?;
     }
+    let ico_path = write_brand_icon_beside(exe_path)
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| exe_path.to_path_buf());
     let lnk_esc = lnk.display().to_string().replace('\'', "''");
     let exe_esc = exe_path.display().to_string().replace('\'', "''");
+    let ico_esc = ico_path.display().to_string().replace('\'', "''");
     let work_esc = exe_path
         .parent()
         .unwrap_or_else(|| Path::new("C:\\"))
@@ -346,8 +393,8 @@ pub fn create_shortcut_at(lnk: &Path, exe_path: &Path) -> Result<PathBuf, String
          $sc = $ws.CreateShortcut('{lnk_esc}'); \
          $sc.TargetPath = '{exe_esc}'; \
          $sc.WorkingDirectory = '{work_esc}'; \
-         $sc.IconLocation = '{exe_esc},0'; \
-         $sc.Description = 'VeloFM - Ultra-Fast Rust File Explorer'; \
+         $sc.IconLocation = '{ico_esc},0'; \
+         $sc.Description = 'VeloFM - Ultra-Fast Native Windows File Explorer'; \
          $sc.Save()"
     );
 
@@ -361,6 +408,8 @@ pub fn create_shortcut_at(lnk: &Path, exe_path: &Path) -> Result<PathBuf, String
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!("Shortcut creation failed: {}", stderr.trim()));
     }
+    notify_shell_item_updated(lnk);
+    notify_shell_assoc_changed();
     Ok(lnk.to_path_buf())
 }
 
@@ -396,7 +445,10 @@ pub fn register_windows_uninstall_entry(exe_path: &Path, version: &str) -> Resul
         .map(|p| p.display().to_string())
         .unwrap_or_default();
     let exe_str = exe_path.display().to_string();
-    let icon_val = format!("{exe_str},0");
+    let icon_val = write_brand_icon_beside(exe_path)
+        .filter(|p| p.exists())
+        .map(|p| format!("{},0", p.display()))
+        .unwrap_or_else(|| format!("{exe_str},0"));
     let uninstall_cmd = format!("\"{exe_str}\" --uninstall-app");
     let modify_cmd = format!("\"{exe_str}\" --setup");
     let size_kb = fs::metadata(exe_path)
@@ -501,7 +553,10 @@ pub fn install_context_menu(exe_path: &Path) -> Result<(), String> {
 /// Safe to invoke from background worker threads.
 pub fn install_context_menu_for_lang(exe_path: &Path, lang: Language) -> Result<(), String> {
     let label = context_menu_label(lang);
-    let icon_val = format!("{},0", exe_path.display());
+    let icon_val = write_brand_icon_beside(exe_path)
+        .filter(|p| p.exists())
+        .map(|p| format!("{},0", p.display()))
+        .unwrap_or_else(|| format!("{},0", exe_path.display()));
     for (base, placeholder) in [
         (CTX_DIR_SUBKEY, "%1"),
         (CTX_BG_SUBKEY, "%V"),
@@ -779,6 +834,7 @@ pub fn execute_uninstall(
         },
     );
     let target_exe = install_dir.join("velofm.exe");
+    let target_ico = install_dir.join("velofm.ico");
     let running_from_target = std::env::current_exe()
         .ok()
         .and_then(|c| fs::canonicalize(c).ok())
@@ -787,15 +843,22 @@ pub fn execute_uninstall(
 
     if running_from_target {
         let exe_str = target_exe.display().to_string().replace('"', "");
+        let ico_str = target_ico.display().to_string().replace('"', "");
         let dir_str = install_dir.display().to_string().replace('"', "");
-        let cmd_line =
-            format!("ping 127.0.0.1 -n 3 >NUL & del /F /Q \"{exe_str}\" & rmdir \"{dir_str}\"");
+        let cmd_line = format!(
+            "ping 127.0.0.1 -n 3 >NUL & del /F /Q \"{exe_str}\" & del /F /Q \"{ico_str}\" & rmdir \"{dir_str}\""
+        );
         let _ = Command::new("cmd.exe")
             .args(["/C", &cmd_line])
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
-    } else if target_exe.exists() {
-        let _ = fs::remove_file(&target_exe);
+    } else {
+        if target_exe.exists() {
+            let _ = fs::remove_file(&target_exe);
+        }
+        if target_ico.exists() {
+            let _ = fs::remove_file(&target_ico);
+        }
         let _ = fs::remove_dir(install_dir);
     }
 

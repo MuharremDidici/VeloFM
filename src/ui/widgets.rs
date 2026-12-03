@@ -649,6 +649,9 @@ pub fn attribute_toggle_card(
 /// Embedded 256x256 PNG bytes of the VeloFM application icon.
 pub const VELOFM_BRAND_ICON_PNG: &[u8] = include_bytes!("../../assets/velofm_icon_256.png");
 
+/// Embedded multi-resolution Windows `.ico` bytes (32bpp DIBs 16..128 + 256px PNG).
+pub const VELOFM_BRAND_ICON_ICO: &[u8] = include_bytes!("../../assets/velofm.ico");
+
 /// Loads and caches the crisp 256x256 VeloFM brand icon as an `egui::TextureHandle`.
 pub fn brand_icon_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     let cache_id = egui::Id::new("velofm_brand_icon_texture_v1");
@@ -677,11 +680,30 @@ mod tests {
 
     #[test]
     fn brand_icon_assets_are_valid_multi_res_ico_and_transparent_png() {
-        let ico_bytes = include_bytes!("../../assets/velofm.ico");
+        let ico_bytes = VELOFM_BRAND_ICON_ICO;
         assert!(ico_bytes.len() > 1024);
         assert_eq!(&ico_bytes[0..4], &[0x00, 0x00, 0x01, 0x00]);
-        let frame_count = u16::from_le_bytes([ico_bytes[4], ico_bytes[5]]);
+        let frame_count = u16::from_le_bytes([ico_bytes[4], ico_bytes[5]]) as usize;
         assert!(frame_count >= 6, "expected >= 6 ICO frames, got {frame_count}");
+
+        for i in 0..frame_count {
+            let entry_off = 6 + i * 16;
+            let w_raw = ico_bytes[entry_off];
+            let planes = u16::from_le_bytes([ico_bytes[entry_off + 4], ico_bytes[entry_off + 5]]);
+            let bpp = u16::from_le_bytes([ico_bytes[entry_off + 6], ico_bytes[entry_off + 7]]);
+            let size = u32::from_le_bytes(ico_bytes[entry_off + 8..entry_off + 12].try_into().unwrap()) as usize;
+            let offset = u32::from_le_bytes(ico_bytes[entry_off + 12..entry_off + 16].try_into().unwrap()) as usize;
+            assert_eq!(planes, 1, "ICO entry {i} must declare 1 color plane");
+            assert_eq!(bpp, 32, "ICO entry {i} must declare 32bpp");
+            assert!(offset + size <= ico_bytes.len());
+            if w_raw == 0 {
+                // 256x256 frame is PNG-encoded
+                assert_eq!(&ico_bytes[offset..offset + 4], b"\x89PNG");
+            } else {
+                // <256x256 frames are standard uncompressed BITMAPINFOHEADER DIBs
+                assert_eq!(&ico_bytes[offset..offset + 4], &40u32.to_le_bytes());
+            }
+        }
 
         let img = image::load_from_memory(VELOFM_BRAND_ICON_PNG).expect("valid 256px icon PNG");
         let rgba = img.to_rgba8();
