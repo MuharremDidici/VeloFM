@@ -3,15 +3,318 @@ pub mod operations;
 pub mod scanner;
 pub mod watcher;
 
-use crate::model::{ConflictAction, TransferConflict, WorkerEvent, WorkerRequest};
+use crate::model::{
+    tr, BatchRenamePreview, ConflictAction, Language, TransferConflict, TransferKind, UndoAction,
+    WorkerEvent, WorkerRequest,
+};
 use crate::platform::windows_api;
 use crate::tools::{archive, batch_rename, dir_diff, disk_usage, duplicates, preview, search};
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
+
+static IO_POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+static WORKER_LANG: AtomicU8 = AtomicU8::new(0); // 0 = En, 1 = Tr
+static WATCHER_ENABLED: AtomicBool = AtomicBool::new(true);
+static WATCHER_DEBOUNCE_MS: AtomicU64 = AtomicU64::new(120);
+static SHOW_SYSTEM_FILES: AtomicBool = AtomicBool::new(false);
+
+fn io_pool() -> &'static rayon::ThreadPool {
+    IO_POOL.get_or_init(|| {
+        let threads = thread::available_parallelism()
+            .map(|n| n.get().clamp(4, 8))
+            .unwrap_or(4);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|idx| format!("velofm-io-{idx}"))
+            .build()
+            .expect("failed to build VeloFM I/O thread pool")
+    })
+}
+
+/// Runs a short-lived I/O, scan, preview, or shell task on the bounded VeloFM I/O pool
+/// instead of spawning an unbounded OS thread.
+pub fn spawn_io<F: FnOnce() + Send + 'static>(task: F) {
+    io_pool().spawn(task);
+}
+
+/// Sets the active language used for worker status and error messages.
+pub fn set_worker_language(lang: Language) {
+    let code = match lang {
+        Language::En => 0,
+        Language::Tr => 1,
+    };
+    WORKER_LANG.store(code, Ordering::Relaxed);
+}
+
+/// Returns the active language used for worker messages.
+pub fn worker_language() -> Language {
+    match WORKER_LANG.load(Ordering::Relaxed) {
+        1 => Language::Tr,
+        _ => Language::En,
+    }
+}
+
+/// Enables or disables background Git status inspection.
+pub fn set_git_status_enabled(enabled: bool) {
+    git_status::set_git_status_enabled(enabled);
+}
+
+/// Enables or disables directory watcher auto-refresh.
+pub fn set_watcher_enabled(enabled: bool) {
+    WATCHER_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// Sets directory watcher debounce interval in milliseconds.
+pub fn set_watcher_debounce_ms(ms: u64) {
+    WATCHER_DEBOUNCE_MS.store(ms.clamp(30, 5000), Ordering::Relaxed);
+}
+
+/// Controls whether Windows `SYSTEM` files are included when `show_hidden` is enabled/disabled.
+pub fn set_show_system_files(show_system: bool) {
+    SHOW_SYSTEM_FILES.store(show_system, Ordering::Relaxed);
+}
+
+/// Structured filesystem error with localized rendering (`en` / `tr`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FsError {
+    AccessDenied(String),
+    NotFound(String),
+    ZipSlip(String),
+    Cancelled,
+    Other(String),
+}
+
+impl FsError {
+    pub fn classify(raw: &str) -> Self {
+        let lower = raw.to_ascii_lowercase();
+        if lower.contains("zip-slip") || lower.contains("escaped destination") {
+            Self::ZipSlip(raw.to_string())
+        } else if lower.contains("cancelled") || lower.contains("canceled") {
+            Self::Cancelled
+        } else if lower.contains("access is denied")
+            || lower.contains("permission denied")
+            || lower.contains("os error 5")
+        {
+            Self::AccessDenied(raw.to_string())
+        } else if lower.contains("cannot find the path")
+            || lower.contains("cannot find the file")
+            || lower.contains("does not exist")
+            || lower.contains("not found")
+            || lower.contains("os error 2")
+            || lower.contains("os error 3")
+        {
+            Self::NotFound(raw.to_string())
+        } else {
+            Self::Other(raw.to_string())
+        }
+    }
+
+    pub fn to_localized(&self, lang: Language) -> String {
+        match self {
+            Self::AccessDenied(detail) => format!("{}: {detail}", tr(lang, "err.access_denied")),
+            Self::NotFound(detail) => format!("{}: {detail}", tr(lang, "err.not_found")),
+            Self::ZipSlip(detail) => format!("{}: {detail}", tr(lang, "err.zip_slip")),
+            Self::Cancelled => match lang {
+                Language::En => "Operation cancelled".to_string(),
+                Language::Tr => "İşlem iptal edildi".to_string(),
+            },
+            Self::Other(detail) => detail.clone(),
+        }
+    }
+}
+
+fn localize_error(raw: String) -> String {
+    FsError::classify(&raw).to_localized(worker_language())
+}
+
+fn msg_created_folder(path: &Path) -> String {
+    match worker_language() {
+        Language::En => format!("Created folder {}", path.display()),
+        Language::Tr => format!("Klasör oluşturuldu: {}", path.display()),
+    }
+}
+
+fn msg_created_file(path: &Path) -> String {
+    match worker_language() {
+        Language::En => format!("Created file {}", path.display()),
+        Language::Tr => format!("Dosya oluşturuldu: {}", path.display()),
+    }
+}
+
+fn msg_renamed(path: &Path) -> String {
+    match worker_language() {
+        Language::En => format!("Renamed to {}", path.display()),
+        Language::Tr => format!("Yeniden adlandırıldı: {}", path.display()),
+    }
+}
+
+fn msg_batch_rename() -> String {
+    match worker_language() {
+        Language::En => "Batch rename completed".to_string(),
+        Language::Tr => "Toplu yeniden adlandırma tamamlandı".to_string(),
+    }
+}
+
+fn msg_deleted(count: usize) -> String {
+    match worker_language() {
+        Language::En => format!("Deleted {count} item(s)"),
+        Language::Tr => format!("{count} öğe silindi"),
+    }
+}
+
+fn msg_undone() -> String {
+    match worker_language() {
+        Language::En => "Undid last operation".to_string(),
+        Language::Tr => "Son işlem geri alındı".to_string(),
+    }
+}
+
+fn msg_redone() -> String {
+    match worker_language() {
+        Language::En => "Redid operation".to_string(),
+        Language::Tr => "İşlem yinelendi".to_string(),
+    }
+}
+
+fn msg_extracted(count: usize, dest: &Path) -> String {
+    match worker_language() {
+        Language::En => format!("Extracted {count} entries to {}", dest.display()),
+        Language::Tr => format!("{count} öğe şuraya çıkarıldı: {}", dest.display()),
+    }
+}
+
+fn msg_created_zip(dest: &Path, count: usize) -> String {
+    match worker_language() {
+        Language::En => format!("Created {} ({count} entries)", dest.display()),
+        Language::Tr => format!("{} oluşturuldu ({count} öğe)", dest.display()),
+    }
+}
+
+fn msg_attrs_updated(path: &Path) -> String {
+    match worker_language() {
+        Language::En => format!("Updated attributes for {}", path.display()),
+        Language::Tr => format!("Öznitelikler güncellendi: {}", path.display()),
+    }
+}
+
+fn msg_restored_recycle(count: usize) -> String {
+    match worker_language() {
+        Language::En => format!("Restored {count} item(s) from Recycle Bin"),
+        Language::Tr => format!("Geri Dönüşüm Kutusundan {count} öğe geri yüklendi"),
+    }
+}
+
+/// Loads child directory paths for the sidebar tree off the UI thread via the bounded I/O pool.
+pub fn load_tree_children_async(
+    path: PathBuf,
+    show_hidden: bool,
+    show_system: bool,
+    tx: Sender<(PathBuf, Vec<PathBuf>)>,
+    ctx: egui::Context,
+) {
+    spawn_io(move || {
+        let cancel = AtomicBool::new(false);
+        let dirs = scanner::scan_subdirs_only(&path, show_hidden, show_system, &cancel)
+            .unwrap_or_default();
+        let _ = tx.send((path, dirs));
+        ctx.request_repaint();
+    });
+}
+
+/// Computes total byte size for a single directory tree without following symlinks.
+pub fn compute_single_folder_size(dir: &Path, cancel: &AtomicBool) -> u64 {
+    let mut total = 0u64;
+    for entry in walkdir::WalkDir::new(dir)
+        .follow_links(false)
+        .into_iter()
+        .flatten()
+    {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if entry.file_type().is_file() {
+            if let Ok(meta) = entry.metadata() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+/// Runs external filesystem `.exists()` collision checks for batch rename previews off the UI thread.
+pub fn check_batch_rename_external_collisions_async(
+    mut previews: Vec<BatchRenamePreview>,
+    on_done: impl FnOnce(Vec<BatchRenamePreview>) + Send + 'static,
+) {
+    spawn_io(move || {
+        batch_rename::check_external_collisions(&mut previews);
+        on_done(previews);
+    });
+}
+
+fn suppress_watcher_dirs<'a>(
+    watcher: &Arc<Mutex<Option<watcher::DirectoryWatcher>>>,
+    dirs: impl IntoIterator<Item = &'a Path>,
+) {
+    let guard = watcher.lock().unwrap();
+    if let Some(w) = guard.as_ref() {
+        for dir in dirs {
+            w.suppress_dir(dir);
+        }
+    }
+}
+
+fn suppress_undo_parents(
+    watcher: &Arc<Mutex<Option<watcher::DirectoryWatcher>>>,
+    action: &UndoAction,
+) {
+    let mut parents: HashSet<PathBuf> = HashSet::new();
+    match action {
+        UndoAction::Rename { from, to } => {
+            if let Some(p) = from.parent() {
+                parents.insert(p.to_path_buf());
+            }
+            if let Some(p) = to.parent() {
+                parents.insert(p.to_path_buf());
+            }
+        }
+        UndoAction::BatchRename { pairs } | UndoAction::Move { pairs } => {
+            for (a, b) in pairs {
+                if let Some(p) = a.parent() {
+                    parents.insert(p.to_path_buf());
+                }
+                if let Some(p) = b.parent() {
+                    parents.insert(p.to_path_buf());
+                }
+            }
+        }
+        UndoAction::CreateFolder { path } | UndoAction::CreateFile { path } => {
+            if let Some(p) = path.parent() {
+                parents.insert(p.to_path_buf());
+            }
+        }
+        UndoAction::Copy { created_paths } => {
+            for path in created_paths {
+                if let Some(p) = path.parent() {
+                    parents.insert(p.to_path_buf());
+                }
+            }
+        }
+        UndoAction::Trashed { items } => {
+            for item in items {
+                if let Some(p) = item.original_path.parent() {
+                    parents.insert(p.to_path_buf());
+                }
+            }
+        }
+    }
+    suppress_watcher_dirs(watcher, parents.iter().map(PathBuf::as_path));
+}
 
 /// Bidirectional channel handle connecting the UI thread to background workers.
 pub struct WorkerHandle {
@@ -40,7 +343,14 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
     thread::Builder::new()
         .name("velofm-worker-coordinator".to_string())
         .spawn(move || {
-            let mut watcher = watcher::DirectoryWatcher::new(ev_tx.clone(), ctx.clone()).ok();
+            let watcher = Arc::new(Mutex::new(
+                watcher::DirectoryWatcher::with_debounce_ms(
+                    ev_tx.clone(),
+                    ctx.clone(),
+                    WATCHER_DEBOUNCE_MS.load(Ordering::Relaxed),
+                )
+                .ok(),
+            ));
             let mut pane_scan_cancels: HashMap<usize, Arc<AtomicBool>> = HashMap::new();
             let mut pane_size_cancels: HashMap<usize, Arc<AtomicBool>> = HashMap::new();
             let latest_preview_id = Arc::new(AtomicU64::new(0));
@@ -69,12 +379,30 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                         let tx = ev_tx.clone();
                         let ctx_c = ctx.clone();
 
-                        if let Some(w) = watcher.as_mut() {
-                            let _ = w.watch(pane_id, &path);
+                        {
+                            let mut w_guard = watcher.lock().unwrap();
+                            if let Some(w) = w_guard.as_mut() {
+                                if WATCHER_ENABLED.load(Ordering::Relaxed) {
+                                    w.set_debounce_ms(WATCHER_DEBOUNCE_MS.load(Ordering::Relaxed));
+                                    let _ = w.watch(pane_id, &path);
+                                } else {
+                                    w.unwatch_pane(pane_id);
+                                }
+                            }
                         }
 
-                        thread::spawn(move || {
-                            match scanner::scan_directory(&path, show_hidden, &cancel) {
+                        let show_system = SHOW_SYSTEM_FILES.load(Ordering::Relaxed) || show_hidden;
+                        spawn_io(move || {
+                            let opts = scanner::ScanOptions {
+                                show_hidden,
+                                show_system,
+                                sort: Some((
+                                    crate::model::SortColumn::Name,
+                                    crate::model::SortDirection::Ascending,
+                                    true,
+                                )),
+                            };
+                            match scanner::scan_directory_with_options(&path, opts, &cancel) {
                                 Ok(entries) => {
                                     if cancel.load(Ordering::Relaxed) {
                                         return;
@@ -116,7 +444,7 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                                             &ctx_c,
                                             WorkerEvent::Error {
                                                 context: "ScanDir".to_string(),
-                                                message: msg,
+                                                message: localize_error(msg),
                                             },
                                         );
                                     }
@@ -125,23 +453,29 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                         });
                     }
                     WorkerRequest::WatchDir { pane_id, path } => {
-                        if let Some(w) = watcher.as_mut() {
-                            if let Err(msg) = w.watch(pane_id, &path) {
-                                emit(
-                                    &ev_tx,
-                                    &ctx,
-                                    WorkerEvent::Error {
-                                        context: "WatchDir".to_string(),
-                                        message: msg,
-                                    },
-                                );
+                        let mut w_guard = watcher.lock().unwrap();
+                        if let Some(w) = w_guard.as_mut() {
+                            if !WATCHER_ENABLED.load(Ordering::Relaxed) {
+                                w.unwatch_pane(pane_id);
+                            } else {
+                                w.set_debounce_ms(WATCHER_DEBOUNCE_MS.load(Ordering::Relaxed));
+                                if let Err(msg) = w.watch(pane_id, &path) {
+                                    emit(
+                                        &ev_tx,
+                                        &ctx,
+                                        WorkerEvent::Error {
+                                            context: "WatchDir".to_string(),
+                                            message: localize_error(msg),
+                                        },
+                                    );
+                                }
                             }
                         }
                     }
                     WorkerRequest::RefreshDrives => {
                         let tx = ev_tx.clone();
                         let ctx_c = ctx.clone();
-                        thread::spawn(move || {
+                        spawn_io(move || {
                             let drives = windows_api::enumerate_drives();
                             let known_folders = windows_api::known_folders();
                             emit(
@@ -163,7 +497,7 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                         let latest = Arc::clone(&latest_preview_id);
                         let tx = ev_tx.clone();
                         let ctx_c = ctx.clone();
-                        thread::spawn(move || {
+                        spawn_io(move || {
                             if latest.load(Ordering::Relaxed) != request_id {
                                 return;
                             }
@@ -188,80 +522,97 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                         let controls_ref = Arc::clone(&transfer_controls);
                         let waiters_ref = Arc::clone(&conflict_waiters);
                         let conflict_seq = Arc::clone(&next_conflict_id);
+                        let watcher_ref = Arc::clone(&watcher);
                         let tx = ev_tx.clone();
                         let ctx_c = ctx.clone();
 
-                        thread::spawn(move || {
-                            let mut apply_all: Option<ConflictAction> = None;
-                            let res = operations::execute_transfer(
-                                &mut job,
-                                &cancel,
-                                &paused,
-                                &tx,
-                                &ctx_c,
-                                |src, dest| {
-                                    if let Some(cached) = apply_all {
-                                        return cached;
-                                    }
-                                    let conflict_id = conflict_seq.fetch_add(1, Ordering::Relaxed);
-                                    let (resp_tx, resp_rx) = bounded::<(ConflictAction, bool)>(1);
-                                    waiters_ref.lock().unwrap().insert(conflict_id, resp_tx);
+                        let _ = thread::Builder::new()
+                            .name(format!("velofm-transfer-{job_id}"))
+                            .spawn(move || {
+                                let mut apply_all: Option<ConflictAction> = None;
+                                let affected_dest = job.destination.clone();
+                                let affected_sources = job.sources.clone();
+                                let kind = job.kind;
+                                let res = operations::execute_transfer(
+                                    &mut job,
+                                    &cancel,
+                                    &paused,
+                                    &tx,
+                                    &ctx_c,
+                                    |src, dest| {
+                                        if let Some(cached) = apply_all {
+                                            return cached;
+                                        }
+                                        let conflict_id = conflict_seq.fetch_add(1, Ordering::Relaxed);
+                                        let (resp_tx, resp_rx) = bounded::<(ConflictAction, bool)>(1);
+                                        waiters_ref.lock().unwrap().insert(conflict_id, resp_tx);
 
-                                    let src_meta = fs::metadata(src).ok();
-                                    let dst_meta = fs::metadata(dest).ok();
-                                    let conflict = TransferConflict {
-                                        conflict_id,
-                                        job_id,
-                                        source_path: src.to_path_buf(),
-                                        dest_path: dest.to_path_buf(),
-                                        source_size: src_meta.as_ref().map_or(0, |m| m.len()),
-                                        dest_size: dst_meta.as_ref().map_or(0, |m| m.len()),
-                                        source_modified: src_meta
-                                            .and_then(|m| m.modified().ok())
-                                            .map(Into::into),
-                                        dest_modified: dst_meta
-                                            .and_then(|m| m.modified().ok())
-                                            .map(Into::into),
-                                    };
-                                    emit(&tx, &ctx_c, WorkerEvent::TransferConflict { conflict });
-
-                                    let (chosen, apply_flag) = resp_rx
-                                        .recv()
-                                        .unwrap_or((ConflictAction::Cancel, false));
-                                    waiters_ref.lock().unwrap().remove(&conflict_id);
-                                    if apply_flag {
-                                        apply_all = Some(chosen);
-                                    }
-                                    chosen
-                                },
-                            );
-
-                            controls_ref.lock().unwrap().remove(&job_id);
-                            match res {
-                                Ok(undo_action) => {
-                                    emit(
-                                        &tx,
-                                        &ctx_c,
-                                        WorkerEvent::TransferFinished {
+                                        let src_meta = fs::metadata(src).ok();
+                                        let dst_meta = fs::metadata(dest).ok();
+                                        let conflict = TransferConflict {
+                                            conflict_id,
                                             job_id,
-                                            undo_action,
-                                            error: None,
-                                        },
-                                    );
+                                            source_path: src.to_path_buf(),
+                                            dest_path: dest.to_path_buf(),
+                                            source_size: src_meta.as_ref().map_or(0, |m| m.len()),
+                                            dest_size: dst_meta.as_ref().map_or(0, |m| m.len()),
+                                            source_modified: src_meta
+                                                .and_then(|m| m.modified().ok())
+                                                .map(Into::into),
+                                            dest_modified: dst_meta
+                                                .and_then(|m| m.modified().ok())
+                                                .map(Into::into),
+                                        };
+                                        emit(&tx, &ctx_c, WorkerEvent::TransferConflict { conflict });
+
+                                        let (chosen, apply_flag) = resp_rx
+                                            .recv()
+                                            .unwrap_or((ConflictAction::Cancel, false));
+                                        waiters_ref.lock().unwrap().remove(&conflict_id);
+                                        if apply_flag {
+                                            apply_all = Some(chosen);
+                                        }
+                                        chosen
+                                    },
+                                );
+
+                                controls_ref.lock().unwrap().remove(&job_id);
+                                let mut dirs: Vec<&Path> = vec![affected_dest.as_path()];
+                                if matches!(kind, TransferKind::Move | TransferKind::Delete) {
+                                    for src in &affected_sources {
+                                        if let Some(parent) = src.parent() {
+                                            dirs.push(parent);
+                                        }
+                                    }
                                 }
-                                Err(err) => {
-                                    emit(
-                                        &tx,
-                                        &ctx_c,
-                                        WorkerEvent::TransferFinished {
-                                            job_id,
-                                            undo_action: None,
-                                            error: Some(err),
-                                        },
-                                    );
+                                suppress_watcher_dirs(&watcher_ref, dirs);
+                                git_status::invalidate_git_cache(None);
+
+                                match res {
+                                    Ok(undo_action) => {
+                                        emit(
+                                            &tx,
+                                            &ctx_c,
+                                            WorkerEvent::TransferFinished {
+                                                job_id,
+                                                undo_action,
+                                                error: None,
+                                            },
+                                        );
+                                    }
+                                    Err(err) => {
+                                        emit(
+                                            &tx,
+                                            &ctx_c,
+                                            WorkerEvent::TransferFinished {
+                                                job_id,
+                                                undo_action: None,
+                                                error: Some(localize_error(err)),
+                                            },
+                                        );
+                                    }
                                 }
-                            }
-                        });
+                            });
                     }
                     WorkerRequest::PauseTransfer { job_id } => {
                         if let Some(ctrl) = transfer_controls.lock().unwrap().get(&job_id) {
@@ -303,22 +654,26 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                     } => {
                         let tx = ev_tx.clone();
                         let ctx_c = ctx.clone();
-                        thread::spawn(move || match operations::create_folder(&parent, &name) {
-                            Ok((created, undo)) => emit(
-                                &tx,
-                                &ctx_c,
-                                WorkerEvent::OperationComplete {
-                                    pane_id,
-                                    message: format!("Created folder {}", created.display()),
-                                    undo_action: Some(undo),
-                                },
-                            ),
+                        let watcher_ref = Arc::clone(&watcher);
+                        spawn_io(move || match operations::create_folder(&parent, &name) {
+                            Ok((created, undo)) => {
+                                suppress_watcher_dirs(&watcher_ref, [parent.as_path()]);
+                                emit(
+                                    &tx,
+                                    &ctx_c,
+                                    WorkerEvent::OperationComplete {
+                                        pane_id,
+                                        message: msg_created_folder(&created),
+                                        undo_action: Some(undo),
+                                    },
+                                );
+                            }
                             Err(message) => emit(
                                 &tx,
                                 &ctx_c,
                                 WorkerEvent::Error {
                                     context: "CreateFolder".to_string(),
-                                    message,
+                                    message: localize_error(message),
                                 },
                             ),
                         });
@@ -330,22 +685,26 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                     } => {
                         let tx = ev_tx.clone();
                         let ctx_c = ctx.clone();
-                        thread::spawn(move || match operations::create_file(&parent, &name) {
-                            Ok((created, undo)) => emit(
-                                &tx,
-                                &ctx_c,
-                                WorkerEvent::OperationComplete {
-                                    pane_id,
-                                    message: format!("Created file {}", created.display()),
-                                    undo_action: Some(undo),
-                                },
-                            ),
+                        let watcher_ref = Arc::clone(&watcher);
+                        spawn_io(move || match operations::create_file(&parent, &name) {
+                            Ok((created, undo)) => {
+                                suppress_watcher_dirs(&watcher_ref, [parent.as_path()]);
+                                emit(
+                                    &tx,
+                                    &ctx_c,
+                                    WorkerEvent::OperationComplete {
+                                        pane_id,
+                                        message: msg_created_file(&created),
+                                        undo_action: Some(undo),
+                                    },
+                                );
+                            }
                             Err(message) => emit(
                                 &tx,
                                 &ctx_c,
                                 WorkerEvent::Error {
                                     context: "CreateFile".to_string(),
-                                    message,
+                                    message: localize_error(message),
                                 },
                             ),
                         });
@@ -357,22 +716,29 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                     } => {
                         let tx = ev_tx.clone();
                         let ctx_c = ctx.clone();
-                        thread::spawn(move || match operations::rename_item(&from, &new_name) {
-                            Ok((to, undo)) => emit(
-                                &tx,
-                                &ctx_c,
-                                WorkerEvent::OperationComplete {
-                                    pane_id,
-                                    message: format!("Renamed to {}", to.display()),
-                                    undo_action: Some(undo),
-                                },
-                            ),
+                        let watcher_ref = Arc::clone(&watcher);
+                        spawn_io(move || match operations::rename_item(&from, &new_name) {
+                            Ok((to, undo)) => {
+                                if let Some(parent) = from.parent() {
+                                    suppress_watcher_dirs(&watcher_ref, [parent]);
+                                }
+                                git_status::invalidate_git_cache(from.parent());
+                                emit(
+                                    &tx,
+                                    &ctx_c,
+                                    WorkerEvent::OperationComplete {
+                                        pane_id,
+                                        message: msg_renamed(&to),
+                                        undo_action: Some(undo),
+                                    },
+                                );
+                            }
                             Err(message) => emit(
                                 &tx,
                                 &ctx_c,
                                 WorkerEvent::Error {
                                     context: "RenameItem".to_string(),
-                                    message,
+                                    message: localize_error(message),
                                 },
                             ),
                         });
@@ -380,22 +746,27 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                     WorkerRequest::ApplyBatchRename { pane_id, previews } => {
                         let tx = ev_tx.clone();
                         let ctx_c = ctx.clone();
-                        thread::spawn(move || match batch_rename::apply_batch_rename(&previews) {
-                            Ok(undo) => emit(
-                                &tx,
-                                &ctx_c,
-                                WorkerEvent::OperationComplete {
-                                    pane_id,
-                                    message: "Batch rename completed".to_string(),
-                                    undo_action: Some(undo),
-                                },
-                            ),
+                        let watcher_ref = Arc::clone(&watcher);
+                        spawn_io(move || match batch_rename::apply_batch_rename(&previews) {
+                            Ok(undo) => {
+                                suppress_undo_parents(&watcher_ref, &undo);
+                                git_status::invalidate_git_cache(None);
+                                emit(
+                                    &tx,
+                                    &ctx_c,
+                                    WorkerEvent::OperationComplete {
+                                        pane_id,
+                                        message: msg_batch_rename(),
+                                        undo_action: Some(undo),
+                                    },
+                                );
+                            }
                             Err(message) => emit(
                                 &tx,
                                 &ctx_c,
                                 WorkerEvent::Error {
                                     context: "BatchRename".to_string(),
-                                    message,
+                                    message: localize_error(message),
                                 },
                             ),
                         });
@@ -407,23 +778,35 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                     } => {
                         let tx = ev_tx.clone();
                         let ctx_c = ctx.clone();
-                        thread::spawn(move || {
+                        let watcher_ref = Arc::clone(&watcher);
+                        spawn_io(move || {
                             match operations::delete_items(&paths, permanent) {
-                                Ok(undo) => emit(
-                                    &tx,
-                                    &ctx_c,
-                                    WorkerEvent::OperationComplete {
-                                        pane_id,
-                                        message: format!("Deleted {} item(s)", paths.len()),
-                                        undo_action: undo,
-                                    },
-                                ),
+                                Ok(undo) => {
+                                    let parents: HashSet<PathBuf> = paths
+                                        .iter()
+                                        .filter_map(|p| p.parent().map(Path::to_path_buf))
+                                        .collect();
+                                    suppress_watcher_dirs(
+                                        &watcher_ref,
+                                        parents.iter().map(PathBuf::as_path),
+                                    );
+                                    git_status::invalidate_git_cache(None);
+                                    emit(
+                                        &tx,
+                                        &ctx_c,
+                                        WorkerEvent::OperationComplete {
+                                            pane_id,
+                                            message: msg_deleted(paths.len()),
+                                            undo_action: undo,
+                                        },
+                                    );
+                                }
                                 Err(message) => emit(
                                     &tx,
                                     &ctx_c,
                                     WorkerEvent::Error {
                                         context: "DeleteItems".to_string(),
-                                        message,
+                                        message: localize_error(message),
                                     },
                                 ),
                             }
@@ -432,22 +815,27 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                     WorkerRequest::Undo { pane_id, action } => {
                         let tx = ev_tx.clone();
                         let ctx_c = ctx.clone();
-                        thread::spawn(move || match operations::undo_action(&action) {
-                            Ok(redo) => emit(
-                                &tx,
-                                &ctx_c,
-                                WorkerEvent::UndoComplete {
-                                    pane_id,
-                                    message: "Undid last operation".to_string(),
-                                    redo_action: redo,
-                                },
-                            ),
+                        let watcher_ref = Arc::clone(&watcher);
+                        spawn_io(move || match operations::undo_action(&action) {
+                            Ok(redo) => {
+                                suppress_undo_parents(&watcher_ref, &action);
+                                git_status::invalidate_git_cache(None);
+                                emit(
+                                    &tx,
+                                    &ctx_c,
+                                    WorkerEvent::UndoComplete {
+                                        pane_id,
+                                        message: msg_undone(),
+                                        redo_action: redo,
+                                    },
+                                );
+                            }
                             Err(message) => emit(
                                 &tx,
                                 &ctx_c,
                                 WorkerEvent::Error {
                                     context: "Undo".to_string(),
-                                    message,
+                                    message: localize_error(message),
                                 },
                             ),
                         });
@@ -455,22 +843,27 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                     WorkerRequest::Redo { pane_id, action } => {
                         let tx = ev_tx.clone();
                         let ctx_c = ctx.clone();
-                        thread::spawn(move || match operations::redo_action(&action) {
-                            Ok(undo) => emit(
-                                &tx,
-                                &ctx_c,
-                                WorkerEvent::RedoComplete {
-                                    pane_id,
-                                    message: "Redid operation".to_string(),
-                                    undo_action: undo,
-                                },
-                            ),
+                        let watcher_ref = Arc::clone(&watcher);
+                        spawn_io(move || match operations::redo_action(&action) {
+                            Ok(undo) => {
+                                suppress_undo_parents(&watcher_ref, &action);
+                                git_status::invalidate_git_cache(None);
+                                emit(
+                                    &tx,
+                                    &ctx_c,
+                                    WorkerEvent::RedoComplete {
+                                        pane_id,
+                                        message: msg_redone(),
+                                        undo_action: undo,
+                                    },
+                                );
+                            }
                             Err(message) => emit(
                                 &tx,
                                 &ctx_c,
                                 WorkerEvent::Error {
                                     context: "Redo".to_string(),
-                                    message,
+                                    message: localize_error(message),
                                 },
                             ),
                         });
@@ -495,7 +888,7 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                                         &ctx_c,
                                         WorkerEvent::Error {
                                             context: "Search".to_string(),
-                                            message,
+                                            message: localize_error(message),
                                         },
                                     );
                                 }
@@ -525,7 +918,7 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                                             &ctx_c,
                                             WorkerEvent::Error {
                                                 context: "DiskUsage".to_string(),
-                                                message,
+                                                message: localize_error(message),
                                             },
                                         );
                                     }
@@ -576,7 +969,7 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                                             &ctx_c,
                                             WorkerEvent::Error {
                                                 context: "Duplicates".to_string(),
-                                                message,
+                                                message: localize_error(message),
                                             },
                                         );
                                     }
@@ -590,7 +983,7 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                     } => {
                         let tx = ev_tx.clone();
                         let ctx_c = ctx.clone();
-                        thread::spawn(move || match archive::list_zip_entries(&archive_path) {
+                        spawn_io(move || match archive::list_zip_entries(&archive_path) {
                             Ok(entries) => emit(
                                 &tx,
                                 &ctx_c,
@@ -605,7 +998,7 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                                 &ctx_c,
                                 WorkerEvent::Error {
                                     context: "ListArchive".to_string(),
-                                    message,
+                                    message: localize_error(message),
                                 },
                             ),
                         });
@@ -616,31 +1009,42 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                         dest_dir,
                         selected,
                     } => {
+                        let cancel = register_job(&job_cancels, job_id);
+                        let cancels_ref = Arc::clone(&job_cancels);
+                        let watcher_ref = Arc::clone(&watcher);
                         let tx = ev_tx.clone();
                         let ctx_c = ctx.clone();
-                        thread::spawn(move || {
-                            match archive::extract_zip(
+                        spawn_io(move || {
+                            let opts = archive::ExtractOptions {
+                                selected: selected.as_deref(),
+                                overwrite: archive::ExtractOverwritePolicy::Overwrite,
+                                cancel: Some(&cancel),
+                            };
+                            let res = archive::extract_zip_with_options(
                                 &archive_path,
                                 &dest_dir,
-                                selected.as_deref(),
-                            ) {
-                                Ok(count) => emit(
-                                    &tx,
-                                    &ctx_c,
-                                    WorkerEvent::ArchiveFinished {
-                                        job_id,
-                                        message: format!(
-                                            "Extracted {count} entries to {}",
-                                            dest_dir.display()
-                                        ),
-                                    },
-                                ),
+                                &opts,
+                                |_, _| {},
+                            );
+                            cancels_ref.lock().unwrap().remove(&job_id);
+                            match res {
+                                Ok(count) => {
+                                    suppress_watcher_dirs(&watcher_ref, [dest_dir.as_path()]);
+                                    emit(
+                                        &tx,
+                                        &ctx_c,
+                                        WorkerEvent::ArchiveFinished {
+                                            job_id,
+                                            message: msg_extracted(count, &dest_dir),
+                                        },
+                                    );
+                                }
                                 Err(message) => emit(
                                     &tx,
                                     &ctx_c,
                                     WorkerEvent::Error {
                                         context: "ExtractArchive".to_string(),
-                                        message,
+                                        message: localize_error(message),
                                     },
                                 ),
                             }
@@ -651,28 +1055,42 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                         sources,
                         dest_zip,
                     } => {
+                        let cancel = register_job(&job_cancels, job_id);
+                        let cancels_ref = Arc::clone(&job_cancels);
+                        let watcher_ref = Arc::clone(&watcher);
                         let tx = ev_tx.clone();
                         let ctx_c = ctx.clone();
-                        thread::spawn(move || match archive::create_zip(&sources, &dest_zip) {
-                            Ok(count) => emit(
-                                &tx,
-                                &ctx_c,
-                                WorkerEvent::ArchiveFinished {
-                                    job_id,
-                                    message: format!(
-                                        "Created {} ({count} entries)",
-                                        dest_zip.display()
-                                    ),
-                                },
-                            ),
-                            Err(message) => emit(
-                                &tx,
-                                &ctx_c,
-                                WorkerEvent::Error {
-                                    context: "CreateArchive".to_string(),
-                                    message,
-                                },
-                            ),
+                        spawn_io(move || {
+                            let res = archive::create_zip_with_progress(
+                                &sources,
+                                &dest_zip,
+                                Some(&cancel),
+                                |_, _| {},
+                            );
+                            cancels_ref.lock().unwrap().remove(&job_id);
+                            match res {
+                                Ok(count) => {
+                                    if let Some(parent) = dest_zip.parent() {
+                                        suppress_watcher_dirs(&watcher_ref, [parent]);
+                                    }
+                                    emit(
+                                        &tx,
+                                        &ctx_c,
+                                        WorkerEvent::ArchiveFinished {
+                                            job_id,
+                                            message: msg_created_zip(&dest_zip, count),
+                                        },
+                                    );
+                                }
+                                Err(message) => emit(
+                                    &tx,
+                                    &ctx_c,
+                                    WorkerEvent::Error {
+                                        context: "CreateArchive".to_string(),
+                                        message: localize_error(message),
+                                    },
+                                ),
+                            }
                         });
                     }
                     WorkerRequest::CompareDirs {
@@ -710,7 +1128,7 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                                             &ctx_c,
                                             WorkerEvent::Error {
                                                 context: "CompareDirs".to_string(),
-                                                message,
+                                                message: localize_error(message),
                                             },
                                         );
                                     }
@@ -732,7 +1150,7 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                                 &ctx_c,
                                 WorkerEvent::Error {
                                     context: "ComputeHashes".to_string(),
-                                    message,
+                                    message: localize_error(message),
                                 },
                             ),
                         });
@@ -744,23 +1162,29 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                     } => {
                         let tx = ev_tx.clone();
                         let ctx_c = ctx.clone();
-                        thread::spawn(move || {
+                        let watcher_ref = Arc::clone(&watcher);
+                        spawn_io(move || {
                             match windows_api::set_file_attributes(&path, attributes) {
-                                Ok(()) => emit(
-                                    &tx,
-                                    &ctx_c,
-                                    WorkerEvent::OperationComplete {
-                                        pane_id,
-                                        message: format!("Updated attributes for {}", path.display()),
-                                        undo_action: None,
-                                    },
-                                ),
+                                Ok(()) => {
+                                    if let Some(parent) = path.parent() {
+                                        suppress_watcher_dirs(&watcher_ref, [parent]);
+                                    }
+                                    emit(
+                                        &tx,
+                                        &ctx_c,
+                                        WorkerEvent::OperationComplete {
+                                            pane_id,
+                                            message: msg_attrs_updated(&path),
+                                            undo_action: None,
+                                        },
+                                    );
+                                }
                                 Err(message) => emit(
                                     &tx,
                                     &ctx_c,
                                     WorkerEvent::Error {
                                         context: "SetFileAttributes".to_string(),
-                                        message,
+                                        message: localize_error(message),
                                     },
                                 ),
                             }
@@ -801,7 +1225,7 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                                     &ctx_c,
                                     WorkerEvent::Error {
                                         context: "ComputeDirSize".to_string(),
-                                        message,
+                                        message: localize_error(message),
                                     },
                                 ),
                             }
@@ -826,21 +1250,7 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                                 if cancel.load(Ordering::Relaxed) {
                                     return;
                                 }
-                                let mut total = 0u64;
-                                for entry in walkdir::WalkDir::new(&dir)
-                                    .follow_links(false)
-                                    .into_iter()
-                                    .flatten()
-                                {
-                                    if cancel.load(Ordering::Relaxed) {
-                                        return;
-                                    }
-                                    if entry.file_type().is_file() {
-                                        if let Ok(meta) = entry.metadata() {
-                                            total = total.saturating_add(meta.len());
-                                        }
-                                    }
-                                }
+                                let total = compute_single_folder_size(&dir, &cancel);
                                 if !cancel.load(Ordering::Relaxed) {
                                     emit(
                                         &tx,
@@ -859,7 +1269,7 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                     WorkerRequest::ListRecycleBin => {
                         let tx = ev_tx.clone();
                         let ctx_c = ctx.clone();
-                        thread::spawn(move || match windows_api::list_recycle_bin() {
+                        spawn_io(move || match windows_api::list_recycle_bin() {
                             Ok(items) => {
                                 emit(&tx, &ctx_c, WorkerEvent::RecycleBinLoaded { items });
                             }
@@ -868,7 +1278,7 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                                 &ctx_c,
                                 WorkerEvent::Error {
                                     context: "ListRecycleBin".to_string(),
-                                    message,
+                                    message: localize_error(message),
                                 },
                             ),
                         });
@@ -876,14 +1286,23 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                     WorkerRequest::RestoreRecycleItems { pane_id, paths } => {
                         let tx = ev_tx.clone();
                         let ctx_c = ctx.clone();
-                        thread::spawn(move || match windows_api::restore_recycle_items(&paths) {
+                        let watcher_ref = Arc::clone(&watcher);
+                        spawn_io(move || match windows_api::restore_recycle_items(&paths) {
                             Ok(count) => {
+                                let parents: HashSet<PathBuf> = paths
+                                    .iter()
+                                    .filter_map(|p| p.parent().map(Path::to_path_buf))
+                                    .collect();
+                                suppress_watcher_dirs(
+                                    &watcher_ref,
+                                    parents.iter().map(PathBuf::as_path),
+                                );
                                 emit(
                                     &tx,
                                     &ctx_c,
                                     WorkerEvent::OperationComplete {
                                         pane_id,
-                                        message: format!("Restored {count} item(s) from Recycle Bin"),
+                                        message: msg_restored_recycle(count),
                                         undo_action: None,
                                     },
                                 );
@@ -896,7 +1315,7 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                                 &ctx_c,
                                 WorkerEvent::Error {
                                     context: "RestoreRecycleItems".to_string(),
-                                    message,
+                                    message: localize_error(message),
                                 },
                             ),
                         });
@@ -908,7 +1327,7 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                     } => {
                         let tx = ev_tx.clone();
                         let ctx_c = ctx.clone();
-                        thread::spawn(move || {
+                        spawn_io(move || {
                             let (output, is_error) =
                                 match windows_api::run_powershell_command(&cwd, &command) {
                                     Ok(out) => (out, false),

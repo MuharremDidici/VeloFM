@@ -1,35 +1,171 @@
 use crate::model::GitFileStatus;
 use std::collections::HashMap;
+use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
+const DEFAULT_GIT_CACHE_TTL: Duration = Duration::from_millis(1500);
+const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_millis(2500);
+const MAX_CACHE_ENTRIES: usize = 32;
 
-/// Inspects Git repository branch and per-entry statuses for `dir` without blocking UI.
-pub fn inspect_git_repo(dir: &Path) -> Option<(String, HashMap<PathBuf, GitFileStatus>)> {
-    if !has_git_ancestor(dir) {
-        return None;
+static GIT_STATUS_ENABLED: AtomicBool = AtomicBool::new(true);
+
+type GitCacheEntry = (Instant, Option<(String, HashMap<PathBuf, GitFileStatus>)>);
+static GIT_CACHE: OnceLock<Mutex<HashMap<PathBuf, GitCacheEntry>>> = OnceLock::new();
+
+/// Options controlling `inspect_git_repo_with_options`.
+#[derive(Debug, Clone, Copy)]
+pub struct GitInspectOptions {
+    /// When `false` (default), uses `--untracked-files=normal` so large untracked folders don't choke `git status`.
+    pub include_all_untracked: bool,
+    pub timeout: Duration,
+    pub bypass_cache: bool,
+}
+
+impl Default for GitInspectOptions {
+    fn default() -> Self {
+        Self {
+            include_all_untracked: false,
+            timeout: DEFAULT_GIT_TIMEOUT,
+            bypass_cache: false,
+        }
     }
+}
 
-    let top_out = Command::new("git")
-        .args([
-            "--no-optional-locks",
-            "-C",
-            &dir.to_string_lossy(),
-            "rev-parse",
-            "--show-toplevel",
-        ])
+/// Globally enables or disables background Git status inspection.
+pub fn set_git_status_enabled(enabled: bool) {
+    GIT_STATUS_ENABLED.store(enabled, Ordering::Relaxed);
+    if !enabled {
+        invalidate_git_cache(None);
+    }
+}
+
+/// Returns whether background Git status inspection is currently enabled.
+pub fn is_git_status_enabled() -> bool {
+    GIT_STATUS_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Clears cached Git status for `dir` (or all cached directories when `dir` is `None`).
+pub fn invalidate_git_cache(dir: Option<&Path>) {
+    let Some(cache) = GIT_CACHE.get() else {
+        return;
+    };
+    let mut guard = cache.lock().unwrap();
+    match dir {
+        Some(target) => {
+            guard.remove(target);
+        }
+        None => guard.clear(),
+    }
+}
+
+fn run_git_with_timeout(args: &[&str], timeout: Duration) -> Option<Vec<u8>> {
+    let mut child = Command::new("git")
+        .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .creation_flags(CREATE_NO_WINDOW_FLAG)
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
 
-    if !top_out.status.success() {
+    let mut stdout_pipe = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut sleep_ms = 2u64;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                let rem = deadline.saturating_duration_since(now);
+                std::thread::sleep(Duration::from_millis(sleep_ms).min(rem));
+                sleep_ms = (sleep_ms * 2).min(25);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                break None;
+            }
+        }
+    }?;
+
+    let output = reader.join().ok()?;
+    if status.success() {
+        Some(output)
+    } else {
+        None
+    }
+}
+
+/// Inspects Git repository branch and per-entry statuses for `dir` without blocking UI,
+/// using a short cooldown cache and process timeout.
+pub fn inspect_git_repo(dir: &Path) -> Option<(String, HashMap<PathBuf, GitFileStatus>)> {
+    inspect_git_repo_with_options(dir, GitInspectOptions::default())
+}
+
+/// Inspects Git repository branch and per-entry statuses with explicit options.
+pub fn inspect_git_repo_with_options(
+    dir: &Path,
+    options: GitInspectOptions,
+) -> Option<(String, HashMap<PathBuf, GitFileStatus>)> {
+    if !is_git_status_enabled() || !has_git_ancestor(dir) {
         return None;
     }
 
-    let raw_root = String::from_utf8_lossy(&top_out.stdout)
+    let cache = GIT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if !options.bypass_cache {
+        let now = Instant::now();
+        let guard = cache.lock().unwrap();
+        if let Some((ts, cached)) = guard.get(dir) {
+            if now.duration_since(*ts) < DEFAULT_GIT_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+
+    let result = inspect_git_repo_uncached(dir, options);
+
+    {
+        let mut guard = cache.lock().unwrap();
+        let now = Instant::now();
+        if guard.len() >= MAX_CACHE_ENTRIES {
+            guard.retain(|_, (ts, _)| now.duration_since(*ts) < DEFAULT_GIT_CACHE_TTL);
+            if guard.len() >= MAX_CACHE_ENTRIES {
+                guard.clear();
+            }
+        }
+        guard.insert(dir.to_path_buf(), (now, result.clone()));
+    }
+
+    result
+}
+
+fn inspect_git_repo_uncached(
+    dir: &Path,
+    options: GitInspectOptions,
+) -> Option<(String, HashMap<PathBuf, GitFileStatus>)> {
+    let dir_str = dir.to_string_lossy();
+    let top_stdout = run_git_with_timeout(
+        &["--no-optional-locks", "-C", &dir_str, "rev-parse", "--show-toplevel"],
+        options.timeout,
+    )?;
+
+    let raw_root = String::from_utf8_lossy(&top_stdout)
         .trim()
         .replace('/', "\\");
     if raw_root.is_empty() {
@@ -37,28 +173,27 @@ pub fn inspect_git_repo(dir: &Path) -> Option<(String, HashMap<PathBuf, GitFileS
     }
     let repo_root = align_root_casing(Path::new(&raw_root), dir);
 
-    let status_out = Command::new("git")
-        .args([
+    let untracked_flag = if options.include_all_untracked {
+        "--untracked-files=all"
+    } else {
+        "--untracked-files=normal"
+    };
+    let status_stdout = run_git_with_timeout(
+        &[
             "--no-optional-locks",
             "-C",
-            &dir.to_string_lossy(),
+            &dir_str,
             "status",
             "--porcelain=v1",
             "-b",
             "-z",
-            "--untracked-files=all",
-        ])
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .creation_flags(CREATE_NO_WINDOW_FLAG)
-        .output()
-        .ok()?;
+            untracked_flag,
+        ],
+        options.timeout,
+    )?;
 
-    if !status_out.status.success() {
-        return None;
-    }
-
-    let (parsed_branch, statuses) = parse_git_status_porcelain_z(&repo_root, &status_out.stdout);
-    let branch = parsed_branch.or_else(|| fallback_branch_name(dir))?;
+    let (parsed_branch, statuses) = parse_git_status_porcelain_z(&repo_root, &status_stdout);
+    let branch = parsed_branch.or_else(|| fallback_branch_name(dir, options.timeout))?;
 
     Some((branch, statuses))
 }
@@ -87,22 +222,13 @@ fn align_root_casing(repo_root: &Path, dir: &Path) -> PathBuf {
     repo_root.to_path_buf()
 }
 
-fn fallback_branch_name(dir: &Path) -> Option<String> {
-    let out = Command::new("git")
-        .args([
-            "-C",
-            &dir.to_string_lossy(),
-            "rev-parse",
-            "--abbrev-ref",
-            "HEAD",
-        ])
-        .creation_flags(CREATE_NO_WINDOW_FLAG)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+fn fallback_branch_name(dir: &Path, timeout: Duration) -> Option<String> {
+    let dir_str = dir.to_string_lossy();
+    let out = run_git_with_timeout(
+        &["-C", &dir_str, "rev-parse", "--abbrev-ref", "HEAD"],
+        timeout,
+    )?;
+    let s = String::from_utf8_lossy(&out).trim().to_string();
     if s.is_empty() {
         None
     } else {

@@ -3,17 +3,47 @@ use crate::model::{
     WorkerEvent,
 };
 use crate::platform::windows_api;
+use crate::tools::archive::{self, ExtractOptions, ExtractOverwritePolicy};
 use crossbeam_channel::Sender;
 use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const STREAM_BUF_SIZE: usize = 256 * 1024;
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(80);
+const MAX_COPY_ORIGIN_CACHE: usize = 64;
+
+type CopyOriginEntry = (Vec<PathBuf>, Vec<(PathBuf, PathBuf)>);
+static COPY_ORIGIN_CACHE: OnceLock<Mutex<VecDeque<CopyOriginEntry>>> = OnceLock::new();
+
+fn remember_copy_origins(created_paths: &[PathBuf], pairs: Vec<(PathBuf, PathBuf)>) {
+    if created_paths.is_empty() || pairs.is_empty() {
+        return;
+    }
+    let cache = COPY_ORIGIN_CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
+    let mut guard = cache.lock().unwrap();
+    guard.retain(|(paths, _)| paths != created_paths);
+    if guard.len() >= MAX_COPY_ORIGIN_CACHE {
+        guard.pop_front();
+    }
+    guard.push_back((created_paths.to_vec(), pairs));
+}
+
+fn lookup_copy_origins(created_paths: &[PathBuf]) -> Option<Vec<(PathBuf, PathBuf)>> {
+    let cache = COPY_ORIGIN_CACHE.get()?;
+    let guard = cache.lock().unwrap();
+    guard
+        .iter()
+        .rev()
+        .find(|(paths, _)| paths == created_paths)
+        .map(|(_, pairs)| pairs.clone())
+}
 
 const RESERVED_WINDOWS_NAMES: [&str; 22] = [
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
@@ -262,7 +292,9 @@ fn update_speed_and_maybe_emit(
     }
     let elapsed = now.duration_since(started_at).as_secs_f64().max(0.001);
     job.bytes_per_sec = job.bytes_done as f64 / elapsed;
-    job.eta_seconds = if job.bytes_per_sec > 1.0 && job.bytes_total > job.bytes_done {
+    job.eta_seconds = if job.bytes_total > 0 && job.bytes_done >= job.bytes_total {
+        Some(0)
+    } else if job.bytes_per_sec > 1.0 && job.bytes_total > job.bytes_done {
         Some(((job.bytes_total - job.bytes_done) as f64 / job.bytes_per_sec).ceil() as u64)
     } else {
         None
@@ -340,18 +372,63 @@ pub fn execute_transfer(
     match job.kind {
         TransferKind::Extract => {
             job.state = TransferState::Running;
-            job.items_total = job.sources.len();
+            let mut total_bytes = 0u64;
+            let mut total_items = 0usize;
+            for src in &job.sources {
+                if let Ok((bytes, items)) = archive::total_uncompressed_bytes(src, None) {
+                    total_bytes = total_bytes.saturating_add(bytes);
+                    total_items = total_items.saturating_add(items);
+                }
+            }
+            job.bytes_total = total_bytes;
+            job.items_total = total_items.max(job.sources.len());
+            job.bytes_done = 0;
+            job.items_done = 0;
             emit_event(tx, ctx, WorkerEvent::TransferProgress { job: job.clone() });
+
+            let dest_dir = job.destination.clone();
+            let mut any_extracted_files = 0usize;
             for src in job.sources.clone() {
                 wait_if_paused_or_cancelled(job, cancel, paused, tx, ctx)?;
                 job.current_item = src
                     .file_name()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                crate::tools::archive::extract_zip(&src, &job.destination, None)?;
-                job.items_done += 1;
+
+                let opts = ExtractOptions {
+                    selected: None,
+                    overwrite: ExtractOverwritePolicy::Overwrite,
+                    cancel: Some(cancel),
+                };
+                let extracted = archive::extract_zip_with_options(
+                    &src,
+                    &dest_dir,
+                    &opts,
+                    |entry_name, delta| {
+                        job.current_item = entry_name.to_string();
+                        job.bytes_done = job.bytes_done.saturating_add(delta);
+                        let now = Instant::now();
+                        if now.duration_since(last_emit) >= PROGRESS_EMIT_INTERVAL {
+                            let elapsed = now.duration_since(started_at).as_secs_f64().max(0.001);
+                            job.bytes_per_sec = job.bytes_done as f64 / elapsed;
+                            job.eta_seconds = if job.bytes_total > 0 && job.bytes_done >= job.bytes_total {
+                                Some(0)
+                            } else if job.bytes_per_sec > 1.0 && job.bytes_total > job.bytes_done {
+                                Some(((job.bytes_total - job.bytes_done) as f64 / job.bytes_per_sec).ceil() as u64)
+                            } else {
+                                None
+                            };
+                            last_emit = now;
+                            emit_event(tx, ctx, WorkerEvent::TransferProgress { job: job.clone() });
+                        }
+                    },
+                )?;
+                any_extracted_files = any_extracted_files.saturating_add(extracted);
+                job.items_done = any_extracted_files.min(job.items_total);
                 update_speed_and_maybe_emit(job, started_at, &mut last_emit, tx, ctx, true);
             }
+            job.items_done = job.items_total;
+            job.bytes_done = job.bytes_done.max(job.bytes_total);
             job.state = TransferState::Completed;
             job.eta_seconds = Some(0);
             emit_event(tx, ctx, WorkerEvent::TransferProgress { job: job.clone() });
@@ -376,7 +453,18 @@ pub fn execute_transfer(
     }
 
     let is_move = job.kind == TransferKind::Move;
-    let (total_bytes, total_items) = count_tree_totals(&job.sources);
+    let source_totals: Vec<(u64, usize)> = job
+        .sources
+        .iter()
+        .map(|s| count_tree_totals(std::slice::from_ref(s)))
+        .collect();
+    let total_bytes: u64 = source_totals
+        .iter()
+        .fold(0u64, |acc, &(b, _)| acc.saturating_add(b));
+    let total_items: usize = source_totals
+        .iter()
+        .fold(0usize, |acc, &(_, i)| acc.saturating_add(i));
+
     job.bytes_total = total_bytes;
     job.items_total = total_items;
     job.bytes_done = 0;
@@ -385,9 +473,10 @@ pub fn execute_transfer(
     emit_event(tx, ctx, WorkerEvent::TransferProgress { job: job.clone() });
 
     let mut created_paths: Vec<PathBuf> = Vec::new();
+    let mut copy_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut move_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
 
-    for src in job.sources.clone() {
+    for (src_idx, src) in job.sources.clone().into_iter().enumerate() {
         wait_if_paused_or_cancelled(job, cancel, paused, tx, ctx)?;
 
         let Some(file_name) = src.file_name() else {
@@ -405,10 +494,11 @@ pub fn execute_transfer(
         }
 
         // Fast-path rename for Move when destination does not yet exist.
+        // Uses precomputed `source_totals[src_idx]` directly without re-walking `target`.
         if is_move && !target.exists() {
             job.current_item = file_name.to_string_lossy().into_owned();
             if fs::rename(&src, &target).is_ok() {
-                let (item_bytes, item_count) = count_tree_totals(std::slice::from_ref(&target));
+                let (item_bytes, item_count) = source_totals[src_idx];
                 job.bytes_done = job.bytes_done.saturating_add(item_bytes);
                 job.items_done += item_count.max(1);
                 move_pairs.push((src, target));
@@ -459,6 +549,7 @@ pub fn execute_transfer(
         if is_move {
             move_pairs.push((src, target));
         } else {
+            copy_pairs.push((src, target.clone()));
             created_paths.push(target);
         }
     }
@@ -476,6 +567,7 @@ pub fn execute_transfer(
     } else if created_paths.is_empty() {
         None
     } else {
+        remember_copy_origins(&created_paths, copy_pairs);
         Some(UndoAction::Copy { created_paths })
     };
 
@@ -771,8 +863,37 @@ pub fn redo_action(action: &UndoAction) -> Result<Option<UndoAction>, String> {
             }
             Ok(Some(action.clone()))
         }
-        UndoAction::Copy { .. } => {
-            Err("Redo Copy is not supported because source paths are not retained".to_string())
+        UndoAction::Copy { created_paths } => {
+            let Some(pairs) = lookup_copy_origins(created_paths) else {
+                return Err(
+                    "Redo Copy is not supported because source paths are no longer cached"
+                        .to_string(),
+                );
+            };
+            for (src, dest) in pairs {
+                if !src.exists() {
+                    return Err(format!(
+                        "Cannot redo copy: source '{}' no longer exists",
+                        src.display()
+                    ));
+                }
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("Failed to create parent dir: {e}"))?;
+                }
+                if src.is_dir() {
+                    copy_dir_simple(&src, &dest)?;
+                } else {
+                    fs::copy(&src, &dest).map_err(|e| {
+                        format!(
+                            "Redo copy '{}' -> '{}' failed: {e}",
+                            src.display(),
+                            dest.display()
+                        )
+                    })?;
+                }
+            }
+            Ok(Some(action.clone()))
         }
         UndoAction::Trashed { items } => {
             let paths: Vec<PathBuf> = items.iter().map(|i| i.original_path.clone()).collect();
@@ -935,9 +1056,13 @@ mod tests {
         assert_eq!(fs::read(&auto_renamed).unwrap(), b"new-content-12345");
 
         // Undo copy deletes the created copy while leaving original untouched
-        undo_action(&undo_copy).expect("undo copy");
+        let redo_cp = undo_action(&undo_copy).expect("undo copy").unwrap();
         assert!(!auto_renamed.exists());
         assert!(src_file.exists());
+
+        // Redo copy restores the copied file using the cached origin pair
+        redo_action(&redo_cp).expect("redo copy");
+        assert_eq!(fs::read(&auto_renamed).unwrap(), b"new-content-12345");
 
         // Move with Overwrite conflict resolution, then Undo + Redo Move
         let mut move_job = TransferJob {
