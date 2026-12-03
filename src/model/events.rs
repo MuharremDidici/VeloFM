@@ -1,9 +1,18 @@
-use crate::model::config::{Language, ThemeKind};
-use crate::model::entry::{DiffStatus, DriveInfo, FileAttributes, FileEntry, GitFileStatus};
+use crate::model::config::{AppConfig, ConflictPolicy, Language, ThemeKind};
+use crate::model::entry::{
+    DiffStatus, DriveInfo, DuplicateEntry, FileAttributes, FileEntry, GitFileStatus, SortColumn,
+    SortDirection, SystemIntegrationStatus,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
+
+/// Identifier for an explorer pane (`0` = left, `1` = right).
+pub type PaneId = usize;
+
+/// Monotonic identifier for a browser tab.
+pub type TabId = u64;
 
 /// Power-user tool panels launchable via UI or `--open-tool`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -202,6 +211,17 @@ pub enum TransferKind {
     Extract,
 }
 
+impl TransferKind {
+    pub fn i18n_key(self) -> &'static str {
+        match self {
+            Self::Copy => "transfer.kind.copy",
+            Self::Move => "transfer.kind.move",
+            Self::Delete => "transfer.kind.delete",
+            Self::Extract => "transfer.kind.extract",
+        }
+    }
+}
+
 /// Lifecycle state of a transfer job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TransferState {
@@ -212,6 +232,20 @@ pub enum TransferState {
     Completed,
     Cancelled,
     Failed,
+}
+
+impl TransferState {
+    pub fn i18n_key(self) -> &'static str {
+        match self {
+            Self::Queued => "transfer.state.queued",
+            Self::Running => "transfer.state.running",
+            Self::Paused => "transfer.state.paused",
+            Self::WaitingConflict => "transfer.state.waiting_conflict",
+            Self::Completed => "transfer.state.completed",
+            Self::Cancelled => "transfer.state.cancelled",
+            Self::Failed => "transfer.state.failed",
+        }
+    }
 }
 
 /// Background file transfer job tracked in the transfer queue.
@@ -390,7 +424,14 @@ pub struct BatchRenamePreview {
 pub struct DuplicateGroup {
     pub blake3_hex: String,
     pub file_size: u64,
-    pub paths: Vec<PathBuf>,
+    pub entries: Vec<DuplicateEntry>,
+}
+
+impl DuplicateGroup {
+    /// Iterates over the file paths in this duplicate group.
+    pub fn paths(&self) -> impl Iterator<Item = &PathBuf> {
+        self.entries.iter().map(|e| &e.path)
+    }
 }
 
 /// Record representing a trashed item for undo metadata.
@@ -460,13 +501,25 @@ pub struct DirDiffItem {
 #[derive(Debug, Clone)]
 pub enum WorkerRequest {
     ScanDir {
-        pane_id: usize,
-        tab_id: u64,
+        pane_id: PaneId,
+        tab_id: TabId,
         path: PathBuf,
         show_hidden: bool,
     },
+    ScanDirConfigured {
+        pane_id: PaneId,
+        tab_id: TabId,
+        path: PathBuf,
+        show_hidden: bool,
+        show_system: bool,
+        sort_column: SortColumn,
+        sort_direction: SortDirection,
+        folders_first: bool,
+        natural_sort: bool,
+        enable_git_status: bool,
+    },
     WatchDir {
-        pane_id: usize,
+        pane_id: PaneId,
         path: PathBuf,
     },
     RefreshDrives,
@@ -474,6 +527,13 @@ pub enum WorkerRequest {
         request_id: u64,
         path: PathBuf,
         max_bytes: usize,
+    },
+    LoadPreviewConfigured {
+        request_id: u64,
+        path: PathBuf,
+        max_bytes: usize,
+        syntax_theme: String,
+        hex_fallback: bool,
     },
     StartTransfer {
         job: TransferJob,
@@ -493,35 +553,39 @@ pub enum WorkerRequest {
         apply_to_all: bool,
     },
     CreateFolder {
-        pane_id: usize,
+        pane_id: PaneId,
         parent: PathBuf,
         name: String,
     },
     CreateFile {
-        pane_id: usize,
+        pane_id: PaneId,
         parent: PathBuf,
         name: String,
     },
     RenameItem {
-        pane_id: usize,
+        pane_id: PaneId,
         from: PathBuf,
         new_name: String,
     },
     ApplyBatchRename {
-        pane_id: usize,
+        pane_id: PaneId,
         previews: Vec<BatchRenamePreview>,
     },
+    CheckBatchRenameCollisions {
+        request_id: u64,
+        paths: Vec<PathBuf>,
+    },
     DeleteItems {
-        pane_id: usize,
+        pane_id: PaneId,
         paths: Vec<PathBuf>,
         permanent: bool,
     },
     Undo {
-        pane_id: usize,
+        pane_id: PaneId,
         action: UndoAction,
     },
     Redo {
-        pane_id: usize,
+        pane_id: PaneId,
         action: UndoAction,
     },
     RunSearch {
@@ -547,6 +611,13 @@ pub enum WorkerRequest {
         dest_dir: PathBuf,
         selected: Option<Vec<String>>,
     },
+    ExtractArchiveWithPolicy {
+        job_id: u64,
+        archive_path: PathBuf,
+        dest_dir: PathBuf,
+        selected: Option<Vec<String>>,
+        conflict_policy: ConflictPolicy,
+    },
     CreateArchive {
         job_id: u64,
         sources: Vec<PathBuf>,
@@ -564,7 +635,7 @@ pub enum WorkerRequest {
         path: PathBuf,
     },
     SetFileAttributes {
-        pane_id: usize,
+        pane_id: PaneId,
         path: PathBuf,
         attributes: FileAttributes,
     },
@@ -572,14 +643,33 @@ pub enum WorkerRequest {
         request_id: u64,
         path: PathBuf,
     },
+    ComputeMultiDirSizes {
+        request_id: u64,
+        paths: Vec<PathBuf>,
+    },
     ComputeFolderSizes {
-        pane_id: usize,
-        tab_id: u64,
+        pane_id: PaneId,
+        tab_id: TabId,
         dirs: Vec<PathBuf>,
+    },
+    ComputeSingleFolderSize {
+        pane_id: PaneId,
+        tab_id: TabId,
+        path: PathBuf,
+    },
+    LoadTreeChildren {
+        parent: PathBuf,
+        show_hidden: bool,
+        show_system: bool,
+    },
+    ListSiblingDirs {
+        pane_id: PaneId,
+        tab_id: TabId,
+        parent: PathBuf,
     },
     ListRecycleBin,
     RestoreRecycleItems {
-        pane_id: usize,
+        pane_id: PaneId,
         paths: Vec<PathBuf>,
     },
     RunTerminalCommand {
@@ -587,34 +677,65 @@ pub enum WorkerRequest {
         cwd: PathBuf,
         command: String,
     },
+    SaveConfigAsync {
+        config: Box<AppConfig>,
+    },
+    ExportConfig {
+        path: PathBuf,
+        config: Box<AppConfig>,
+    },
+    ImportConfig {
+        path: PathBuf,
+    },
+    QuerySystemIntegrationStatus,
+    InstallDefaultFileManager,
+    UninstallDefaultFileManager,
+    ToggleContextMenu {
+        enabled: bool,
+        menu_label: String,
+    },
+    CreateStartMenuShortcut,
     CancelJob {
         job_id: u64,
     },
 }
 
+/// Alias matching design/audit docs referring to worker requests as `WorkerCommand`.
+pub type WorkerCommand = WorkerRequest;
+
 /// Events emitted by background worker actors back to the UI thread.
 #[derive(Debug, Clone)]
 pub enum WorkerEvent {
     DirLoaded {
-        pane_id: usize,
-        tab_id: u64,
+        pane_id: PaneId,
+        tab_id: TabId,
         path: PathBuf,
         entries: Vec<FileEntry>,
         git_branch: Option<String>,
     },
     GitStatusUpdated {
-        pane_id: usize,
+        pane_id: PaneId,
         path: PathBuf,
         branch: Option<String>,
         statuses: HashMap<PathBuf, GitFileStatus>,
     },
     DirChanged {
-        pane_id: usize,
+        pane_id: PaneId,
         path: PathBuf,
     },
     DrivesLoaded {
         drives: Vec<DriveInfo>,
         known_folders: Vec<(String, PathBuf)>,
+    },
+    TreeChildrenLoaded {
+        parent: PathBuf,
+        children: Vec<PathBuf>,
+    },
+    SiblingDirsLoaded {
+        pane_id: PaneId,
+        tab_id: TabId,
+        parent: PathBuf,
+        siblings: Vec<PathBuf>,
     },
     PreviewLoaded {
         request_id: u64,
@@ -632,17 +753,17 @@ pub enum WorkerEvent {
         error: Option<String>,
     },
     OperationComplete {
-        pane_id: usize,
+        pane_id: PaneId,
         message: String,
         undo_action: Option<UndoAction>,
     },
     UndoComplete {
-        pane_id: usize,
+        pane_id: PaneId,
         message: String,
         redo_action: Option<UndoAction>,
     },
     RedoComplete {
-        pane_id: usize,
+        pane_id: PaneId,
         message: String,
         undo_action: Option<UndoAction>,
     },
@@ -653,11 +774,27 @@ pub enum WorkerEvent {
         file_count: usize,
         dir_count: usize,
     },
+    MultiDirSizeComputed {
+        request_id: u64,
+        total_bytes: u64,
+        file_count: usize,
+        dir_count: usize,
+    },
     FolderSizeUpdated {
-        pane_id: usize,
-        tab_id: u64,
+        pane_id: PaneId,
+        tab_id: TabId,
         path: PathBuf,
         total_bytes: u64,
+    },
+    BatchRenameCollisionsChecked {
+        request_id: u64,
+        external_collisions: Vec<PathBuf>,
+    },
+    AttributesUpdated {
+        pane_id: PaneId,
+        path: PathBuf,
+        attributes: FileAttributes,
+        error: Option<String>,
     },
     RecycleBinLoaded {
         items: Vec<RecycleItem>,
@@ -707,10 +844,58 @@ pub enum WorkerEvent {
         output: String,
         is_error: bool,
     },
+    ConfigSaved {
+        result: Result<(), String>,
+    },
+    ConfigExported {
+        path: PathBuf,
+        result: Result<(), String>,
+    },
+    ConfigImported {
+        path: PathBuf,
+        result: Result<Box<AppConfig>, String>,
+    },
+    SystemIntegrationStatusLoaded {
+        status: SystemIntegrationStatus,
+    },
+    SystemIntegrationActionFinished {
+        message: String,
+        status: SystemIntegrationStatus,
+        is_error: bool,
+    },
     Error {
+        pane_id: Option<PaneId>,
+        tab_id: Option<TabId>,
         context: String,
         message: String,
     },
+}
+
+impl WorkerEvent {
+    /// Constructs an unscoped worker error event.
+    pub fn error(context: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Error {
+            pane_id: None,
+            tab_id: None,
+            context: context.into(),
+            message: message.into(),
+        }
+    }
+
+    /// Constructs a pane/tab-scoped worker error event so non-active tabs can clear loading state.
+    pub fn scoped_error(
+        pane_id: Option<PaneId>,
+        tab_id: Option<TabId>,
+        context: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::Error {
+            pane_id,
+            tab_id,
+            context: context.into(),
+            message: message.into(),
+        }
+    }
 }
 
 #[cfg(test)]

@@ -26,16 +26,16 @@ bitflags! {
     /// Windows/POSIX file attribute flags.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
     pub struct FileAttributes: u32 {
-        const READONLY             = 0x0000_0001;
-        const HIDDEN               = 0x0000_0002;
-        const SYSTEM               = 0x0000_0004;
-        const DIRECTORY            = 0x0000_0010;
-        const ARCHIVE              = 0x0000_0020;
-        const REPARSE_POINT        = 0x0000_0400;
-        const COMPRESSED           = 0x0000_0800;
-        const OFFLINE              = 0x0000_1000;
-        const ENCRYPTED            = 0x0000_4000;
-        const RECALL_ON_OPEN       = 0x0004_0000;
+        const READONLY              = 0x0000_0001;
+        const HIDDEN                = 0x0000_0002;
+        const SYSTEM                = 0x0000_0004;
+        const DIRECTORY             = 0x0000_0010;
+        const ARCHIVE               = 0x0000_0020;
+        const REPARSE_POINT         = 0x0000_0400;
+        const COMPRESSED            = 0x0000_0800;
+        const OFFLINE               = 0x0000_1000;
+        const ENCRYPTED             = 0x0000_4000;
+        const RECALL_ON_OPEN        = 0x0004_0000;
         const RECALL_ON_DATA_ACCESS = 0x0040_0000;
     }
 }
@@ -72,6 +72,19 @@ impl GitFileStatus {
             Self::Conflicted => "!",
             Self::Ignored => "I",
             Self::Clean => "",
+        }
+    }
+
+    pub fn i18n_key(self) -> &'static str {
+        match self {
+            Self::Modified => "git.modified",
+            Self::Added => "git.added",
+            Self::Untracked => "git.untracked",
+            Self::Deleted => "git.deleted",
+            Self::Renamed => "git.renamed",
+            Self::Conflicted => "git.conflicted",
+            Self::Ignored => "git.ignored",
+            Self::Clean => "git.clean",
         }
     }
 }
@@ -164,12 +177,53 @@ impl FileEntry {
         self.attributes.contains(FileAttributes::SYSTEM)
     }
 
+    pub fn is_hidden_only(&self) -> bool {
+        self.is_hidden() && !self.is_system()
+    }
+
+    pub fn should_display(&self, show_hidden: bool, show_system: bool) -> bool {
+        if self.is_system() {
+            show_system
+        } else if self.is_hidden() {
+            show_hidden
+        } else {
+            true
+        }
+    }
+
     pub fn is_archive(&self) -> bool {
         matches!(
             self.extension.to_ascii_lowercase().as_str(),
             "zip" | "7z" | "rar" | "tar" | "gz"
         )
     }
+}
+
+/// Individual duplicate file candidate carrying cached modification timestamp
+/// so UI selection ("keep oldest/newest") avoids synchronous `fs::metadata` calls.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DuplicateEntry {
+    pub path: PathBuf,
+    pub modified: Option<DateTime<Utc>>,
+}
+
+/// Aggregate properties payload for multi-item Properties modal.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AggregateProperties {
+    pub paths: Vec<PathBuf>,
+    pub total_count: usize,
+    pub file_count: usize,
+    pub dir_count: usize,
+    pub total_bytes: u64,
+    pub computing_size: bool,
+}
+
+/// Cached Windows shell & Explorer integration status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SystemIntegrationStatus {
+    pub is_default_explorer: bool,
+    pub has_context_menu: bool,
+    pub has_start_menu_shortcut: bool,
 }
 
 /// Windows drive classification.
@@ -254,6 +308,19 @@ pub enum DiffStatus {
     Different,
 }
 
+impl DiffStatus {
+    pub fn i18n_key(self) -> &'static str {
+        match self {
+            Self::Same => "diff.same",
+            Self::LeftOnly => "diff.left_only",
+            Self::RightOnly => "diff.right_only",
+            Self::NewerLeft => "diff.newer_left",
+            Self::NewerRight => "diff.newer_right",
+            Self::Different => "diff.different",
+        }
+    }
+}
+
 /// Formats byte counts into human-readable units (B, KB, MB, GB, TB).
 pub fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
@@ -281,5 +348,27 @@ mod tests {
         assert!(FileAttributes::RECALL_ON_OPEN.is_cloud_only());
         assert!(FileAttributes::RECALL_ON_DATA_ACCESS.is_cloud_only());
         assert!((FileAttributes::ARCHIVE | FileAttributes::RECALL_ON_DATA_ACCESS).is_cloud_only());
+    }
+
+    #[test]
+    fn visibility_distinguishes_hidden_and_system() {
+        let mut entry = FileEntry {
+            name: "sys.bin".into(),
+            path: PathBuf::from("C:\\sys.bin"),
+            kind: EntryKind::File,
+            size: 10,
+            modified: None,
+            created: None,
+            extension: "bin".into(),
+            attributes: FileAttributes::HIDDEN | FileAttributes::SYSTEM,
+            git_status: None,
+            tag: None,
+        };
+        assert!(!entry.should_display(true, false));
+        assert!(entry.should_display(false, true));
+
+        entry.attributes = FileAttributes::HIDDEN;
+        assert!(!entry.should_display(false, false));
+        assert!(entry.should_display(true, false));
     }
 }
