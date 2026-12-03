@@ -1,4 +1,4 @@
-use crate::model::{load_config, Language};
+use crate::model::{config_dir, load_config, save_config, Language};
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
@@ -8,7 +8,7 @@ use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows_sys::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
 
@@ -26,6 +26,8 @@ const DIRECTORY_CMD_SUBKEY: &str = r"Software\Classes\Directory\shell\open\comma
 const CTX_DIR_SUBKEY: &str = r"Software\Classes\Directory\shell\VeloFM";
 const CTX_BG_SUBKEY: &str = r"Software\Classes\Directory\Background\shell\VeloFM";
 const CTX_DRIVE_SUBKEY: &str = r"Software\Classes\Drive\shell\VeloFM";
+pub const UNINSTALL_REG_SUBKEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Uninstall\VeloFM";
 
 /// Current installation and Windows shell integration status for VeloFM.
 #[derive(Debug, Clone)]
@@ -93,6 +95,45 @@ fn reg_write_sz(subkey: &str, value_name: Option<&str>, data: &str) -> Result<()
     };
     if status != ERROR_SUCCESS {
         return Err(format!("RegSetValueExW({subkey}) failed with code {status}"));
+    }
+    Ok(())
+}
+
+fn reg_write_dword(subkey: &str, value_name: &str, data: u32) -> Result<(), String> {
+    let subkey_w = to_wide_null(subkey);
+    let mut hkey: HKEY = null_mut();
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey_w.as_ptr(),
+            0,
+            null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            null(),
+            &mut hkey,
+            null_mut(),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(format!("RegCreateKeyExW({subkey}) failed with code {status}"));
+    }
+    let _guard = HkeyGuard(hkey);
+
+    let name_w = to_wide_null(value_name);
+    let bytes = data.to_le_bytes();
+    let status = unsafe {
+        RegSetValueExW(
+            hkey,
+            name_w.as_ptr(),
+            0,
+            REG_DWORD,
+            bytes.as_ptr(),
+            bytes.len() as u32,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(format!("RegSetValueExW({subkey}\\{value_name}) failed with code {status}"));
     }
     Ok(())
 }
@@ -166,12 +207,16 @@ fn notify_shell_assoc_changed() {
     }
 }
 
-/// Stable per-user executable location so Cargo builds never collide with running default handler.
-pub fn installed_exe_path() -> PathBuf {
+/// Default per-user installation directory (`%LOCALAPPDATA%\VeloFM`).
+pub fn default_install_dir() -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from(r"C:\Users\Public"))
         .join("VeloFM")
-        .join("velofm.exe")
+}
+
+/// Stable per-user executable location so Cargo builds never collide with running default handler.
+pub fn installed_exe_path() -> PathBuf {
+    default_install_dir().join("velofm.exe")
 }
 
 /// Per-user Start Menu shortcut path.
@@ -185,29 +230,79 @@ pub fn start_menu_shortcut_path() -> PathBuf {
         .join("VeloFM.lnk")
 }
 
+/// Per-user Desktop shortcut path.
+pub fn desktop_shortcut_path() -> PathBuf {
+    dirs::desktop_dir()
+        .unwrap_or_else(|| {
+            dirs::home_dir()
+                .unwrap_or_else(|| PathBuf::from(r"C:\Users\Public"))
+                .join("Desktop")
+        })
+        .join("VeloFM.lnk")
+}
+
 /// Formats a Windows shell command string for `HKCU\...\command`.
 pub fn format_shell_command(exe_path: &Path, arg_placeholder: &str) -> String {
     format!("\"{}\" \"{}\"", exe_path.display(), arg_placeholder)
 }
 
-/// Installs the current running `velofm.exe` to `%LOCALAPPDATA%\VeloFM\velofm.exe`.
-pub fn install_binary() -> Result<PathBuf, String> {
-    let current = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
-    let dest = installed_exe_path();
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
-    }
+/// Terminates any OTHER running `velofm.exe` instances so binary replacement never hits file locks.
+pub fn stop_other_velofm_processes() {
+    let my_pid = std::process::id();
+    let filter = format!("PID ne {my_pid}");
+    let _ = Command::new("taskkill.exe")
+        .args(["/IM", "velofm.exe", "/F", "/FI", &filter])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    std::thread::sleep(std::time::Duration::from_millis(180));
+}
 
-    let same_file = match (fs::canonicalize(&current), fs::canonicalize(&dest)) {
+/// Removes stale persisted eframe window state (`app.ron`) if it contains a crushed tiny height (`y < 400`).
+pub fn heal_crushed_eframe_window_state() {
+    let ron_path = config_dir().join("data").join("app.ron");
+    if let Ok(raw) = fs::read_to_string(&ron_path) {
+        if let Some(pos) = raw.find("inner_size_points:Some((") {
+            let tail = &raw[pos..];
+            if let Some(end) = tail.find("))") {
+                let snippet = &tail[..end];
+                if let Some(y_pos) = snippet.find("y:") {
+                    let after_y = snippet[y_pos + 2..].trim();
+                    if let Ok(h) = after_y.parse::<f32>() {
+                        if h < 420.0 {
+                            let _ = fs::remove_file(&ron_path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Installs `source_exe` into `dest_dir\velofm.exe`, closing other `velofm.exe` processes first.
+pub fn install_binary_from_to(source_exe: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
+    if !source_exe.exists() {
+        return Err(format!(
+            "Installer source executable not found: {}",
+            source_exe.display()
+        ));
+    }
+    fs::create_dir_all(dest_dir)
+        .map_err(|e| format!("Failed to create {}: {e}", dest_dir.display()))?;
+    let dest = dest_dir.join("velofm.exe");
+
+    let same_file = match (fs::canonicalize(source_exe), fs::canonicalize(&dest)) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     };
     if same_file {
+        heal_crushed_eframe_window_state();
         return Ok(dest);
     }
 
+    stop_other_velofm_processes();
+
     let tmp = dest.with_extension("exe.tmp");
-    fs::copy(&current, &tmp)
+    fs::copy(source_exe, &tmp)
         .map_err(|e| format!("Failed to stage binary to {}: {e}", tmp.display()))?;
     if dest.exists() {
         if let Err(e) = fs::remove_file(&dest) {
@@ -220,15 +315,22 @@ pub fn install_binary() -> Result<PathBuf, String> {
     }
     fs::rename(&tmp, &dest)
         .map_err(|e| format!("Failed to move binary into {}: {e}", dest.display()))?;
+    heal_crushed_eframe_window_state();
     Ok(dest)
 }
 
-/// Creates a Start Menu shortcut (`VeloFM.lnk`) pointing to `exe_path`.
-pub fn create_start_menu_shortcut(exe_path: &Path) -> Result<PathBuf, String> {
-    let lnk = start_menu_shortcut_path();
+/// Installs the current running `velofm.exe` to `%LOCALAPPDATA%\VeloFM\velofm.exe`.
+pub fn install_binary() -> Result<PathBuf, String> {
+    let current = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    let dest_dir = default_install_dir();
+    install_binary_from_to(&current, &dest_dir)
+}
+
+/// Creates a `.lnk` Windows shortcut at `lnk` pointing to `exe_path`.
+pub fn create_shortcut_at(lnk: &Path, exe_path: &Path) -> Result<PathBuf, String> {
     if let Some(parent) = lnk.parent() {
         fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create Start Menu folder: {e}"))?;
+            .map_err(|e| format!("Failed to create shortcut folder {}: {e}", parent.display()))?;
     }
     let lnk_esc = lnk.display().to_string().replace('\'', "''");
     let exe_esc = exe_path.display().to_string().replace('\'', "''");
@@ -259,7 +361,126 @@ pub fn create_start_menu_shortcut(exe_path: &Path) -> Result<PathBuf, String> {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!("Shortcut creation failed: {}", stderr.trim()));
     }
-    Ok(lnk)
+    Ok(lnk.to_path_buf())
+}
+
+/// Creates a Start Menu shortcut (`VeloFM.lnk`) pointing to `exe_path`.
+pub fn create_start_menu_shortcut(exe_path: &Path) -> Result<PathBuf, String> {
+    create_shortcut_at(&start_menu_shortcut_path(), exe_path)
+}
+
+/// Creates a Desktop shortcut (`VeloFM.lnk`) pointing to `exe_path`.
+pub fn create_desktop_shortcut(exe_path: &Path) -> Result<PathBuf, String> {
+    create_shortcut_at(&desktop_shortcut_path(), exe_path)
+}
+
+pub fn remove_start_menu_shortcut() {
+    let p = start_menu_shortcut_path();
+    if p.exists() {
+        let _ = fs::remove_file(p);
+    }
+}
+
+pub fn remove_desktop_shortcut() {
+    let p = desktop_shortcut_path();
+    if p.exists() {
+        let _ = fs::remove_file(p);
+    }
+}
+
+/// Registers VeloFM in Windows Installed Apps / Programs & Features (`HKCU\...\Uninstall\VeloFM`).
+pub fn register_windows_uninstall_entry(exe_path: &Path, version: &str) -> Result<(), String> {
+    let ver = version.trim().trim_start_matches(['v', 'V']);
+    let install_loc = exe_path
+        .parent()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let exe_str = exe_path.display().to_string();
+    let icon_val = format!("{exe_str},0");
+    let uninstall_cmd = format!("\"{exe_str}\" --uninstall-app");
+    let modify_cmd = format!("\"{exe_str}\" --setup");
+    let size_kb = fs::metadata(exe_path)
+        .map(|m| ((m.len() / 1024).max(1)) as u32)
+        .unwrap_or(14_000);
+
+    reg_write_sz(UNINSTALL_REG_SUBKEY, Some("DisplayName"), "VeloFM")?;
+    reg_write_sz(UNINSTALL_REG_SUBKEY, Some("DisplayVersion"), ver)?;
+    reg_write_sz(UNINSTALL_REG_SUBKEY, Some("Publisher"), "VeloFM")?;
+    reg_write_sz(UNINSTALL_REG_SUBKEY, Some("InstallLocation"), &install_loc)?;
+    reg_write_sz(UNINSTALL_REG_SUBKEY, Some("DisplayIcon"), &icon_val)?;
+    reg_write_sz(UNINSTALL_REG_SUBKEY, Some("UninstallString"), &uninstall_cmd)?;
+    reg_write_sz(UNINSTALL_REG_SUBKEY, Some("ModifyPath"), &modify_cmd)?;
+    reg_write_sz(
+        UNINSTALL_REG_SUBKEY,
+        Some("URLInfoAbout"),
+        "https://github.com/MuharremDidici/VeloFM",
+    )?;
+    reg_write_dword(UNINSTALL_REG_SUBKEY, "EstimatedSize", size_kb)?;
+    reg_write_dword(UNINSTALL_REG_SUBKEY, "NoModify", 0)?;
+    reg_write_dword(UNINSTALL_REG_SUBKEY, "NoRepair", 0)?;
+    Ok(())
+}
+
+/// Removes the Windows Uninstall registry entry for VeloFM.
+pub fn unregister_windows_uninstall_entry() -> Result<(), String> {
+    reg_delete_tree(UNINSTALL_REG_SUBKEY)
+}
+
+/// Parses `"VeloFM 0.3.1"` or `"0.3.1"` into `"0.3.1"`.
+pub fn parse_version_from_cli_output(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let token = trimmed.split_whitespace().last()?.trim_start_matches(['v', 'V']);
+    if token.chars().next()?.is_ascii_digit() && token.contains('.') {
+        Some(token.to_string())
+    } else {
+        None
+    }
+}
+
+/// Detects the installed VeloFM version in `install_dir` safely without executing unknown binaries
+/// (first checking the HKCU Uninstall registry entry, then inspecting the PE file's embedded version marker).
+pub fn detect_installed_version(install_dir: &Path) -> Option<String> {
+    let exe = install_dir.join("velofm.exe");
+    if !exe.exists() {
+        return None;
+    }
+    if let Some(reg_loc) = reg_read_sz(UNINSTALL_REG_SUBKEY, Some("InstallLocation")) {
+        if reg_loc.eq_ignore_ascii_case(&install_dir.display().to_string()) {
+            if let Some(v) = reg_read_sz(UNINSTALL_REG_SUBKEY, Some("DisplayVersion")) {
+                let clean = v.trim().trim_start_matches(['v', 'V']);
+                if !clean.is_empty() {
+                    return Some(clean.to_string());
+                }
+            }
+        }
+    }
+    if let Ok(bytes) = fs::read(&exe) {
+        let needle = b"VELOFM_BIN_VER=";
+        if let Some(pos) = bytes.windows(needle.len()).position(|w| w == needle) {
+            let start = pos + needle.len();
+            let end = bytes[start..]
+                .iter()
+                .position(|&b| b == 0 || b == b'\n' || b == b'\r')
+                .unwrap_or(0)
+                .min(32);
+            if end > 0 {
+                if let Ok(ver) = std::str::from_utf8(&bytes[start..start + end]) {
+                    let clean = ver.trim().trim_start_matches(['v', 'V']);
+                    if !clean.is_empty() {
+                        return Some(clean.to_string());
+                    }
+                }
+            }
+        }
+        let v02_flag = b"--check-update";
+        if bytes.windows(v02_flag.len()).any(|w| w == v02_flag) {
+            return Some("0.2.0".to_string());
+        }
+    }
+    Some("0.1.0".to_string())
 }
 
 /// Returns the localized Windows Explorer context menu label for VeloFM.
@@ -311,28 +532,29 @@ pub fn install_default_file_manager() -> Result<DefaultHandlerStatus, String> {
     install_default_file_manager_for_lang(load_config().language)
 }
 
+/// Registers VeloFM (`exe_path`) as default per-user Windows File Manager (`Win+E`, folders, drives).
+pub fn register_default_file_manager_exe(exe_path: &Path) -> Result<(), String> {
+    reg_write_sz(WIN_EXPLORER_CMD_SUBKEY, None, &format_shell_command(exe_path, "%V"))?;
+    reg_write_sz(WIN_EXPLORER_CMD_SUBKEY, Some("DelegateExecute"), "")?;
+
+    reg_write_sz(FOLDER_CMD_SUBKEY, None, &format_shell_command(exe_path, "%1"))?;
+    reg_write_sz(FOLDER_CMD_SUBKEY, Some("DelegateExecute"), "")?;
+
+    reg_write_sz(DIRECTORY_CMD_SUBKEY, None, &format_shell_command(exe_path, "%1"))?;
+    reg_write_sz(DIRECTORY_CMD_SUBKEY, Some("DelegateExecute"), "")?;
+
+    notify_shell_assoc_changed();
+    Ok(())
+}
+
 /// Installs VeloFM as default Windows File Manager with an explicit context-menu `Language`.
 /// Safe to invoke from background worker threads.
 pub fn install_default_file_manager_for_lang(lang: Language) -> Result<DefaultHandlerStatus, String> {
     let exe = install_binary()?;
     let _ = create_start_menu_shortcut(&exe);
-
-    // 1. Win+E / Taskbar / Shell Explorer CLSID override
-    reg_write_sz(WIN_EXPLORER_CMD_SUBKEY, None, &format_shell_command(&exe, "%V"))?;
-    reg_write_sz(WIN_EXPLORER_CMD_SUBKEY, Some("DelegateExecute"), "")?;
-
-    // 2. Folder shell open override
-    reg_write_sz(FOLDER_CMD_SUBKEY, None, &format_shell_command(&exe, "%1"))?;
-    reg_write_sz(FOLDER_CMD_SUBKEY, Some("DelegateExecute"), "")?;
-
-    // 3. Directory shell open override
-    reg_write_sz(DIRECTORY_CMD_SUBKEY, None, &format_shell_command(&exe, "%1"))?;
-    reg_write_sz(DIRECTORY_CMD_SUBKEY, Some("DelegateExecute"), "")?;
-
-    // 4. Right-click context menu (localized)
+    register_default_file_manager_exe(&exe)?;
     install_context_menu_for_lang(&exe, lang)?;
-
-    notify_shell_assoc_changed();
+    let _ = register_windows_uninstall_entry(&exe, env!("CARGO_PKG_VERSION"));
     Ok(query_status())
 }
 
@@ -347,7 +569,10 @@ pub fn uninstall_default_file_manager() -> Result<DefaultHandlerStatus, String> 
 
 /// Queries live `HKCU` registry and installation status without modifying anything.
 pub fn query_status() -> DefaultHandlerStatus {
-    let installed_exe = installed_exe_path();
+    let reg_exe = reg_read_sz(UNINSTALL_REG_SUBKEY, Some("InstallLocation"))
+        .map(|d| PathBuf::from(d).join("velofm.exe"))
+        .filter(|p| p.exists());
+    let installed_exe = reg_exe.unwrap_or_else(installed_exe_path);
     let is_installed_binary_present = installed_exe.exists();
     let has_start_menu_shortcut = start_menu_shortcut_path().exists();
 
@@ -368,6 +593,225 @@ pub fn query_status() -> DefaultHandlerStatus {
         is_installed_binary_present,
         has_start_menu_shortcut,
     }
+}
+
+/// Explicit, user-consented installation options executed by the Setup Wizard.
+#[derive(Debug, Clone)]
+pub struct SetupInstallPlan {
+    pub install_dir: PathBuf,
+    pub source_exe: PathBuf,
+    pub version: String,
+    pub lang: Language,
+    pub create_start_menu: bool,
+    pub create_desktop_shortcut: bool,
+    pub register_uninstall_entry: bool,
+    pub install_context_menu: bool,
+    pub set_default_explorer: bool,
+    pub enable_auto_update: bool,
+}
+
+impl Default for SetupInstallPlan {
+    fn default() -> Self {
+        Self {
+            install_dir: default_install_dir(),
+            source_exe: std::env::current_exe().unwrap_or_default(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            lang: load_config().language,
+            create_start_menu: true,
+            create_desktop_shortcut: true,
+            register_uninstall_entry: true,
+            install_context_menu: true,
+            // Explicit opt-in only! Never hijack Win+E without deliberate user consent.
+            set_default_explorer: false,
+            enable_auto_update: true,
+        }
+    }
+}
+
+/// Executes an explicit `SetupInstallPlan` step-by-step, reporting `(0.0..=1.0, message)`.
+pub fn execute_setup_install(
+    plan: &SetupInstallPlan,
+    mut on_progress: impl FnMut(f32, String),
+) -> Result<PathBuf, String> {
+    let is_tr = plan.lang == Language::Tr;
+    on_progress(
+        0.10,
+        if is_tr {
+            format!("Kurulum klasörü hazırlanıyor: {}", plan.install_dir.display())
+        } else {
+            format!("Preparing install directory: {}", plan.install_dir.display())
+        },
+    );
+    let installed_exe = install_binary_from_to(&plan.source_exe, &plan.install_dir)?;
+    on_progress(
+        0.38,
+        if is_tr {
+            format!("Uygulama kopyalandı: {}", installed_exe.display())
+        } else {
+            format!("Installed executable: {}", installed_exe.display())
+        },
+    );
+
+    if plan.register_uninstall_entry {
+        register_windows_uninstall_entry(&installed_exe, &plan.version)?;
+        on_progress(
+            0.52,
+            if is_tr {
+                "Windows Yüklü Uygulamalar / Program Kaldır kaydı oluşturuldu".into()
+            } else {
+                "Registered Windows Apps & Features entry".into()
+            },
+        );
+    }
+
+    if plan.create_start_menu {
+        create_start_menu_shortcut(&installed_exe)?;
+        on_progress(
+            0.66,
+            if is_tr {
+                "Başlat Menüsü kısayolu oluşturuldu".into()
+            } else {
+                "Created Start Menu shortcut".into()
+            },
+        );
+    }
+
+    if plan.create_desktop_shortcut {
+        create_desktop_shortcut(&installed_exe)?;
+        on_progress(
+            0.78,
+            if is_tr {
+                "Masaüstü kısayolu oluşturuldu".into()
+            } else {
+                "Created Desktop shortcut".into()
+            },
+        );
+    }
+
+    if plan.install_context_menu {
+        install_context_menu_for_lang(&installed_exe, plan.lang)?;
+        on_progress(
+            0.88,
+            if is_tr {
+                "Windows sağ tık menüsü ('VeloFM ile Aç') kaydedildi".into()
+            } else {
+                "Registered Explorer right-click menu ('Open in VeloFM')".into()
+            },
+        );
+    }
+
+    if plan.set_default_explorer {
+        register_default_file_manager_exe(&installed_exe)?;
+        on_progress(
+            0.94,
+            if is_tr {
+                "Varsayılan Windows Dosya Gezgini (Win+E) ayarlandı".into()
+            } else {
+                "Set as default Windows File Manager (Win+E)".into()
+            },
+        );
+    }
+
+    let mut cfg = load_config();
+    cfg.language = plan.lang;
+    cfg.auto_check_updates = plan.enable_auto_update;
+    let _ = save_config(&cfg);
+
+    on_progress(
+        1.0,
+        if is_tr {
+            format!("Kurulum başarıyla tamamlandı (v{}).", plan.version)
+        } else {
+            format!("Installation completed successfully (v{}).", plan.version)
+        },
+    );
+    Ok(installed_exe)
+}
+
+/// Uninstalls VeloFM cleanly, restoring Explorer defaults and optionally deleting `%APPDATA%\velofm`.
+pub fn execute_uninstall(
+    install_dir: &Path,
+    remove_user_config: bool,
+    lang: Language,
+    mut on_progress: impl FnMut(f32, String),
+) -> Result<(), String> {
+    let is_tr = lang == Language::Tr;
+    on_progress(
+        0.15,
+        if is_tr {
+            "Windows Dosya Gezgini varsayılanları geri yükleniyor...".into()
+        } else {
+            "Restoring Windows Explorer defaults...".into()
+        },
+    );
+    let _ = uninstall_default_file_manager();
+    let _ = uninstall_context_menu();
+
+    on_progress(
+        0.40,
+        if is_tr {
+            "Başlat Menüsü ve Masaüstü kısayolları kaldırılıyor...".into()
+        } else {
+            "Removing Start Menu and Desktop shortcuts...".into()
+        },
+    );
+    remove_start_menu_shortcut();
+    remove_desktop_shortcut();
+
+    on_progress(
+        0.60,
+        if is_tr {
+            "Windows Program Kaldır kaydı siliniyor...".into()
+        } else {
+            "Removing Windows Uninstall registry entry...".into()
+        },
+    );
+    let _ = unregister_windows_uninstall_entry();
+
+    stop_other_velofm_processes();
+
+    on_progress(
+        0.80,
+        if is_tr {
+            "Uygulama dosyaları kaldırılıyor...".into()
+        } else {
+            "Removing application files...".into()
+        },
+    );
+    let target_exe = install_dir.join("velofm.exe");
+    let running_from_target = std::env::current_exe()
+        .ok()
+        .and_then(|c| fs::canonicalize(c).ok())
+        .zip(fs::canonicalize(&target_exe).ok())
+        .is_some_and(|(a, b)| a == b);
+
+    if running_from_target {
+        let exe_str = target_exe.display().to_string().replace('"', "");
+        let dir_str = install_dir.display().to_string().replace('"', "");
+        let cmd_line =
+            format!("ping 127.0.0.1 -n 3 >NUL & del /F /Q \"{exe_str}\" & rmdir \"{dir_str}\"");
+        let _ = Command::new("cmd.exe")
+            .args(["/C", &cmd_line])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    } else if target_exe.exists() {
+        let _ = fs::remove_file(&target_exe);
+        let _ = fs::remove_dir(install_dir);
+    }
+
+    if remove_user_config {
+        let _ = fs::remove_dir_all(config_dir());
+    }
+
+    on_progress(
+        1.0,
+        if is_tr {
+            "VeloFM başarıyla kaldırıldı.".into()
+        } else {
+            "VeloFM uninstalled cleanly.".into()
+        },
+    );
+    Ok(())
 }
 
 /// Hands Windows virtual shell targets (Control Panel, Network, etc.) straight to `explorer.exe`.
@@ -402,11 +846,38 @@ mod tests {
         assert!(exe.ends_with(Path::new("VeloFM").join("velofm.exe")));
         let lnk = start_menu_shortcut_path();
         assert!(lnk.ends_with("VeloFM.lnk"));
+        let d_lnk = desktop_shortcut_path();
+        assert!(d_lnk.ends_with("VeloFM.lnk"));
     }
 
     #[test]
     fn context_menu_label_is_localized() {
         assert_eq!(context_menu_label(Language::En), "Open in VeloFM");
         assert_eq!(context_menu_label(Language::Tr), "VeloFM ile Aç");
+    }
+
+    #[test]
+    fn setup_install_plan_defaults_do_not_hijack_explorer() {
+        let plan = SetupInstallPlan::default();
+        assert!(!plan.set_default_explorer);
+        assert!(plan.register_uninstall_entry);
+        assert!(plan.create_start_menu);
+        assert!(plan.create_desktop_shortcut);
+        assert!(plan.install_context_menu);
+        assert!(plan.enable_auto_update);
+        assert!(plan.install_dir.ends_with("VeloFM"));
+    }
+
+    #[test]
+    fn parse_version_from_cli_output_handles_formats() {
+        assert_eq!(
+            parse_version_from_cli_output("VeloFM 0.3.1\r\n"),
+            Some("0.3.1".to_string())
+        );
+        assert_eq!(
+            parse_version_from_cli_output("v0.2.0"),
+            Some("0.2.0".to_string())
+        );
+        assert_eq!(parse_version_from_cli_output("no version here"), None);
     }
 }

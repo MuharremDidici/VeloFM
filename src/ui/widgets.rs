@@ -500,11 +500,17 @@ pub fn modal_footer_bar(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
+                ui.set_min_height(32.0);
                 left(ui);
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    right(ui);
-                });
+                let rem_w = ui.available_width().max(1.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(rem_w, 32.0),
+                    egui::Layout::right_to_left(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        right(ui);
+                    },
+                );
             });
         });
 }

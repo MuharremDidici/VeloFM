@@ -73,12 +73,15 @@ try {
     New-Item -ItemType Directory -Force -Path (Join-Path $zipStage "scripts") | Out-Null
 
     $exeName = "velofm-v$Version-windows-x64.exe"
+    $setupName = "VeloFM-Setup-v$Version-windows-x64.exe"
     $zipName = "VeloFM-v$Version-windows-x64.zip"
     $exeOut = Join-Path $stageRoot $exeName
+    $setupOut = Join-Path $stageRoot $setupName
     $zipOut = Join-Path $stageRoot $zipName
     $sumsOut = Join-Path $stageRoot "SHA256SUMS.txt"
 
     Copy-Item -LiteralPath $builtExe -Destination $exeOut -Force
+    Copy-Item -LiteralPath $builtExe -Destination $setupOut -Force
     Copy-Item -LiteralPath $builtExe -Destination (Join-Path $zipStage "velofm.exe") -Force
     Copy-Item -LiteralPath (Join-Path $RepoRoot "README.md") -Destination (Join-Path $zipStage "README.md") -Force
     Copy-Item -LiteralPath (Join-Path $RepoRoot "scripts\install-default-explorer.ps1") -Destination (Join-Path $zipStage "scripts\install-default-explorer.ps1") -Force
@@ -88,8 +91,9 @@ try {
     Remove-Item -LiteralPath $zipStage -Recurse -Force
 
     $exeHash = (Get-FileHash -LiteralPath $exeOut -Algorithm SHA256).Hash.ToLowerInvariant()
+    $setupHash = (Get-FileHash -LiteralPath $setupOut -Algorithm SHA256).Hash.ToLowerInvariant()
     $zipHash = (Get-FileHash -LiteralPath $zipOut -Algorithm SHA256).Hash.ToLowerInvariant()
-    $sumsContent = "$exeHash  $exeName`n$zipHash  $zipName`n"
+    $sumsContent = "$exeHash  $exeName`n$setupHash  $setupName`n$zipHash  $zipName`n"
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText($sumsOut, $sumsContent, $utf8NoBom)
 
@@ -134,11 +138,11 @@ try {
     }
     if ($releaseExists) {
         Write-Host "==> Updating existing GitHub release $Tag..." -ForegroundColor Cyan
-        gh release upload $Tag $exeOut $zipOut $sumsOut --clobber
+        gh release upload $Tag $exeOut $setupOut $zipOut $sumsOut --clobber
         if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
     } else {
         Write-Host "==> Creating GitHub release $Tag..." -ForegroundColor Cyan
-        $ghArgs = @("release", "create", $Tag, $exeOut, $zipOut, $sumsOut, "--title", "VeloFM $Tag", "--generate-notes")
+        $ghArgs = @("release", "create", $Tag, $exeOut, $setupOut, $zipOut, $sumsOut, "--title", "VeloFM $Tag", "--generate-notes")
         if ($isPre) {
             $ghArgs += "--prerelease"
         }

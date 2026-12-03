@@ -5,6 +5,7 @@ pub mod modals;
 pub mod pane;
 pub mod power_panels;
 pub mod preview_panel;
+pub mod setup_wizard;
 pub mod sidebar;
 pub mod status_bar;
 pub mod terminal_drawer;
@@ -653,6 +654,7 @@ pub enum UiAction {
     InstallAndRestartUpdate,
     SkipUpdateVersion(String),
     OpenUpdateModal,
+    LaunchSetupWizard,
     SetAutoCheckUpdates(bool),
     SetAutoDownloadUpdates(bool),
     SetUpdateIncludePrereleases(bool),

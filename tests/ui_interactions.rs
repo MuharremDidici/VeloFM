@@ -839,3 +839,23 @@ fn all_ui_styles_render_modern_modals_and_panes_cleanly() {
         assert!(matches!(prop_modal, Some(ActiveModal::Properties { .. })));
     }
 }
+
+#[test]
+fn setup_wizard_install_and_uninstall_render_cleanly() {
+    use velofm::ui::setup_wizard::{SetupWizardApp, WizardMode};
+
+    let ctx = egui::Context::default();
+    for (idx, mode) in [WizardMode::Install, WizardMode::Uninstall].into_iter().enumerate() {
+        let mut wiz = SetupWizardApp::new_for_tests(mode, Language::Tr);
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(760.0, 680.0))),
+                time: Some(5.0 + idx as f64 * 0.2),
+                ..Default::default()
+            },
+            |ctx| {
+                wiz.render_ui(ctx);
+            },
+        );
+    }
+}

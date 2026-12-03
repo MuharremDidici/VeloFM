@@ -69,11 +69,14 @@ jobs:
           New-Item -ItemType Directory -Force -Path (Join-Path $stageDir 'scripts') | Out-Null
 
           $exeName = "velofm-v$ver-windows-x64.exe"
+          $setupName = "VeloFM-Setup-v$ver-windows-x64.exe"
           $zipName = "VeloFM-v$ver-windows-x64.zip"
           $exeOut = Join-Path $distDir $exeName
+          $setupOut = Join-Path $distDir $setupName
           $zipOut = Join-Path $distDir $zipName
 
           Copy-Item -LiteralPath 'target\release\velofm.exe' -Destination $exeOut -Force
+          Copy-Item -LiteralPath 'target\release\velofm.exe' -Destination $setupOut -Force
           Copy-Item -LiteralPath 'target\release\velofm.exe' -Destination (Join-Path $stageDir 'velofm.exe') -Force
           Copy-Item -LiteralPath 'README.md' -Destination (Join-Path $stageDir 'README.md') -Force
           Copy-Item -LiteralPath 'scripts\install-default-explorer.ps1' -Destination (Join-Path $stageDir 'scripts\install-default-explorer.ps1') -Force
@@ -84,8 +87,9 @@ jobs:
           Remove-Item -LiteralPath $stageDir -Recurse -Force
 
           $exeHash = (Get-FileHash -LiteralPath $exeOut -Algorithm SHA256).Hash.ToLowerInvariant()
+          $setupHash = (Get-FileHash -LiteralPath $setupOut -Algorithm SHA256).Hash.ToLowerInvariant()
           $zipHash = (Get-FileHash -LiteralPath $zipOut -Algorithm SHA256).Hash.ToLowerInvariant()
-          $sumsContent = "$exeHash  $exeName`n$zipHash  $zipName`n"
+          $sumsContent = "$exeHash  $exeName`n$setupHash  $setupName`n$zipHash  $zipName`n"
           $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
           [System.IO.File]::WriteAllText((Join-Path $distDir 'SHA256SUMS.txt'), $sumsContent, $utf8NoBom)
 
@@ -100,5 +104,6 @@ jobs:
           prerelease: ${{ inputs.prerelease || contains(env.TAG, '-') }}
           files: |
             dist/velofm-v${{ env.VERSION }}-windows-x64.exe
+            dist/VeloFM-Setup-v${{ env.VERSION }}-windows-x64.exe
             dist/VeloFM-v${{ env.VERSION }}-windows-x64.zip
             dist/SHA256SUMS.txt

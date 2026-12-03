@@ -61,8 +61,12 @@ pub struct CliOptions {
     pub dual_pane: bool,
     pub preview: bool,
     pub open_tool: Option<ActiveTool>,
+    pub open_updater: bool,
     pub open_settings_section: Option<SettingsSection>,
     pub open_properties: Option<PathBuf>,
+    pub run_setup: bool,
+    pub run_uninstall_app: bool,
+    pub setup_step: Option<u8>,
     pub screenshot: Option<PathBuf>,
     pub install_default: bool,
     pub uninstall_default: bool,
@@ -143,6 +147,17 @@ impl CliOptions {
                 "--open-tool" => {
                     if let Some(val) = raw_args.get(i + 1) {
                         opts.open_tool = ActiveTool::from_cli_str(val);
+                        i += 1;
+                    }
+                }
+                "--open-updater" => opts.open_updater = true,
+                "--setup" => opts.run_setup = true,
+                "--uninstall-app" => opts.run_uninstall_app = true,
+                "--setup-step" => {
+                    if let Some(val) = raw_args.get(i + 1) {
+                        if let Ok(step) = val.trim().parse::<u8>() {
+                            opts.setup_step = Some(step.clamp(1, 4));
+                        }
                         i += 1;
                     }
                 }

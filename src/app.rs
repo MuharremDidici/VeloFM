@@ -61,7 +61,8 @@ pub struct VeloApp {
     last_prop_multi_req: u64,
     scan_started: [Option<Instant>; 2],
     last_scan_dispatched: [Option<Instant>; 2],
-    dwm_applied_once: bool,
+    dwm_apply_frames: u8,
+    viewport_size_healed: bool,
     dual_pane_ratio: f32,
     config_dirty_since: Option<Instant>,
     last_viewport_size: Option<(f32, f32)>,
@@ -222,6 +223,8 @@ impl VeloApp {
                     });
                 }
             }
+        } else if cli.open_updater {
+            modal = Some(ActiveModal::UpdateDialog);
         } else if cli.open_recycle_bin {
             modal = Some(ActiveModal::RecycleBin {
                 items: Vec::new(),
@@ -323,7 +326,8 @@ impl VeloApp {
             last_prop_multi_req: 0,
             scan_started: [Some(now), right_started],
             last_scan_dispatched: [Some(now), right_started],
-            dwm_applied_once: false,
+            dwm_apply_frames: 0,
+            viewport_size_healed: false,
             dual_pane_ratio: 0.5,
             config_dirty_since: None,
             last_viewport_size: None,
@@ -3821,6 +3825,28 @@ impl VeloApp {
                 UiAction::OpenUpdateModal => {
                     self.modal = Some(ActiveModal::UpdateDialog);
                 }
+                UiAction::LaunchSetupWizard => {
+                    match std::env::current_exe() {
+                        Ok(exe) => {
+                            let mut cmd = std::process::Command::new(exe);
+                            cmd.arg("--setup");
+                            if let Err(e) = cmd.spawn() {
+                                self.push_toast(
+                                    ctx,
+                                    format!("Setup failed to launch: {e}"),
+                                    ToastKind::Error,
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            self.push_toast(
+                                ctx,
+                                format!("current_exe failed: {e}"),
+                                ToastKind::Error,
+                            );
+                        }
+                    }
+                }
                 UiAction::SetAutoCheckUpdates(v) => {
                     self.config.auto_check_updates = v;
                     self.mark_config_dirty();
@@ -5051,15 +5077,25 @@ impl VeloApp {
 
 impl eframe::App for VeloApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if !self.dwm_applied_once {
-            self.dwm_applied_once = true;
+        if self.dwm_apply_frames < 3 {
+            self.dwm_apply_frames += 1;
             self.apply_dwm_chrome();
         }
 
         if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
             let w = rect.width();
             let h = rect.height();
-            if w >= 640.0 && h >= 420.0 {
+            if !self.viewport_size_healed {
+                self.viewport_size_healed = true;
+                if w < 860.0 || h < 560.0 {
+                    let target_w = self.config.window_width.clamp(920.0, 3840.0);
+                    let target_h = self.config.window_height.clamp(600.0, 2160.0);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
+                        target_w, target_h,
+                    )));
+                }
+            }
+            if w >= 860.0 && h >= 560.0 {
                 self.last_viewport_size = Some((w, h));
             }
         }
@@ -6129,7 +6165,8 @@ mod tests {
             last_prop_multi_req: 0,
             scan_started: [None, None],
             last_scan_dispatched: [None, None],
-            dwm_applied_once: true,
+            dwm_apply_frames: 3,
+            viewport_size_healed: true,
             dual_pane_ratio: 0.5,
             config_dirty_since: None,
             last_viewport_size: None,

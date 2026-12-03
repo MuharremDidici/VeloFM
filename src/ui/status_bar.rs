@@ -337,15 +337,37 @@ pub fn render_status_bar(
                 }
             }
 
-            // Auto-updater status pill (visible only when an update is available, downloading, verifying, or ready)
-            let upd_pill = match &update_state {
+            // Always-visible Version & Auto-Updater pill on right edge
+            let cur_ver = env!("CARGO_PKG_VERSION");
+            let (pill_lbl, pill_active, pill_col, tooltip, check_on_click) = match &update_state {
+                UpdateState::Idle | UpdateState::UpToDate { .. } => {
+                    let tip = tr_fmt(lang, "update.pill_check_tooltip", &[("version", cur_ver)]);
+                    (format!("v{cur_ver}"), false, p.text_secondary, tip, true)
+                }
+                UpdateState::Checking => (
+                    if compact_pills {
+                        "...".to_string()
+                    } else {
+                        tr(lang, "update.checking").to_string()
+                    },
+                    true,
+                    p.accent,
+                    tr(lang, "update.checking").to_string(),
+                    false,
+                ),
                 UpdateState::Available(rel) => {
                     let text = if compact_pills {
                         format!("v{}", rel.version)
                     } else {
                         tr_fmt(lang, "update.pill_available", &[("version", &rel.version)])
                     };
-                    Some((text, p.accent, tr_fmt(lang, "update.available_badge", &[("version", &rel.version)])))
+                    (
+                        text,
+                        true,
+                        p.accent,
+                        tr_fmt(lang, "update.available_badge", &[("version", &rel.version)]),
+                        false,
+                    )
                 }
                 UpdateState::Downloading {
                     downloaded_bytes,
@@ -362,11 +384,17 @@ pub fn render_status_bar(
                     } else {
                         tr_fmt(lang, "update.pill_downloading", &[("pct", &pct_s)])
                     };
-                    Some((text, p.accent, tr_fmt(lang, "update.downloading_pct", &[("pct", &pct_s)])))
+                    (
+                        text,
+                        true,
+                        p.accent,
+                        tr_fmt(lang, "update.downloading_pct", &[("pct", &pct_s)]),
+                        false,
+                    )
                 }
                 UpdateState::Verifying { .. } => {
                     let text = tr(lang, "update.pill_verifying").to_string();
-                    Some((text.clone(), p.warning, text))
+                    (text.clone(), true, p.warning, text, false)
                 }
                 UpdateState::ReadyToInstall { release, .. } => {
                     let text = if compact_pills {
@@ -374,28 +402,37 @@ pub fn render_status_bar(
                     } else {
                         tr(lang, "update.pill_ready").to_string()
                     };
-                    Some((
+                    (
                         text,
+                        true,
                         p.success,
                         tr_fmt(lang, "update.ready_badge", &[("version", &release.version)]),
-                    ))
+                        false,
+                    )
                 }
-                _ => None,
-            };
-            if let Some((pill_lbl, pill_col, tooltip)) = upd_pill {
-                if status_pill_button(
-                    ui,
-                    Some(&pill_lbl),
+                UpdateState::Error(err) => (
+                    format!("v{cur_ver} !"),
                     true,
-                    pill_col,
-                    p,
-                    paint_update_icon,
-                )
-                .on_hover_text(tooltip)
-                .clicked()
-                {
-                    actions.push(UiAction::OpenUpdateModal);
+                    p.warning,
+                    err.clone(),
+                    true,
+                ),
+            };
+            if status_pill_button(
+                ui,
+                Some(&pill_lbl),
+                pill_active,
+                pill_col,
+                p,
+                paint_update_icon,
+            )
+            .on_hover_text(tooltip)
+            .clicked()
+            {
+                if check_on_click {
+                    actions.push(UiAction::CheckForUpdates { manual: true });
                 }
+                actions.push(UiAction::OpenUpdateModal);
             }
         });
     });

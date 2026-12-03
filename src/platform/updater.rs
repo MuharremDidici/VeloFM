@@ -802,10 +802,16 @@ fn select_preferred_asset(assets: &[GhAsset]) -> Option<(&GhAsset, bool)> {
     let is_exe = |a: &&GhAsset| a.name.to_ascii_lowercase().ends_with(".exe");
     let is_zip = |a: &&GhAsset| a.name.to_ascii_lowercase().ends_with(".zip");
 
-    // Priority 1: .exe matching velofm + windows + x64, then any .exe
+    // Priority 1: standalone velofm binary .exe (excluding Setup installer), then any .exe
     if let Some(a) = assets.iter().filter(is_exe).find(|a| {
         let l = a.name.to_ascii_lowercase();
-        l.contains("velofm") && l.contains("windows") && l.contains("x64")
+        !l.contains("setup") && l.contains("velofm") && l.contains("windows") && l.contains("x64")
+    }) {
+        return Some((a, false));
+    }
+    if let Some(a) = assets.iter().filter(is_exe).find(|a| {
+        let l = a.name.to_ascii_lowercase();
+        !l.contains("setup")
     }) {
         return Some((a, false));
     }
@@ -1516,6 +1522,11 @@ mod tests {
                     "name": "SHA256SUMS.txt",
                     "size": 210,
                     "browser_download_url": "https://example.invalid/SHA256SUMS.txt"
+                },
+                {
+                    "name": "VeloFM-Setup-v0.2.0-windows-x64.exe",
+                    "size": 4200000,
+                    "browser_download_url": "https://example.invalid/VeloFM-Setup-v0.2.0-windows-x64.exe"
                 },
                 {
                     "name": "VeloFM-v0.2.0-windows-x64.zip",

@@ -73,7 +73,15 @@ fn generate_app_icon() -> IconData {
     }
 }
 
+fn is_setup_executable_name() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
+        .is_some_and(|name| name.contains("setup") || name.contains("installer"))
+}
+
 fn main() -> eframe::Result<()> {
+    std::hint::black_box(velofm::VELOFM_VERSION_MARKER);
     let cli = CliOptions::parse_args();
 
     // Instant CLI info/update-check modes (no GUI window).
@@ -175,6 +183,33 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    if cli.run_uninstall_app {
+        let icon = Arc::new(generate_app_icon());
+        return velofm::ui::setup_wizard::run_setup_wizard(
+            cli,
+            velofm::ui::setup_wizard::WizardMode::Uninstall,
+            icon,
+        );
+    }
+
+    let auto_setup_by_name = is_setup_executable_name()
+        && cli.dir.is_none()
+        && cli.select_file.is_none()
+        && !cli.open_recycle_bin
+        && cli.open_tool.is_none()
+        && cli.open_properties.is_none()
+        && !cli.open_updater
+        && cli.screenshot.is_none();
+
+    if cli.run_setup || auto_setup_by_name {
+        let icon = Arc::new(generate_app_icon());
+        return velofm::ui::setup_wizard::run_setup_wizard(
+            cli,
+            velofm::ui::setup_wizard::WizardMode::Install,
+            icon,
+        );
+    }
+
     if let Some(pid) = cli.wait_pid {
         velofm::platform::updater::wait_for_pid_exit(pid, 5000);
     }
@@ -198,13 +233,16 @@ fn main() -> eframe::Result<()> {
     velofm::platform::updater::cleanup_post_update_artifacts();
 
     let icon = Arc::new(generate_app_icon());
-    let (init_w, init_h) = if cfg.remember_window_size {
+    let (raw_w, raw_h) = if cfg.remember_window_size {
         (cfg.window_width, cfg.window_height)
     } else {
         (1360.0, 840.0)
     };
+    let init_w = raw_w.clamp(920.0, 3840.0);
+    let init_h = raw_h.clamp(600.0, 2160.0);
 
     let native_options = eframe::NativeOptions {
+        persist_window: false,
         viewport: ViewportBuilder::default()
             .with_title("VeloFM")
             .with_app_id("velofm")

@@ -35,8 +35,7 @@ use windows_sys::Win32::UI::Shell::{
     SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetForegroundWindow, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
-    SW_SHOW, SW_SHOWNORMAL,
+    FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
 };
 
 const DWMWA_USE_IMMUTABLE_DARK_MODE_V2: u32 = 20;
@@ -138,6 +137,30 @@ extern "system" {
 #[link(name = "user32")]
 extern "system" {
     fn GetActiveWindow() -> HWND;
+    fn EnumWindows(lp_enum_func: extern "system" fn(HWND, isize) -> i32, l_param: isize) -> i32;
+    fn GetWindowThreadProcessId(h_wnd: HWND, lpdw_process_id: *mut u32) -> u32;
+    fn IsWindowVisible(h_wnd: HWND) -> i32;
+}
+
+struct FindOwnWindowState {
+    pid: u32,
+    found: HWND,
+}
+
+extern "system" fn enum_own_window_cb(hwnd: HWND, lparam: isize) -> i32 {
+    unsafe {
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let state = &mut *(lparam as *mut FindOwnWindowState);
+        let mut win_pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(hwnd, &mut win_pid);
+        if win_pid == state.pid {
+            state.found = hwnd;
+            return 0;
+        }
+    }
+    1
 }
 
 /// Encodes a Rust `OsStr` into a null-terminated UTF-16 buffer for Win32 `*W` APIs.
@@ -269,7 +292,15 @@ fn apply_window_chrome_impl(
             if !active.is_null() {
                 active
             } else {
-                GetForegroundWindow()
+                let mut state = FindOwnWindowState {
+                    pid: std::process::id(),
+                    found: null_mut(),
+                };
+                EnumWindows(
+                    enum_own_window_cb,
+                    (&mut state as *mut FindOwnWindowState) as isize,
+                );
+                state.found
             }
         };
         if target.is_null() {
