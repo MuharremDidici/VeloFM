@@ -1,21 +1,28 @@
 use crate::model::{
-    format_bytes, tr, ActiveTool, BatchRenameRule, CaseTransform, DiffStatus, DiskNode,
-    FileEntry, Language, SearchHit, SearchQuery, TreemapRect,
+    format_bytes, tr, ActiveTool, BatchRenameRule, CaseTransform, ConflictPolicy, DiffStatus,
+    DiskNode, FileEntry, Language, SearchHit, SearchQuery,
 };
-use crate::tools::batch_rename::preview_batch_rename;
-use crate::tools::disk_usage::compute_squarified_treemap;
-use crate::ui::{PaneState, PowerToolState, UiAction, UiContextSnapshot};
+use crate::tools::batch_rename::preview_batch_rename_fast;
+use crate::tools::disk_usage::compute_squarified_treemap_cached;
+use crate::ui::icons::paint_folder_icon;
+use crate::ui::{shared_state, DragPathsPayload, PaneState, PowerToolState, UiAction, UiContextSnapshot};
 use egui::{
-    Align, Color32, CornerRadius, Id, Key, Margin, Pos2, Rect, RichText, ScrollArea, Stroke, Ui,
-    Vec2,
+    Align, Color32, CornerRadius, DragAndDrop, Id, Key, Layout, Margin, Pos2, Rect, RichText,
+    ScrollArea, Sense, Stroke, Ui, Vec2,
 };
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-fn l10n(lang: Language, en: &'static str, tr_text: &'static str) -> &'static str {
-    match lang {
-        Language::En => en,
-        Language::Tr => tr_text,
+fn contrast_fg(bg: Color32) -> Color32 {
+    let lum = 0.2126 * (bg.r() as f32 / 255.0)
+        + 0.7152 * (bg.g() as f32 / 255.0)
+        + 0.0722 * (bg.b() as f32 / 255.0);
+    if lum > 0.45 {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
     }
 }
 
@@ -54,10 +61,17 @@ impl Default for DiffUiFilters {
 
 #[derive(Clone, Default)]
 struct ArchiveUiState {
-    selected_entries: HashSet<String>,
+    last_synced_archive: Option<PathBuf>,
     create_zip_open: bool,
     create_zip_dest: String,
     open_archive_input: String,
+}
+
+#[derive(Clone, Default)]
+struct BatchRenameSyncState {
+    pane_id: usize,
+    entries_generation: u64,
+    selected_count: usize,
 }
 
 /// Renders the active power-user overlay or panel (Treemap, Batch Rename, Deep Search, Duplicates, Archive, Dir Diff).
@@ -228,7 +242,11 @@ fn render_search_panel(
                         query.root = PathBuf::from(ui_filters.root_text.trim());
                     }
 
-                    ui.label(l10n(lang, "Extensions (e.g. rs,toml)", "Uzantılar (ör. rs,toml)"));
+                    let ext_lbl = match lang {
+                        Language::En => "Extensions (e.g. rs,toml)",
+                        Language::Tr => "Uzantılar (ör. rs,toml)",
+                    };
+                    ui.label(ext_lbl);
                     ui.add(
                         egui::TextEdit::singleline(&mut ui_filters.ext_filter)
                             .desired_width(150.0)
@@ -243,7 +261,7 @@ fn render_search_panel(
                             .hint_text("*.rs / Cargo*"),
                     );
 
-                    ui.label(l10n(lang, "Min Size (KB)", "En Az Boyut (KB)"));
+                    ui.label(tr(lang, "dup.min_size"));
                     ui.add(egui::DragValue::new(&mut ui_filters.min_size_kb).range(0..=1_000_000));
                     ui.end_row();
 
@@ -262,7 +280,11 @@ fn render_search_panel(
                         };
                     }
 
-                    ui.label(l10n(lang, "Max Hits", "Maks. Sonuç"));
+                    let max_hits_lbl = match lang {
+                        Language::En => "Max Hits",
+                        Language::Tr => "Maks. Sonuç",
+                    };
+                    ui.label(max_hits_lbl);
                     ui.add(egui::DragValue::new(&mut query.max_results).range(50..=10_000));
                     ui.end_row();
 
@@ -278,10 +300,11 @@ fn render_search_panel(
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut query.use_regex, tr(lang, "search.regex"));
-                ui.checkbox(
-                    &mut query.case_sensitive,
-                    l10n(lang, "Case Sensitive", "Büyük/Küçük Harf Duyarlı"),
-                );
+                let case_lbl = match lang {
+                    Language::En => "Case Sensitive",
+                    Language::Tr => "Büyük/Küçük Harf Duyarlı",
+                };
+                ui.checkbox(&mut query.case_sensitive, case_lbl);
                 ui.checkbox(
                     &mut query.respect_gitignore,
                     tr(lang, "search.respect_gitignore"),
@@ -315,7 +338,6 @@ fn render_search_panel(
 
     ui.ctx().data_mut(|d| d.insert_temp(filter_id, ui_filters.clone()));
 
-    // Filter hits live by extension and min size
     let ext_list: Vec<String> = ui_filters
         .ext_filter
         .split(',')
@@ -352,15 +374,11 @@ fn render_search_panel(
                 .strong()
                 .color(palette.text_secondary),
         );
-        ui.label(
-            RichText::new(l10n(
-                lang,
-                "(Double-click a result to jump to folder)",
-                "(Klasöre gitmek için sonuca çift tıklayın)",
-            ))
-            .small()
-            .color(palette.text_muted),
-        );
+        let hint_lbl = match lang {
+            Language::En => "(Double-click a result to jump to folder)",
+            Language::Tr => "(Klasöre gitmek için sonuca çift tıklayın)",
+        };
+        ui.label(RichText::new(hint_lbl).small().color(palette.text_muted));
     });
     ui.add_space(4.0);
 
@@ -371,6 +389,7 @@ fn render_search_panel(
         .inner_margin(Margin::same(6))
         .show(ui, |ui| {
             ScrollArea::both()
+                .id_salt("velofm_search_results_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     egui::Grid::new("velofm_search_results_grid")
@@ -381,26 +400,39 @@ fn render_search_panel(
                             ui.label(RichText::new(tr(lang, "col.name")).strong());
                             ui.label(RichText::new(tr(lang, "col.size")).strong());
                             ui.label(RichText::new(tr(lang, "props.location")).strong());
-                            ui.label(
-                                RichText::new(l10n(lang, "Line / Snippet", "Satır / Önizleme"))
-                                    .strong(),
-                            );
+                            let line_lbl = match lang {
+                                Language::En => "Line / Snippet",
+                                Language::Tr => "Satır / Önizleme",
+                            };
+                            ui.label(RichText::new(line_lbl).strong());
                             ui.end_row();
 
                             for hit in visible_hits.iter().take(500) {
-                                let name_label = if hit.is_dir {
-                                    format!("[DIR] {}", hit.name)
-                                } else {
-                                    hit.name.clone()
-                                };
-                                let resp = ui.selectable_label(
-                                    false,
-                                    RichText::new(name_label).color(if hit.is_dir {
-                                        palette.accent
-                                    } else {
-                                        palette.text_primary
-                                    }),
-                                );
+                                let resp = ui
+                                    .horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        if hit.is_dir {
+                                            let (icon_r, _) = ui.allocate_exact_size(
+                                                Vec2::splat(14.0),
+                                                Sense::hover(),
+                                            );
+                                            paint_folder_icon(
+                                                ui.painter(),
+                                                icon_r,
+                                                palette.accent,
+                                                palette.border,
+                                            );
+                                        }
+                                        ui.selectable_label(
+                                            false,
+                                            RichText::new(&hit.name).color(if hit.is_dir {
+                                                palette.accent
+                                            } else {
+                                                palette.text_primary
+                                            }),
+                                        )
+                                    })
+                                    .inner;
                                 if resp.double_clicked() {
                                     let target_dir = if hit.is_dir {
                                         hit.path.clone()
@@ -479,13 +511,10 @@ fn render_treemap_panel(
     let lang = snap.lang;
     let active_dir = active_pane.current_tab().path.clone();
 
-    // Header bar: Scan button + Breadcrumb trail
     ui.horizontal_wrapped(|ui| {
         if tools.treemap_scanning {
             ui.spinner();
-            ui.label(
-                RichText::new(tr(lang, "treemap.scanning")).color(palette.info),
-            );
+            ui.label(RichText::new(tr(lang, "treemap.scanning")).color(palette.info));
             if let Some(job_id) = tools.treemap_job_id {
                 if ui.button(tr(lang, "modal.cancel")).clicked() {
                     actions.push(UiAction::StopJob(job_id));
@@ -546,12 +575,8 @@ fn render_treemap_panel(
             }
         } else if !tools.treemap_scanning {
             ui.label(
-                RichText::new(format!(
-                    "{}: {}",
-                    l10n(lang, "Target", "Hedef"),
-                    active_dir.display()
-                ))
-                .color(palette.text_secondary),
+                RichText::new(format!("{}: {}", tr(lang, "props.location"), active_dir.display()))
+                    .color(palette.text_secondary),
             );
         }
     });
@@ -560,14 +585,11 @@ fn render_treemap_panel(
 
     let Some(root) = &tools.treemap_root else {
         ui.centered_and_justified(|ui| {
-            ui.label(
-                RichText::new(l10n(
-                    lang,
-                    "Click 'Scan Folder' to analyze disk usage.",
-                    "Disk kullanımını analiz etmek için 'Klasörü Tara'ya tıklayın.",
-                ))
-                .color(palette.text_muted),
-            );
+            let hint = match lang {
+                Language::En => "Click 'Scan Folder' to analyze disk usage.",
+                Language::Tr => "Disk kullanımını analiz etmek için 'Klasörü Tara'ya tıklayın.",
+            };
+            ui.label(RichText::new(hint).color(palette.text_muted));
         });
         return;
     };
@@ -589,18 +611,28 @@ fn render_treemap_panel(
     let mut hovered_info: Option<(String, u64, f64)> = None;
 
     ui.horizontal_top(|ui| {
-        // Canvas
+        // Canvas with 1px outer border
         let (canvas_rect, _) =
-            ui.allocate_exact_size(Vec2::new(canvas_w, canvas_h), egui::Sense::hover());
+            ui.allocate_exact_size(Vec2::new(canvas_w, canvas_h), Sense::hover());
         let painter = ui.painter_at(canvas_rect);
         painter.rect_filled(canvas_rect, 6.0, palette.bg_primary);
+        painter.rect_stroke(
+            canvas_rect,
+            6.0,
+            Stroke::new(1.0_f32, palette.border),
+            egui::StrokeKind::Inside,
+        );
 
-        let rects = compute_squarified_treemap(focused_node, canvas_w, canvas_h);
+        let rects = compute_squarified_treemap_cached(focused_node, canvas_w - 2.0, canvas_h - 2.0);
         if rects.is_empty() && !focused_node.children.is_empty() {
+            let empty_lbl = match lang {
+                Language::En => "No layout rectangles computed",
+                Language::Tr => "Düzen dikdörtgenleri yok",
+            };
             painter.text(
                 canvas_rect.center(),
                 egui::Align2::CENTER_CENTER,
-                l10n(lang, "No layout rectangles computed", "Düzen dikdörtgenleri yok"),
+                empty_lbl,
                 egui::FontId::proportional(snap.density.font_size()),
                 palette.text_muted,
             );
@@ -611,7 +643,7 @@ fn render_treemap_panel(
                 continue;
             }
             let screen_r = Rect::from_min_size(
-                Pos2::new(canvas_rect.min.x + r.x, canvas_rect.min.y + r.y),
+                Pos2::new(canvas_rect.min.x + 1.0 + r.x, canvas_rect.min.y + 1.0 + r.y),
                 Vec2::new(r.w, r.h),
             )
             .shrink(1.0);
@@ -622,14 +654,14 @@ fn render_treemap_panel(
             let resp = ui.interact(
                 screen_r,
                 Id::new(("velofm_treemap_rect", idx, &r.path)),
-                egui::Sense::click(),
+                Sense::click(),
             );
 
             let base_col = Color32::from_rgb(r.color[0], r.color[1], r.color[2]);
             let fill = if resp.hovered() {
-                base_col.gamma_multiply(1.18)
+                base_col.gamma_multiply(1.15)
             } else {
-                base_col.gamma_multiply(0.88)
+                base_col.gamma_multiply(0.86)
             };
             let stroke_col = if resp.hovered() {
                 palette.accent
@@ -638,6 +670,73 @@ fn render_treemap_panel(
             };
 
             painter.rect_filled(screen_r, 3.0, fill);
+
+            // Render depth-2 shaded sub-rects inside large directories (using LRU cached layout)
+            let mut drew_subrects = false;
+            if r.is_dir && screen_r.width() > 48.0 && screen_r.height() > 44.0 {
+                if let Some(child_node) = focused_node.children.iter().find(|c| c.path == r.path) {
+                    if !child_node.children.is_empty() {
+                        let header_h = 16.0;
+                        let sub_area = Rect::from_min_max(
+                            Pos2::new(screen_r.left() + 3.0, screen_r.top() + header_h + 2.0),
+                            Pos2::new(screen_r.right() - 3.0, screen_r.bottom() - 3.0),
+                        );
+                        if sub_area.width() > 16.0 && sub_area.height() > 16.0 {
+                            let sub_rects = compute_squarified_treemap_cached(
+                                child_node,
+                                sub_area.width(),
+                                sub_area.height(),
+                            );
+                            for sr in sub_rects.iter() {
+                                if sr.w < 3.0 || sr.h < 3.0 {
+                                    continue;
+                                }
+                                let sr_rect = Rect::from_min_size(
+                                    Pos2::new(sub_area.min.x + sr.x, sub_area.min.y + sr.y),
+                                    Vec2::new(sr.w, sr.h),
+                                )
+                                .shrink(0.5);
+                                if sr_rect.width() <= 0.0 || sr_rect.height() <= 0.0 {
+                                    continue;
+                                }
+                                let sub_base =
+                                    Color32::from_rgb(sr.color[0], sr.color[1], sr.color[2]);
+                                let sub_fill = sub_base.gamma_multiply(if resp.hovered() {
+                                    0.78
+                                } else {
+                                    0.62
+                                });
+                                painter.rect_filled(sr_rect, 2.0, sub_fill);
+                                painter.rect_stroke(
+                                    sr_rect,
+                                    2.0,
+                                    Stroke::new(
+                                        0.7_f32,
+                                        Color32::from_rgba_unmultiplied(
+                                            palette.bg_primary.r(),
+                                            palette.bg_primary.g(),
+                                            palette.bg_primary.b(),
+                                            150,
+                                        ),
+                                    ),
+                                    egui::StrokeKind::Inside,
+                                );
+                                if sr_rect.width() > 46.0 && sr_rect.height() > 16.0 {
+                                    painter.text(
+                                        sr_rect.min + Vec2::new(3.0, 2.0),
+                                        egui::Align2::LEFT_TOP,
+                                        &sr.name,
+                                        egui::FontId::proportional(10.0),
+                                        contrast_fg(sub_fill),
+                                    );
+                                }
+                                drew_subrects = true;
+                            }
+                        }
+                    }
+                }
+            }
+
             painter.rect_stroke(
                 screen_r,
                 3.0,
@@ -648,17 +747,17 @@ fn render_treemap_panel(
             // Proportional label
             if screen_r.width() > 54.0 && screen_r.height() > 26.0 {
                 let pct = r.size as f64 / total_size as f64 * 100.0;
-                let text = if screen_r.height() > 42.0 {
+                let text = if !drew_subrects && screen_r.height() > 42.0 {
                     format!("{}\n{} ({pct:.1}%)", r.name, format_bytes(r.size))
                 } else {
                     format!("{} ({pct:.0}%)", r.name)
                 };
                 painter.text(
-                    screen_r.min + Vec2::new(5.0, 4.0),
+                    screen_r.min + Vec2::new(5.0, 3.0),
                     egui::Align2::LEFT_TOP,
                     text,
                     egui::FontId::proportional(11.5),
-                    Color32::WHITE,
+                    contrast_fg(fill),
                 );
             }
 
@@ -682,9 +781,15 @@ fn render_treemap_panel(
             }
 
             resp.context_menu(|ui| {
-                if r.is_dir && ui.button(l10n(lang, "Drill Down", "İçine Gir")).clicked() {
-                    pending_drill = Some(r.path.clone());
-                    ui.close_menu();
+                if r.is_dir {
+                    let drill_lbl = match lang {
+                        Language::En => "Drill Down",
+                        Language::Tr => "İçine Gir",
+                    };
+                    if ui.button(drill_lbl).clicked() {
+                        pending_drill = Some(r.path.clone());
+                        ui.close_menu();
+                    }
                 }
                 if ui.button(tr(lang, "action.open")).clicked() {
                     actions.push(UiAction::OpenEntry {
@@ -693,14 +798,18 @@ fn render_treemap_panel(
                     });
                     ui.close_menu();
                 }
-                if ui
-                    .button(l10n(lang, "Show in Explorer Pane", "Dosya Panelinde Göster"))
-                    .clicked()
-                {
+                let reveal_lbl = match lang {
+                    Language::En => "Show in Explorer Pane",
+                    Language::Tr => "Dosya Panelinde Göster",
+                };
+                if ui.button(reveal_lbl).clicked() {
                     let target = if r.is_dir {
                         r.path.clone()
                     } else {
-                        r.path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| r.path.clone())
+                        r.path
+                            .parent()
+                            .map(|p| p.to_path_buf())
+                            .unwrap_or_else(|| r.path.clone())
                     };
                     actions.push(UiAction::Navigate {
                         pane_id: snap.active_pane,
@@ -730,7 +839,7 @@ fn render_treemap_panel(
 
         ui.add_space(6.0);
 
-        // Right sidebar: Largest items list (explicit vertical layout inside horizontal_top)
+        // Right sidebar: Largest items list (no per-frame sort when already sorted by scan_disk_tree)
         let inner_sidebar_w = (sidebar_w - 18.0).max(160.0);
         egui::Frame::new()
             .fill(palette.bg_secondary)
@@ -742,55 +851,105 @@ fn render_treemap_panel(
                     ui.set_width(inner_sidebar_w);
                     ui.set_max_width(inner_sidebar_w);
                     ui.set_height((canvas_h - 16.0).max(160.0));
+                    let largest_lbl = match lang {
+                        Language::En => "Largest Items",
+                        Language::Tr => "En Büyük Öğeler",
+                    };
                     ui.label(
-                        RichText::new(format!(
-                            "{} ({})",
-                            l10n(lang, "Largest Items", "En Büyük Öğeler"),
-                            format_bytes(focused_node.size)
-                        ))
-                        .strong()
-                        .color(palette.text_primary),
+                        RichText::new(format!("{largest_lbl} ({})", format_bytes(focused_node.size)))
+                            .strong()
+                            .color(palette.text_primary),
                     );
                     ui.separator();
 
-                    let mut sorted_children: Vec<&DiskNode> =
-                        focused_node.children.iter().collect();
-                    sorted_children.sort_by_key(|a| std::cmp::Reverse(a.size));
+                    let already_sorted = focused_node
+                        .children
+                        .windows(2)
+                        .all(|w| w[0].size >= w[1].size);
+                    let fallback_sorted: Vec<&DiskNode> = if already_sorted {
+                        Vec::new()
+                    } else {
+                        let mut v: Vec<&DiskNode> = focused_node.children.iter().collect();
+                        v.sort_unstable_by(|a, b| {
+                            b.size.cmp(&a.size).then_with(|| a.name.cmp(&b.name))
+                        });
+                        v
+                    };
 
                     ScrollArea::vertical()
                         .id_salt("velofm_treemap_largest_scroll")
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.set_width((inner_sidebar_w - 12.0).max(120.0));
-                            for child in sorted_children.into_iter().take(60) {
+                            let iter_children: Box<dyn Iterator<Item = &DiskNode>> =
+                                if already_sorted {
+                                    Box::new(focused_node.children.iter().take(60))
+                                } else {
+                                    Box::new(fallback_sorted.into_iter().take(60))
+                                };
+                            for child in iter_children {
                                 let frac =
                                     (child.size as f32 / total_size as f32).clamp(0.0, 1.0);
                                 let pct = frac * 100.0;
-                                let prefix = if child.is_dir { "[DIR] " } else { "" };
-                                let resp = ui.add(
-                                    egui::Button::new(
-                                        RichText::new(format!("{prefix}{}", child.name)).color(
-                                            if child.is_dir {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    if child.is_dir {
+                                        let (icon_r, _) = ui.allocate_exact_size(
+                                            Vec2::splat(14.0),
+                                            Sense::hover(),
+                                        );
+                                        paint_folder_icon(
+                                            ui.painter(),
+                                            icon_r,
+                                            palette.accent,
+                                            palette.border,
+                                        );
+                                    }
+                                    let resp = ui.add(
+                                        egui::Button::new(
+                                            RichText::new(&child.name).color(if child.is_dir {
                                                 palette.accent
                                             } else {
                                                 palette.text_primary
-                                            },
-                                        ),
-                                    )
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE)
-                                    .wrap_mode(egui::TextWrapMode::Truncate),
-                                );
-                                if resp.clicked() && child.is_dir {
-                                    pending_drill = Some(child.path.clone());
-                                }
+                                            }),
+                                        )
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::NONE)
+                                        .wrap_mode(egui::TextWrapMode::Truncate),
+                                    );
+                                    if resp.clicked() && child.is_dir {
+                                        pending_drill = Some(child.path.clone());
+                                    }
+                                });
                                 ui.horizontal(|ui| {
                                     let bar_w = (inner_sidebar_w - 110.0).max(56.0);
-                                    ui.add(
-                                        egui::ProgressBar::new(frac)
-                                            .desired_width(bar_w)
-                                            .fill(palette.accent),
+                                    let (bar_rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(bar_w, 6.0),
+                                        Sense::hover(),
                                     );
+                                    ui.painter().rect_filled(
+                                        bar_rect,
+                                        CornerRadius::same(3),
+                                        palette.bg_primary,
+                                    );
+                                    ui.painter().rect_stroke(
+                                        bar_rect,
+                                        CornerRadius::same(3),
+                                        Stroke::new(0.8_f32, palette.border),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    if frac > 0.0 {
+                                        let fill_w = (bar_w * frac).max(3.0).min(bar_w);
+                                        let fill_rect = Rect::from_min_size(
+                                            bar_rect.min,
+                                            Vec2::new(fill_w, bar_rect.height()),
+                                        );
+                                        ui.painter().rect_filled(
+                                            fill_rect,
+                                            CornerRadius::same(3),
+                                            palette.accent,
+                                        );
+                                    }
                                     ui.label(
                                         RichText::new(format!(
                                             "{} ({pct:.1}%)",
@@ -827,7 +986,7 @@ fn render_treemap_panel(
                 "{} — {} {} ({})",
                 focused_node.path.display(),
                 focused_node.file_count,
-                l10n(lang, "files", "dosya"),
+                tr(lang, "kind.file"),
                 format_bytes(focused_node.size)
             ))
             .small()
@@ -892,14 +1051,17 @@ fn render_batch_rename_panel(
     }
 
     let tab = active_pane.current_tab();
-    let target_entries: Vec<FileEntry> = if !tab.selected.is_empty() {
-        tab.entries
-            .iter()
-            .filter(|e| tab.selected.contains(&e.path))
-            .cloned()
-            .collect()
+    let entries_arc = Arc::clone(&tab.entries);
+    let target_entries: Cow<'_, [FileEntry]> = if !tab.selected.is_empty() {
+        Cow::Owned(
+            entries_arc
+                .iter()
+                .filter(|e| tab.selected.contains(&e.path))
+                .cloned()
+                .collect(),
+        )
     } else {
-        tab.entries.clone()
+        Cow::Borrowed(entries_arc.as_slice())
     };
 
     let mut rules_changed = false;
@@ -942,7 +1104,11 @@ fn render_batch_rename_panel(
                         }
                         ui.end_row();
 
-                        ui.label(l10n(lang, "Prefix", "Ön Ek"));
+                        let prefix_lbl = match lang {
+                            Language::En => "Prefix",
+                            Language::Tr => "Ön Ek",
+                        };
+                        ui.label(prefix_lbl);
                         if ui
                             .add(
                                 egui::TextEdit::singleline(&mut tools.rename_rules.prefix)
@@ -998,7 +1164,11 @@ fn render_batch_rename_panel(
                             });
                         ui.end_row();
 
-                        ui.label(l10n(lang, "Suffix", "Son Ek"));
+                        let suffix_lbl = match lang {
+                            Language::En => "Suffix",
+                            Language::Tr => "Son Ek",
+                        };
+                        ui.label(suffix_lbl);
                         if ui
                             .add(
                                 egui::TextEdit::singleline(&mut tools.rename_rules.suffix)
@@ -1020,24 +1190,33 @@ fn render_batch_rename_panel(
                 {
                     rules_changed = true;
                 }
+                let trim_lbl = match lang {
+                    Language::En => "Trim Whitespace",
+                    Language::Tr => "Boşlukları Kırp",
+                };
                 if ui
-                    .checkbox(
-                        &mut tools.rename_rules.trim_whitespace,
-                        l10n(lang, "Trim Whitespace", "Boşlukları Kırp"),
-                    )
+                    .checkbox(&mut tools.rename_rules.trim_whitespace, trim_lbl)
                     .changed()
                 {
                     rules_changed = true;
                 }
                 ui.separator();
-                ui.label(l10n(lang, "Counter Start", "Sayaç Başlangıcı"));
+                let counter_lbl = match lang {
+                    Language::En => "Counter Start",
+                    Language::Tr => "Sayaç Başlangıcı",
+                };
+                ui.label(counter_lbl);
                 if ui
                     .add(egui::DragValue::new(&mut tools.rename_rules.counter_start).range(0..=99999))
                     .changed()
                 {
                     rules_changed = true;
                 }
-                ui.label(l10n(lang, "Step", "Adım"));
+                let step_lbl = match lang {
+                    Language::En => "Step",
+                    Language::Tr => "Adım",
+                };
+                ui.label(step_lbl);
                 if ui
                     .add(egui::DragValue::new(&mut tools.rename_rules.counter_step).range(1..=1000))
                     .changed()
@@ -1045,7 +1224,11 @@ fn render_batch_rename_panel(
                     rules_changed = true;
                 }
 
-                if ui.small_button(l10n(lang, "Reset", "Sıfırla")).clicked() {
+                let reset_lbl = match lang {
+                    Language::En => "Reset",
+                    Language::Tr => "Sıfırla",
+                };
+                if ui.small_button(reset_lbl).clicked() {
                     tools.rename_rules = BatchRenameRule {
                         counter_start: 1,
                         counter_step: 1,
@@ -1056,41 +1239,62 @@ fn render_batch_rename_panel(
             });
         });
 
-    if rules_changed || tools.rename_previews.len() != target_entries.len() {
+    let sync_id = Id::new("velofm_batch_rename_sync");
+    let prev_sync = ui.ctx().data(|d| d.get_temp::<BatchRenameSyncState>(sync_id));
+    let cur_sync = BatchRenameSyncState {
+        pane_id: active_pane.id,
+        entries_generation: tab.entries_generation,
+        selected_count: tab.selected.len(),
+    };
+    let entries_changed = prev_sync.as_ref().is_none_or(|p| {
+        p.pane_id != cur_sync.pane_id
+            || p.entries_generation != cur_sync.entries_generation
+            || p.selected_count != cur_sync.selected_count
+    });
+
+    if rules_changed || entries_changed || tools.rename_previews.len() != target_entries.len() {
         tools.rename_previews =
-            preview_batch_rename(&target_entries, std::slice::from_ref(&tools.rename_rules));
-        if rules_changed {
-            actions.push(UiAction::UpdateBatchRenameRule(tools.rename_rules.clone()));
-        }
+            preview_batch_rename_fast(&target_entries, std::slice::from_ref(&tools.rename_rules));
+        tools.rename_external_collisions.clear();
+        ui.ctx().data_mut(|d| d.insert_temp(sync_id, cur_sync));
+        actions.push(UiAction::UpdateBatchRenameRule(tools.rename_rules.clone()));
     }
 
     let changed_count = tools.rename_previews.iter().filter(|p| p.changed).count();
     let conflict_count = tools
         .rename_previews
         .iter()
-        .filter(|p| p.has_collision || p.is_invalid)
+        .filter(|p| {
+            p.is_invalid
+                || p.has_collision
+                || (p.changed && tools.rename_external_collisions.contains(&p.new_path))
+        })
         .count();
 
     ui.add_space(6.0);
     ui.horizontal(|ui| {
+        let mod_lbl = match lang {
+            Language::En => "modified",
+            Language::Tr => "değişecek",
+        };
         ui.label(
             RichText::new(format!(
-                "{} {} • {} {}",
+                "{} {} • {} {mod_lbl}",
                 tools.rename_previews.len(),
                 tr(lang, "status.items"),
                 changed_count,
-                l10n(lang, "modified", "değişecek")
             ))
             .color(palette.text_secondary),
         );
         if conflict_count > 0 {
+            let issue_lbl = match lang {
+                Language::En => "issues",
+                Language::Tr => "sorun",
+            };
             ui.label(
-                RichText::new(format!(
-                    "⚠ {conflict_count} {}",
-                    l10n(lang, "issues", "sorun")
-                ))
-                .strong()
-                .color(palette.error),
+                RichText::new(format!("⚠ {conflict_count} {issue_lbl}"))
+                    .strong()
+                    .color(palette.error),
             );
         }
 
@@ -1114,7 +1318,12 @@ fn render_batch_rename_panel(
                 let to_apply = tools
                     .rename_previews
                     .iter()
-                    .filter(|p| p.changed && !p.has_collision && !p.is_invalid)
+                    .filter(|p| {
+                        p.changed
+                            && !p.has_collision
+                            && !p.is_invalid
+                            && !tools.rename_external_collisions.contains(&p.new_path)
+                    })
                     .cloned()
                     .collect();
                 actions.push(UiAction::ApplyBatchRename(to_apply));
@@ -1137,6 +1346,7 @@ fn render_batch_rename_panel(
             let name_col_w = (table_w * 0.42).max(160.0);
             let status_col_w = (table_w * 0.14).max(70.0);
             ScrollArea::both()
+                .id_salt("velofm_batch_rename_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.set_min_width(table_w - 8.0);
@@ -1162,6 +1372,10 @@ fn render_batch_rename_panel(
                             ui.end_row();
 
                             for row in &tools.rename_previews {
+                                let has_collision = row.has_collision
+                                    || (row.changed
+                                        && tools.rename_external_collisions.contains(&row.new_path));
+
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(&row.original_name)
@@ -1170,7 +1384,7 @@ fn render_batch_rename_panel(
                                     .truncate(),
                                 );
 
-                                let new_col = if row.has_collision || row.is_invalid {
+                                let new_col = if has_collision || row.is_invalid {
                                     palette.error
                                 } else if row.changed {
                                     palette.success
@@ -1184,7 +1398,7 @@ fn render_batch_rename_panel(
 
                                 let (status_txt, status_col) = if row.is_invalid {
                                     (tr(lang, "rename.invalid"), palette.error)
-                                } else if row.has_collision {
+                                } else if has_collision {
                                     (tr(lang, "rename.collision"), palette.error)
                                 } else if row.changed {
                                     (tr(lang, "rename.ok"), palette.success)
@@ -1201,10 +1415,22 @@ fn render_batch_rename_panel(
 
 fn case_label(lang: Language, ct: CaseTransform) -> &'static str {
     match ct {
-        CaseTransform::None => l10n(lang, "Unchanged", "Değişmez"),
-        CaseTransform::Lowercase => l10n(lang, "lowercase", "küçük harf"),
-        CaseTransform::Uppercase => l10n(lang, "UPPERCASE", "BÜYÜK HARF"),
-        CaseTransform::TitleCase => l10n(lang, "Title Case", "Başlık Düzeni"),
+        CaseTransform::None => match lang {
+            Language::En => "Unchanged",
+            Language::Tr => "Değişmez",
+        },
+        CaseTransform::Lowercase => match lang {
+            Language::En => "lowercase",
+            Language::Tr => "küçük harf",
+        },
+        CaseTransform::Uppercase => match lang {
+            Language::En => "UPPERCASE",
+            Language::Tr => "BÜYÜK HARF",
+        },
+        CaseTransform::TitleCase => match lang {
+            Language::En => "Title Case",
+            Language::Tr => "Başlık Düzeni",
+        },
         CaseTransform::SnakeCase => "snake_case",
         CaseTransform::KebabCase => "kebab-case",
     }
@@ -1226,7 +1452,7 @@ fn render_duplicates_panel(
     let active_dir = active_pane.current_tab().path.clone();
 
     if tools.dup_roots.is_empty() {
-        tools.dup_roots.push(active_dir.clone());
+        tools.dup_roots.push(active_dir);
     }
 
     let mut root_str = tools
@@ -1262,13 +1488,13 @@ fn render_duplicates_panel(
                 if tools.dup_scanning {
                     ui.spinner();
                     let (done, total) = tools.dup_progress;
+                    let stage_lbl = match lang {
+                        Language::En => "Stage",
+                        Language::Tr => "Aşama",
+                    };
                     ui.label(
-                        RichText::new(format!(
-                            "{} {}/3 ({done}/{total})",
-                            l10n(lang, "Stage", "Aşama"),
-                            tools.dup_stage
-                        ))
-                        .color(palette.info),
+                        RichText::new(format!("{stage_lbl} {}/3 ({done}/{total})", tools.dup_stage))
+                            .color(palette.info),
                     );
                     if let Some(job_id) = tools.dup_job_id {
                         if ui.button(tr(lang, "modal.cancel")).clicked() {
@@ -1295,7 +1521,7 @@ fn render_duplicates_panel(
                 let total_wasted: u64 = tools
                     .dup_groups
                     .iter()
-                    .map(|g| g.file_size * g.paths.len().saturating_sub(1) as u64)
+                    .map(|g| g.file_size * g.entries.len().saturating_sub(1) as u64)
                     .sum();
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
@@ -1308,11 +1534,15 @@ fn render_duplicates_panel(
                         .color(palette.warning),
                     );
                     ui.separator();
-                    if ui.small_button(l10n(lang, "Keep First / Select Rest", "İlkini Koru / Diğerlerini Seç")).clicked() {
+                    let keep_first_lbl = match lang {
+                        Language::En => "Keep First / Select Rest",
+                        Language::Tr => "İlkini Koru / Diğerlerini Seç",
+                    };
+                    if ui.small_button(keep_first_lbl).clicked() {
                         tools.dup_selected.clear();
                         for g in &tools.dup_groups {
-                            for p in g.paths.iter().skip(1) {
-                                tools.dup_selected.insert(p.clone());
+                            for entry in g.entries.iter().skip(1) {
+                                tools.dup_selected.insert(entry.path.clone());
                             }
                         }
                     }
@@ -1352,62 +1582,62 @@ fn render_duplicates_panel(
 
     if tools.dup_groups.is_empty() {
         ui.centered_and_justified(|ui| {
-            ui.label(
-                RichText::new(l10n(
-                    lang,
-                    "No duplicate groups yet. Click 'Find Duplicates' to scan.",
-                    "Henüz yinelenen dosya grubu yok. Taramak için 'Yinelenenleri Bul'a tıklayın.",
-                ))
-                .color(palette.text_muted),
-            );
+            let empty_lbl = match lang {
+                Language::En => "No duplicate groups yet. Click 'Find Duplicates' to scan.",
+                Language::Tr => "Henüz yinelenen dosya grubu yok. Taramak için 'Yinelenenleri Bul'a tıklayın.",
+            };
+            ui.label(RichText::new(empty_lbl).color(palette.text_muted));
         });
         return;
     }
 
     ScrollArea::vertical()
+        .id_salt("velofm_duplicates_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
             for (idx, group) in tools.dup_groups.iter().enumerate() {
-                let wasted = group.file_size * group.paths.len().saturating_sub(1) as u64;
+                let wasted = group.file_size * group.entries.len().saturating_sub(1) as u64;
                 let short_hash = &group.blake3_hex[..group.blake3_hex.len().min(12)];
                 let header = format!(
-                    "#{} — {} × {} ({} {}: {})  [BLAKE3: {}]",
+                    "#{} — {} × {} ({}: {})  [BLAKE3: {}]",
                     idx + 1,
-                    group.paths.len(),
+                    group.entries.len(),
                     format_bytes(group.file_size),
                     tr(lang, "dup.wasted"),
-                    l10n(lang, "space", "alan"),
                     format_bytes(wasted),
                     short_hash
                 );
-                egui::CollapsingHeader::new(RichText::new(header).strong().color(palette.text_primary))
-                    .id_salt(("velofm_dup_group", idx, &group.blake3_hex))
-                    .default_open(idx < 10)
-                    .show(ui, |ui| {
-                        for p in &group.paths {
-                            let mut checked = tools.dup_selected.contains(p);
-                            ui.horizontal(|ui| {
-                                if ui.checkbox(&mut checked, "").changed() {
-                                    if checked {
-                                        tools.dup_selected.insert(p.clone());
-                                    } else {
-                                        tools.dup_selected.remove(p);
-                                    }
-                                    actions.push(UiAction::ToggleDuplicateSelect(p.clone()));
+                egui::CollapsingHeader::new(
+                    RichText::new(header).strong().color(palette.text_primary),
+                )
+                .id_salt(("velofm_dup_group", idx, &group.blake3_hex))
+                .default_open(idx < 10)
+                .show(ui, |ui| {
+                    for entry in &group.entries {
+                        let p = &entry.path;
+                        let mut checked = tools.dup_selected.contains(p);
+                        ui.horizontal(|ui| {
+                            if ui.checkbox(&mut checked, "").changed() {
+                                if checked {
+                                    tools.dup_selected.insert(p.clone());
+                                } else {
+                                    tools.dup_selected.remove(p);
                                 }
-                                ui.label(
-                                    RichText::new(p.display().to_string())
-                                        .monospace()
-                                        .small()
-                                        .color(if checked {
-                                            palette.error
-                                        } else {
-                                            palette.text_primary
-                                        }),
-                                );
-                            });
-                        }
-                    });
+                                actions.push(UiAction::ToggleDuplicateSelect(p.clone()));
+                            }
+                            ui.label(
+                                RichText::new(p.display().to_string())
+                                    .monospace()
+                                    .small()
+                                    .color(if checked {
+                                        palette.error
+                                    } else {
+                                        palette.text_primary
+                                    }),
+                            );
+                        });
+                    }
+                });
             }
         });
 }
@@ -1503,7 +1733,7 @@ fn render_dir_diff_panel(
                         }
                     }
                 }
-                if ui.small_button(l10n(lang, "Clear", "Temizle")).clicked() {
+                if ui.small_button(tr(lang, "action.clear_selection")).clicked() {
                     filters.selected.clear();
                 }
             });
@@ -1518,6 +1748,7 @@ fn render_dir_diff_panel(
         .inner_margin(Margin::same(6))
         .show(ui, |ui| {
             ScrollArea::both()
+                .id_salt("velofm_dir_diff_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     egui::Grid::new("velofm_dir_diff_grid")
@@ -1528,8 +1759,12 @@ fn render_dir_diff_panel(
                             ui.label("");
                             ui.label(RichText::new(tr(lang, "col.name")).strong());
                             ui.label(RichText::new(tr(lang, "rename.status")).strong());
-                            ui.label(RichText::new(l10n(lang, "Left Size", "Sol Boyut")).strong());
-                            ui.label(RichText::new(l10n(lang, "Right Size", "Sağ Boyut")).strong());
+                            let (left_sz_lbl, right_sz_lbl) = match lang {
+                                Language::En => ("Left Size", "Right Size"),
+                                Language::Tr => ("Sol Boyut", "Sağ Boyut"),
+                            };
+                            ui.label(RichText::new(left_sz_lbl).strong());
+                            ui.label(RichText::new(right_sz_lbl).strong());
                             ui.end_row();
 
                             for item in &tools.diff_items {
@@ -1554,16 +1789,19 @@ fn render_dir_diff_panel(
                                     }
                                 }
 
-                                let (status_str, color) = match item.status {
-                                    DiffStatus::Same => (tr(lang, "diff.same"), palette.text_muted),
-                                    DiffStatus::LeftOnly => (tr(lang, "diff.left_only"), palette.info),
-                                    DiffStatus::RightOnly => (tr(lang, "diff.right_only"), palette.accent),
-                                    DiffStatus::NewerLeft => (tr(lang, "diff.newer_left"), palette.success),
-                                    DiffStatus::NewerRight => (tr(lang, "diff.newer_right"), palette.warning),
-                                    DiffStatus::Different => (tr(lang, "diff.different"), palette.error),
+                                let color = match item.status {
+                                    DiffStatus::Same => palette.text_muted,
+                                    DiffStatus::LeftOnly => palette.info,
+                                    DiffStatus::RightOnly => palette.accent,
+                                    DiffStatus::NewerLeft => palette.success,
+                                    DiffStatus::NewerRight => palette.warning,
+                                    DiffStatus::Different => palette.error,
                                 };
+                                let status_str = tr(lang, item.status.i18n_key());
 
-                                ui.label(RichText::new(&item.relative_path).color(palette.text_primary));
+                                ui.label(
+                                    RichText::new(&item.relative_path).color(palette.text_primary),
+                                );
                                 ui.label(RichText::new(status_str).small().strong().color(color));
                                 ui.label(
                                     RichText::new(
@@ -1616,14 +1854,26 @@ fn render_archive_panel(
         .ctx()
         .data(|d| d.get_temp::<ArchiveUiState>(state_id))
         .unwrap_or_else(|| ArchiveUiState {
+            last_synced_archive: tools.archive_path.clone(),
             open_archive_input: tools
                 .archive_path
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
             create_zip_dest: tab.path.join("archive.zip").display().to_string(),
-            ..Default::default()
+            create_zip_open: false,
         });
+
+    // Sync open_archive_input whenever tools.archive_path changes externally (e.g. context menu)
+    if state.last_synced_archive != tools.archive_path {
+        state.last_synced_archive = tools.archive_path.clone();
+        state.open_archive_input = tools
+            .archive_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        tools.archive_selected.clear();
+    }
 
     let mut dest_str = tools.archive_extract_dest.display().to_string();
 
@@ -1633,18 +1883,56 @@ fn render_archive_panel(
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::same(8))
         .show(ui, |ui| {
+            // Row 1: Archive path + browse quick archives + Create ZIP toggle
             ui.horizontal_wrapped(|ui| {
-                ui.label(l10n(lang, "Archive (.zip):", "Arşiv (.zip):"));
+                let archive_lbl = match lang {
+                    Language::En => "Archive (.zip):",
+                    Language::Tr => "Arşiv (.zip):",
+                };
+                ui.label(archive_lbl);
                 ui.add(
                     egui::TextEdit::singleline(&mut state.open_archive_input)
-                        .desired_width(300.0)
+                        .desired_width(280.0)
                         .hint_text("C:\\path\\to\\file.zip"),
                 );
-                if ui.button(tr(lang, "action.open")).clicked() && !state.open_archive_input.trim().is_empty() {
-                    actions.push(UiAction::OpenArchive(PathBuf::from(state.open_archive_input.trim())));
+                if ui.button(tr(lang, "action.open")).clicked()
+                    && !state.open_archive_input.trim().is_empty()
+                {
+                    let chosen = PathBuf::from(state.open_archive_input.trim());
+                    state.last_synced_archive = Some(chosen.clone());
+                    actions.push(UiAction::OpenArchive(chosen));
                 }
+
+                // Quick browse dropdown for .zip files in active tab
+                let tab_zips: Vec<PathBuf> = tab
+                    .entries
+                    .iter()
+                    .filter(|e| !e.is_dir() && e.extension.eq_ignore_ascii_case("zip"))
+                    .take(20)
+                    .map(|e| e.path.clone())
+                    .collect();
+                if !tab_zips.is_empty() {
+                    ui.menu_button(tr(lang, "archive.browse_dest"), |ui| {
+                        for zp in tab_zips {
+                            let label = zp
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| zp.display().to_string());
+                            if ui.button(label).clicked() {
+                                state.open_archive_input = zp.display().to_string();
+                                state.last_synced_archive = Some(zp.clone());
+                                actions.push(UiAction::OpenArchive(zp));
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                }
+
                 if ui.button(tr(lang, "archive.create")).clicked() {
                     state.create_zip_open = !state.create_zip_open;
+                    if state.create_zip_open && state.create_zip_dest.trim().is_empty() {
+                        state.create_zip_dest = tab.path.join("archive.zip").display().to_string();
+                    }
                 }
             });
 
@@ -1653,8 +1941,10 @@ fn render_archive_panel(
                 ui.separator();
                 let selected_sources: Vec<PathBuf> = tab.selected.iter().cloned().collect();
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(l10n(lang, "Output ZIP:", "Hedef ZIP:"));
-                    ui.add(egui::TextEdit::singleline(&mut state.create_zip_dest).desired_width(280.0));
+                    ui.label(tr(lang, "archive.filename_prompt"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.create_zip_dest).desired_width(280.0),
+                    );
                     ui.label(
                         RichText::new(format!(
                             "({} {})",
@@ -1685,14 +1975,67 @@ fn render_archive_panel(
             }
 
             ui.add_space(4.0);
+            // Row 2: Destination + quick folder browse presets + overwrite policy + extract actions
             ui.horizontal_wrapped(|ui| {
                 ui.label(tr(lang, "archive.extract_to"));
                 if ui
-                    .add(egui::TextEdit::singleline(&mut dest_str).desired_width(280.0))
+                    .add(egui::TextEdit::singleline(&mut dest_str).desired_width(250.0))
                     .changed()
                 {
                     tools.archive_extract_dest = PathBuf::from(dest_str.trim());
                 }
+
+                // Destination folder browse presets
+                ui.menu_button(tr(lang, "archive.browse_dest"), |ui| {
+                    if ui.button(tab.path.display().to_string()).clicked() {
+                        tools.archive_extract_dest = tab.path.clone();
+                        ui.close_menu();
+                    }
+                    if let Some(archive) = &tools.archive_path {
+                        if let Some(parent) = archive.parent() {
+                            if ui.button(format!("{} ({})", tr(lang, "archive.extract_here"), parent.display())).clicked() {
+                                tools.archive_extract_dest = parent.to_path_buf();
+                                ui.close_menu();
+                            }
+                            let stem = archive
+                                .file_stem()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "extracted".to_string());
+                            let sub = parent.join(stem);
+                            if ui.button(format!("{} ({})", tr(lang, "archive.extract_subdir"), sub.display())).clicked() {
+                                tools.archive_extract_dest = sub;
+                                ui.close_menu();
+                            }
+                        }
+                    }
+                    let (pinned, known) = {
+                        let shared = shared_state(ui.ctx());
+                        let g = shared.lock().unwrap();
+                        (g.quick_jump_pinned.clone(), g.quick_jump_known.clone())
+                    };
+                    if !pinned.is_empty() || !known.is_empty() {
+                        ui.separator();
+                        for (lbl, p) in pinned.into_iter().chain(known.into_iter()).take(10) {
+                            if ui.button(format!("{lbl} ({})", p.display())).clicked() {
+                                tools.archive_extract_dest = p;
+                                ui.close_menu();
+                            }
+                        }
+                    }
+                });
+
+                ui.label(tr(lang, "archive.overwrite_policy"));
+                egui::ComboBox::from_id_salt("velofm_archive_overwrite_combo")
+                    .selected_text(tr(lang, tools.archive_overwrite_policy.i18n_key()))
+                    .show_ui(ui, |ui| {
+                        for policy in ConflictPolicy::ALL {
+                            ui.selectable_value(
+                                &mut tools.archive_overwrite_policy,
+                                policy,
+                                tr(lang, policy.i18n_key()),
+                            );
+                        }
+                    });
 
                 if let Some(archive) = &tools.archive_path {
                     if ui
@@ -1709,41 +2052,71 @@ fn render_archive_panel(
                             selected: None,
                         });
                     }
-                    let sel_count = state.selected_entries.len();
+                    let sel_count = tools.archive_selected.len();
+                    let extract_sel_lbl = match lang {
+                        Language::En => "Extract Selected",
+                        Language::Tr => "Seçilenleri Çıkar",
+                    };
                     if ui
                         .add_enabled(
                             sel_count > 0,
-                            egui::Button::new(format!(
-                                "{} ({sel_count})",
-                                l10n(lang, "Extract Selected", "Seçilenleri Çıkar")
-                            )),
+                            egui::Button::new(format!("{extract_sel_lbl} ({sel_count})")),
                         )
                         .clicked()
                     {
                         actions.push(UiAction::ExtractArchive {
                             archive: archive.clone(),
                             dest: tools.archive_extract_dest.clone(),
-                            selected: Some(state.selected_entries.iter().cloned().collect()),
+                            selected: Some(tools.archive_selected.iter().cloned().collect()),
                         });
                     }
                 }
             });
+
+            if !tools.archive_entries.is_empty() {
+                ui.add_space(4.0);
+                // Row 3: Search filter + Select All / Clear Selection
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut tools.archive_filter)
+                            .desired_width(240.0)
+                            .hint_text(tr(lang, "archive.filter_placeholder")),
+                    );
+                    if !tools.archive_filter.is_empty() && ui.small_button("×").clicked() {
+                        tools.archive_filter.clear();
+                    }
+                    let filter_lower = tools.archive_filter.trim().to_ascii_lowercase();
+                    if ui.small_button(tr(lang, "archive.select_all")).clicked() {
+                        for entry in &tools.archive_entries {
+                            if filter_lower.is_empty()
+                                || entry.name.to_ascii_lowercase().contains(&filter_lower)
+                            {
+                                tools.archive_selected.insert(entry.name.clone());
+                            }
+                        }
+                    }
+                    if ui
+                        .small_button(tr(lang, "archive.clear_selection"))
+                        .clicked()
+                    {
+                        tools.archive_selected.clear();
+                    }
+                });
+            }
         });
 
     ui.add_space(6.0);
 
     if tools.archive_entries.is_empty() {
         ui.centered_and_justified(|ui| {
-            ui.label(
-                RichText::new(l10n(
-                    lang,
-                    "Open a .zip archive or select files and click 'Create ZIP'.",
-                    "Bir .zip arşivi açın veya dosyaları seçip 'ZIP Oluştur'a tıklayın.",
-                ))
-                .color(palette.text_muted),
-            );
+            let empty_lbl = match lang {
+                Language::En => "Open a .zip archive or select files and click 'Create ZIP'.",
+                Language::Tr => "Bir .zip arşivi açın veya dosyaları seçip 'ZIP Oluştur'a tıklayın.",
+            };
+            ui.label(RichText::new(empty_lbl).color(palette.text_muted));
         });
     } else {
+        let filter_lower = tools.archive_filter.trim().to_ascii_lowercase();
         egui::Frame::new()
             .fill(palette.bg_primary)
             .stroke(Stroke::new(1.0_f32, palette.border))
@@ -1751,6 +2124,7 @@ fn render_archive_panel(
             .inner_margin(Margin::same(6))
             .show(ui, |ui| {
                 ScrollArea::both()
+                    .id_salt("velofm_archive_entries_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         egui::Grid::new("velofm_archive_entries_grid")
@@ -1760,31 +2134,51 @@ fn render_archive_panel(
                             .show(ui, |ui| {
                                 ui.label("");
                                 ui.label(RichText::new(tr(lang, "col.name")).strong());
-                                ui.label(
-                                    RichText::new(l10n(lang, "Uncompressed", "Açık Boyut")).strong(),
-                                );
-                                ui.label(
-                                    RichText::new(l10n(lang, "Compressed", "Sıkıştırılmış")).strong(),
-                                );
-                                ui.label(RichText::new(l10n(lang, "Ratio", "Oran")).strong());
+                                let (uncomp_lbl, comp_lbl, ratio_lbl) = match lang {
+                                    Language::En => ("Uncompressed", "Compressed", "Ratio"),
+                                    Language::Tr => ("Açık Boyut", "Sıkıştırılmış", "Oran"),
+                                };
+                                ui.label(RichText::new(uncomp_lbl).strong());
+                                ui.label(RichText::new(comp_lbl).strong());
+                                ui.label(RichText::new(ratio_lbl).strong());
                                 ui.end_row();
 
                                 for entry in &tools.archive_entries {
-                                    let mut checked = state.selected_entries.contains(&entry.name);
+                                    if !filter_lower.is_empty()
+                                        && !entry.name.to_ascii_lowercase().contains(&filter_lower)
+                                    {
+                                        continue;
+                                    }
+                                    let mut checked = tools.archive_selected.contains(&entry.name);
                                     if ui.checkbox(&mut checked, "").changed() {
                                         if checked {
-                                            state.selected_entries.insert(entry.name.clone());
+                                            tools.archive_selected.insert(entry.name.clone());
                                         } else {
-                                            state.selected_entries.remove(&entry.name);
+                                            tools.archive_selected.remove(&entry.name);
                                         }
                                     }
-                                    ui.label(
-                                        RichText::new(&entry.name).color(if entry.is_dir {
-                                            palette.accent
-                                        } else {
-                                            palette.text_primary
-                                        }),
-                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        if entry.is_dir {
+                                            let (icon_r, _) = ui.allocate_exact_size(
+                                                Vec2::splat(13.0),
+                                                Sense::hover(),
+                                            );
+                                            paint_folder_icon(
+                                                ui.painter(),
+                                                icon_r,
+                                                palette.accent,
+                                                palette.border,
+                                            );
+                                        }
+                                        ui.label(
+                                            RichText::new(&entry.name).color(if entry.is_dir {
+                                                palette.accent
+                                            } else {
+                                                palette.text_primary
+                                            }),
+                                        );
+                                    });
                                     ui.label(format_bytes(entry.uncompressed_size));
                                     ui.label(format_bytes(entry.compressed_size));
                                     let ratio = if entry.uncompressed_size > 0 {
@@ -1808,9 +2202,6 @@ fn render_archive_panel(
 
     ui.ctx().data_mut(|d| d.insert_temp(state_id, state));
 }
-
-#[allow(dead_code)]
-fn _keep_treemap_rect_import(_: &TreemapRect) {}
 
 // ============================================================================
 // 7. Quick Folder Jump (Ctrl+G) & Staging File Shelf (Ctrl+B)
@@ -1838,7 +2229,7 @@ fn render_quick_jump_panel(
         .unwrap_or(0);
 
     let (pinned, known, drives, recent) = {
-        let shared = crate::ui::shared_state(ui.ctx());
+        let shared = shared_state(ui.ctx());
         let g = shared.lock().unwrap();
         (
             g.quick_jump_pinned.clone(),
@@ -1852,17 +2243,17 @@ fn render_quick_jump_panel(
     let mut seen: HashSet<PathBuf> = HashSet::new();
     for (lbl, p) in pinned {
         if seen.insert(p.clone()) {
-            items.push((l10n(lang, "Pinned", "Sabitlenen"), lbl, p));
+            items.push((tr(lang, "sidebar.pinned"), lbl, p));
         }
     }
     for (lbl, p) in known {
         if seen.insert(p.clone()) {
-            items.push((l10n(lang, "Quick Access", "Hızlı Erişim"), lbl, p));
+            items.push((tr(lang, "sidebar.quick_access"), lbl, p));
         }
     }
     for (lbl, p) in drives {
         if seen.insert(p.clone()) {
-            items.push((l10n(lang, "Drive", "Sürücü"), lbl, p));
+            items.push((tr(lang, "sidebar.drive_fallback"), lbl, p));
         }
     }
     for p in recent {
@@ -1872,7 +2263,11 @@ fn render_quick_jump_panel(
                 .map(|n| n.to_string_lossy().into_owned())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| p.display().to_string());
-            items.push((l10n(lang, "Recent", "Son Ziyaret"), lbl, p));
+            let recent_lbl = match lang {
+                Language::En => "RECENT",
+                Language::Tr => "SON ZİYARET",
+            };
+            items.push((recent_lbl, lbl, p));
         }
     }
 
@@ -1903,19 +2298,23 @@ fn render_quick_jump_panel(
         )
     });
     if up && !filtered.is_empty() {
-        selected = if selected == 0 { filtered.len() - 1 } else { selected - 1 };
+        selected = if selected == 0 {
+            filtered.len() - 1
+        } else {
+            selected - 1
+        };
     } else if down && !filtered.is_empty() {
         selected = (selected + 1) % filtered.len();
     }
 
+    let hint_txt = match lang {
+        Language::En => "Type folder name or path to jump (Enter to open, Ctrl+Enter new tab)...",
+        Language::Tr => "Atlamak için klasör adı veya yol yazın (Enter: aç, Ctrl+Enter: yeni sekme)...",
+    };
     let edit = egui::TextEdit::singleline(&mut query)
         .id(input_id)
         .desired_width(ui.available_width())
-        .hint_text(l10n(
-            lang,
-            "Type folder name or path to jump (Enter to open, Ctrl+Enter new tab)...",
-            "Atlamak için klasör adı veya yol yazın (Enter: aç, Ctrl+Enter: yeni sekme)...",
-        ));
+        .hint_text(hint_txt);
     let resp = ui.add(edit);
     resp.request_focus();
     ui.add_space(6.0);
@@ -1924,19 +2323,23 @@ fn render_quick_jump_panel(
     let ctrl_held = ui.ctx().input(|i| i.modifiers.ctrl);
 
     ScrollArea::vertical()
+        .id_salt("velofm_quick_jump_scroll")
         .max_height(380.0)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             if filtered.is_empty() {
                 ui.label(
-                    RichText::new(l10n(lang, "No matching folders", "Eşleşen klasör yok"))
-                        .color(palette.text_muted),
+                    RichText::new(tr(lang, "palette.empty")).color(palette.text_muted),
                 );
             } else {
                 for (idx, (cat, lbl, p)) in filtered.iter().enumerate() {
                     let is_sel = idx == selected;
                     let frame = egui::Frame::new()
-                        .fill(if is_sel { palette.bg_selected } else { Color32::TRANSPARENT })
+                        .fill(if is_sel {
+                            palette.bg_selected
+                        } else {
+                            Color32::TRANSPARENT
+                        })
                         .corner_radius(CornerRadius::same(5))
                         .inner_margin(Margin::symmetric(8, 5));
                     let r = frame
@@ -1949,7 +2352,7 @@ fn render_quick_jump_panel(
                                         .color(palette.accent),
                                 );
                                 ui.label(RichText::new(lbl).strong().color(palette.text_primary));
-                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.label(
                                         RichText::new(p.display().to_string())
                                             .small()
@@ -1960,7 +2363,7 @@ fn render_quick_jump_panel(
                             });
                         })
                         .response
-                        .interact(egui::Sense::click());
+                        .interact(Sense::click());
                     if is_sel && (up || down) {
                         r.scroll_to_me(None);
                     }
@@ -1999,6 +2402,7 @@ fn render_quick_jump_panel(
 }
 
 /// Renders the collapsible cross-folder Staging File Shelf bar above the status bar.
+/// Supports dropping files onto the shelf to stage them, and dragging chips out to panes/folders.
 pub fn render_file_shelf_bar(
     ui: &mut Ui,
     active_pane_id: usize,
@@ -2008,19 +2412,54 @@ pub fn render_file_shelf_bar(
     let palette = snap.palette;
     let lang = snap.lang;
     let items = {
-        let shared = crate::ui::shared_state(ui.ctx());
+        let shared = shared_state(ui.ctx());
         let list = shared.lock().unwrap().shelf_items.clone();
         list
     };
 
+    let bar_rect = ui.available_rect_before_wrap();
+
+    // Drop-to-add onto File Shelf
+    if let Some(payload) = DragAndDrop::payload::<DragPathsPayload>(ui.ctx()) {
+        if payload.source_pane_id != usize::MAX && ui.rect_contains_pointer(bar_rect) {
+            ui.painter().rect_filled(
+                bar_rect,
+                CornerRadius::same(4),
+                Color32::from_rgba_unmultiplied(
+                    palette.accent.r(),
+                    palette.accent.g(),
+                    palette.accent.b(),
+                    28,
+                ),
+            );
+            ui.painter().rect_stroke(
+                bar_rect,
+                CornerRadius::same(4),
+                Stroke::new(1.5_f32, palette.accent),
+                egui::StrokeKind::Inside,
+            );
+            if ui.input(|i| i.pointer.any_released()) {
+                actions.push(UiAction::ShelfAdd(payload.paths.clone()));
+            }
+        }
+    }
+
     ui.horizontal_centered(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(
-            RichText::new(format!("📌 {} ({}):", tr(lang, "tool.shelf"), items.len()))
-                .small()
-                .strong()
-                .color(palette.accent),
-        );
+        let header_lbl = RichText::new(format!("{} ({}):", tr(lang, "tool.shelf"), items.len()))
+            .small()
+            .strong()
+            .color(palette.accent);
+        let header_resp = ui.add(egui::Label::new(header_lbl).sense(Sense::click_and_drag()));
+        if header_resp.drag_started() && !items.is_empty() {
+            DragAndDrop::set_payload(
+                ui.ctx(),
+                DragPathsPayload {
+                    source_pane_id: usize::MAX,
+                    paths: items.clone(),
+                },
+            );
+        }
 
         if items.is_empty() {
             ui.label(
@@ -2028,7 +2467,7 @@ pub fn render_file_shelf_bar(
                     .small()
                     .color(palette.text_muted),
             );
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.small_button("×").clicked() {
                     actions.push(UiAction::ShelfToggle);
                 }
@@ -2045,30 +2484,54 @@ pub fn render_file_shelf_bar(
                                 .file_name()
                                 .map(|n| n.to_string_lossy().into_owned())
                                 .unwrap_or_else(|| p.display().to_string());
-                            egui::Frame::new()
+                            let chip_frame = egui::Frame::new()
                                 .fill(palette.bg_elevated)
                                 .stroke(Stroke::new(1.0_f32, palette.border))
                                 .corner_radius(CornerRadius::same(10))
-                                .inner_margin(Margin::symmetric(6, 2))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 4.0;
-                                        ui.label(
-                                            RichText::new(name)
-                                                .small()
-                                                .color(palette.text_primary),
+                                .inner_margin(Margin::symmetric(6, 2));
+                            let inner = chip_frame.show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    let lbl_resp = ui
+                                        .add(
+                                            egui::Label::new(
+                                                RichText::new(&name)
+                                                    .small()
+                                                    .color(palette.text_primary),
+                                            )
+                                            .selectable(false)
+                                            .sense(Sense::click_and_drag()),
                                         )
                                         .on_hover_text(p.display().to_string());
-                                        if ui.small_button("×").clicked() {
-                                            actions.push(UiAction::ShelfRemove(p.clone()));
-                                        }
-                                    });
+                                    if lbl_resp.drag_started() {
+                                        DragAndDrop::set_payload(
+                                            ui.ctx(),
+                                            DragPathsPayload {
+                                                source_pane_id: usize::MAX,
+                                                paths: vec![p.clone()],
+                                            },
+                                        );
+                                    }
+                                    if ui.small_button("×").clicked() {
+                                        actions.push(UiAction::ShelfRemove(p.clone()));
+                                    }
                                 });
+                            });
+                            let chip_resp = inner.response.interact(Sense::drag());
+                            if chip_resp.drag_started() {
+                                DragAndDrop::set_payload(
+                                    ui.ctx(),
+                                    DragPathsPayload {
+                                        source_pane_id: usize::MAX,
+                                        paths: vec![p.clone()],
+                                    },
+                                );
+                            }
                         }
                     });
                 });
 
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.small_button("×").clicked() {
                     actions.push(UiAction::ShelfToggle);
                 }
