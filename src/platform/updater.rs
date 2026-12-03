@@ -22,6 +22,7 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_MIN_EXE_BYTES: u64 = 512 * 1024;
 const DOWNLOAD_CHUNK_SIZE: usize = 64 * 1024;
 const MAX_TEXT_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const WINHTTP_RETRY_DELAYS_MS: [u64; 2] = [250, 600];
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -299,7 +300,96 @@ fn format_winhttp_error(action: &str, code: u32) -> String {
     format!("{action}: {detail} (error {code})")
 }
 
-fn open_winhttp_get(url: &str, accept: &str) -> Result<WinHttpResponse, String> {
+fn is_transient_winhttp_error(code: u32) -> bool {
+    use windows_sys::Win32::Networking::WinHttp::{
+        ERROR_WINHTTP_CANNOT_CONNECT, ERROR_WINHTTP_CONNECTION_ERROR,
+        ERROR_WINHTTP_NAME_NOT_RESOLVED, ERROR_WINHTTP_TIMEOUT,
+    };
+    matches!(
+        code,
+        ERROR_WINHTTP_TIMEOUT
+            | ERROR_WINHTTP_CANNOT_CONNECT
+            | ERROR_WINHTTP_CONNECTION_ERROR
+            | ERROR_WINHTTP_NAME_NOT_RESOLVED
+    )
+}
+
+#[derive(Debug)]
+struct WinHttpCallError {
+    message: String,
+    transient: bool,
+}
+
+impl WinHttpCallError {
+    fn fatal(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            transient: false,
+        }
+    }
+
+    fn from_winhttp(action: &str, code: u32) -> Self {
+        Self {
+            message: format_winhttp_error(action, code),
+            transient: is_transient_winhttp_error(code),
+        }
+    }
+}
+
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|c| c.load(AtomicOrdering::Relaxed))
+}
+
+fn sleep_with_cancel(delay_ms: u64, cancel: Option<&AtomicBool>) -> bool {
+    let mut remaining = delay_ms;
+    while remaining > 0 {
+        if is_cancelled(cancel) {
+            return false;
+        }
+        let step = remaining.min(50);
+        std::thread::sleep(std::time::Duration::from_millis(step));
+        remaining -= step;
+    }
+    !is_cancelled(cancel)
+}
+
+fn retry_winhttp_op_with_delays<T>(
+    cancel: Option<&AtomicBool>,
+    delays_ms: &[u64],
+    mut op: impl FnMut() -> Result<T, WinHttpCallError>,
+) -> Result<T, String> {
+    let mut attempt = 0usize;
+    loop {
+        if is_cancelled(cancel) {
+            return Err("Update download cancelled".to_string());
+        }
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(err) => {
+                if !err.transient || attempt >= delays_ms.len() {
+                    return Err(err.message);
+                }
+                let delay_ms = delays_ms[attempt];
+                attempt += 1;
+                if !sleep_with_cancel(delay_ms, cancel) {
+                    return Err("Update download cancelled".to_string());
+                }
+            }
+        }
+    }
+}
+
+fn open_winhttp_get(
+    url: &str,
+    accept: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<WinHttpResponse, String> {
+    retry_winhttp_op_with_delays(cancel, &WINHTTP_RETRY_DELAYS_MS, || {
+        open_winhttp_get_once(url, accept)
+    })
+}
+
+fn open_winhttp_get_once(url: &str, accept: &str) -> Result<WinHttpResponse, WinHttpCallError> {
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::Networking::WinHttp::{
         WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
@@ -311,7 +401,7 @@ fn open_winhttp_get(url: &str, accept: &str) -> Result<WinHttpResponse, String> 
         WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_FLAG_NUMBER64, WINHTTP_QUERY_STATUS_CODE,
     };
 
-    let parsed = parse_http_url(url)?;
+    let parsed = parse_http_url(url).map_err(WinHttpCallError::fatal)?;
     let user_agent_w = to_wide_null(format!("VeloFM/{CURRENT_VERSION}"));
 
     // SAFETY: Null-terminated UTF-16 user-agent string; proxy pointers are null.
@@ -339,13 +429,13 @@ fn open_winhttp_get(url: &str, accept: &str) -> Result<WinHttpResponse, String> 
     }
     if session_ptr.is_null() {
         let err = unsafe { GetLastError() };
-        return Err(format_winhttp_error("WinHttpOpen failed", err));
+        return Err(WinHttpCallError::from_winhttp("WinHttpOpen failed", err));
     }
     let h_session = WinHttpHandle(session_ptr);
 
-    // 10s resolve/connect, 15s send, 30s receive timeouts.
+    // 20s resolve/connect/send, 45s receive timeouts (allows Windows dual-stack IPv6->IPv4 fallback).
     unsafe {
-        let _ = WinHttpSetTimeouts(h_session.0, 10_000, 10_000, 15_000, 30_000);
+        let _ = WinHttpSetTimeouts(h_session.0, 20_000, 20_000, 20_000, 45_000);
         let decomp = WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
         let _ = WinHttpSetOption(
             h_session.0,
@@ -360,7 +450,7 @@ fn open_winhttp_get(url: &str, accept: &str) -> Result<WinHttpResponse, String> 
     let connect_ptr = unsafe { WinHttpConnect(h_session.0, host_w.as_ptr(), parsed.port, 0) };
     if connect_ptr.is_null() {
         let err = unsafe { GetLastError() };
-        return Err(format_winhttp_error("WinHttpConnect failed", err));
+        return Err(WinHttpCallError::from_winhttp("WinHttpConnect failed", err));
     }
     let h_connect = WinHttpHandle(connect_ptr);
 
@@ -381,7 +471,10 @@ fn open_winhttp_get(url: &str, accept: &str) -> Result<WinHttpResponse, String> 
     };
     if req_ptr.is_null() {
         let err = unsafe { GetLastError() };
-        return Err(format_winhttp_error("WinHttpOpenRequest failed", err));
+        return Err(WinHttpCallError::from_winhttp(
+            "WinHttpOpenRequest failed",
+            err,
+        ));
     }
     let h_request = WinHttpHandle(req_ptr);
 
@@ -418,14 +511,17 @@ fn open_winhttp_get(url: &str, accept: &str) -> Result<WinHttpResponse, String> 
     };
     if sent == 0 {
         let err = unsafe { GetLastError() };
-        return Err(format_winhttp_error("HTTP request send failed", err));
+        return Err(WinHttpCallError::from_winhttp(
+            "HTTP request send failed",
+            err,
+        ));
     }
 
     // SAFETY: `h_request` sent successfully.
     let recv_ok = unsafe { WinHttpReceiveResponse(h_request.0, null_mut()) };
     if recv_ok == 0 {
         let err = unsafe { GetLastError() };
-        return Err(format_winhttp_error("HTTP response failed", err));
+        return Err(WinHttpCallError::from_winhttp("HTTP response failed", err));
     }
 
     let mut status_code: u32 = 0;
@@ -442,23 +538,28 @@ fn open_winhttp_get(url: &str, accept: &str) -> Result<WinHttpResponse, String> 
     };
     if status_ok == 0 {
         let err = unsafe { GetLastError() };
-        return Err(format_winhttp_error("Failed to read HTTP status", err));
+        return Err(WinHttpCallError::from_winhttp(
+            "Failed to read HTTP status",
+            err,
+        ));
     }
 
     match status_code {
         200..=299 => {}
         403 | 429 => {
-            return Err(format!(
+            return Err(WinHttpCallError::fatal(format!(
                 "GitHub rate limit exceeded (HTTP {status_code}). Please wait a few minutes and try again."
-            ));
+            )));
         }
         404 => {
-            return Err(
-                "No published GitHub release found yet (HTTP 404).".to_string(),
-            );
+            return Err(WinHttpCallError::fatal(
+                "No published GitHub release found yet (HTTP 404).",
+            ));
         }
         code => {
-            return Err(format!("GitHub returned unexpected HTTP status {code}."));
+            return Err(WinHttpCallError::fatal(format!(
+                "GitHub returned unexpected HTTP status {code}."
+            )));
         }
     }
 
@@ -483,12 +584,10 @@ fn open_winhttp_get(url: &str, accept: &str) -> Result<WinHttpResponse, String> 
     })
 }
 
-/// Fetches a UTF-8 text response over HTTPS/HTTP via native WinHTTP.
-pub fn http_get_text(url: &str, accept: &str) -> Result<String, String> {
+fn read_winhttp_text(resp: WinHttpResponse) -> Result<String, WinHttpCallError> {
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::Networking::WinHttp::WinHttpReadData;
 
-    let resp = open_winhttp_get(url, accept)?;
     let mut out = Vec::with_capacity(
         resp.content_length
             .unwrap_or(16 * 1024)
@@ -509,19 +608,33 @@ pub fn http_get_text(url: &str, accept: &str) -> Result<String, String> {
         };
         if ok == 0 {
             let err = unsafe { GetLastError() };
-            return Err(format_winhttp_error("Failed reading HTTP response", err));
+            return Err(WinHttpCallError::from_winhttp(
+                "Failed reading HTTP response",
+                err,
+            ));
         }
         if bytes_read == 0 {
             break;
         }
         let next_len = out.len().saturating_add(bytes_read as usize);
         if next_len > MAX_TEXT_RESPONSE_BYTES {
-            return Err("Response exceeded maximum allowed text size".to_string());
+            return Err(WinHttpCallError::fatal(
+                "Response exceeded maximum allowed text size",
+            ));
         }
         out.extend_from_slice(&chunk[..bytes_read as usize]);
     }
 
-    String::from_utf8(out).map_err(|e| format!("Invalid UTF-8 in HTTP response: {e}"))
+    String::from_utf8(out)
+        .map_err(|e| WinHttpCallError::fatal(format!("Invalid UTF-8 in HTTP response: {e}")))
+}
+
+/// Fetches a UTF-8 text response over HTTPS/HTTP via native WinHTTP, retrying transient errors.
+pub fn http_get_text(url: &str, accept: &str) -> Result<String, String> {
+    retry_winhttp_op_with_delays(None, &WINHTTP_RETRY_DELAYS_MS, || {
+        let resp = open_winhttp_get_once(url, accept)?;
+        read_winhttp_text(resp)
+    })
 }
 
 /// Streams a remote file to `dest_path` in 64 KiB chunks with live progress and immediate cancellation.
@@ -544,7 +657,7 @@ pub fn http_download_file(
             .map_err(|e| format!("Failed to create download folder {}: {e}", parent.display()))?;
     }
 
-    let resp = open_winhttp_get(url, "application/octet-stream")?;
+    let resp = open_winhttp_get(url, "application/octet-stream", Some(cancel))?;
     let total_size = resp.content_length.or(expected_size);
 
     let file = File::create(dest_path)
@@ -1622,5 +1735,65 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"NEW_BINARY");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transient_winhttp_error_classification_and_retry_behavior() {
+        use windows_sys::Win32::Networking::WinHttp::{
+            ERROR_WINHTTP_CANNOT_CONNECT, ERROR_WINHTTP_CONNECTION_ERROR,
+            ERROR_WINHTTP_NAME_NOT_RESOLVED, ERROR_WINHTTP_SECURE_FAILURE, ERROR_WINHTTP_TIMEOUT,
+        };
+
+        assert!(is_transient_winhttp_error(ERROR_WINHTTP_TIMEOUT));
+        assert!(is_transient_winhttp_error(ERROR_WINHTTP_CANNOT_CONNECT));
+        assert!(is_transient_winhttp_error(ERROR_WINHTTP_CONNECTION_ERROR));
+        assert!(is_transient_winhttp_error(ERROR_WINHTTP_NAME_NOT_RESOLVED));
+        assert!(!is_transient_winhttp_error(ERROR_WINHTTP_SECURE_FAILURE));
+        assert!(!is_transient_winhttp_error(0));
+
+        // Succeeds on 3rd attempt after 2 transient errors.
+        let mut attempts = 0usize;
+        let ok = retry_winhttp_op_with_delays(None, &[1, 1], || {
+            attempts += 1;
+            if attempts < 3 {
+                Err(WinHttpCallError::from_winhttp("send", ERROR_WINHTTP_TIMEOUT))
+            } else {
+                Ok("ok")
+            }
+        });
+        assert_eq!(ok.unwrap(), "ok");
+        assert_eq!(attempts, 3);
+
+        // Non-transient errors do not retry.
+        let mut fatal_attempts = 0usize;
+        let fatal = retry_winhttp_op_with_delays::<()>(None, &[1, 1], || {
+            fatal_attempts += 1;
+            Err(WinHttpCallError::from_winhttp(
+                "tls",
+                ERROR_WINHTTP_SECURE_FAILURE,
+            ))
+        });
+        assert!(fatal.unwrap_err().contains("12175"));
+        assert_eq!(fatal_attempts, 1);
+
+        // Exhausting all retries returns the last transient error.
+        let mut max_attempts = 0usize;
+        let exhausted = retry_winhttp_op_with_delays::<()>(None, &[1, 1], || {
+            max_attempts += 1;
+            Err(WinHttpCallError::from_winhttp("send", ERROR_WINHTTP_TIMEOUT))
+        });
+        assert!(exhausted.unwrap_err().contains("12002"));
+        assert_eq!(max_attempts, 3);
+
+        // Pre-set cancellation aborts before retrying.
+        let cancel = AtomicBool::new(false);
+        let mut cancel_attempts = 0usize;
+        let cancelled = retry_winhttp_op_with_delays::<()>(Some(&cancel), &[50, 50], || {
+            cancel_attempts += 1;
+            cancel.store(true, AtomicOrdering::Relaxed);
+            Err(WinHttpCallError::from_winhttp("send", ERROR_WINHTTP_TIMEOUT))
+        });
+        assert_eq!(cancelled.unwrap_err(), "Update download cancelled");
+        assert_eq!(cancel_attempts, 1);
     }
 }

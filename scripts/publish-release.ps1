@@ -122,8 +122,17 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "git push origin $Tag failed" }
 
     $isPre = $Prerelease -or ($Version -match '-')
-    $null = gh release view $Tag 2>$null
-    if ($LASTEXITCODE -eq 0) {
+    $releaseExists = $false
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $null = gh release view $Tag 2>$null
+        $releaseExists = ($LASTEXITCODE -eq 0)
+    }
+    finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($releaseExists) {
         Write-Host "==> Updating existing GitHub release $Tag..." -ForegroundColor Cyan
         gh release upload $Tag $exeOut $zipOut $sumsOut --clobber
         if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
