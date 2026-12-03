@@ -4211,6 +4211,16 @@ fn render_about_content(
 
     card_frame(palette).show(ui, |ui| {
         ui.horizontal(|ui| {
+            if let Some(tex) = crate::ui::widgets::brand_icon_texture(ui.ctx()) {
+                let (icon_r, _) = ui.allocate_exact_size(Vec2::splat(36.0), egui::Sense::hover());
+                ui.painter().image(
+                    tex.id(),
+                    icon_r,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+                ui.add_space(6.0);
+            }
             ui.label(
                 RichText::new(format!("{} v{}", tr(lang, "app.title"), env!("CARGO_PKG_VERSION")))
                     .size(snap.density.font_size() + 5.0)

@@ -15,61 +15,19 @@ fn attach_parent_console_if_available() {
 }
 
 fn generate_app_icon() -> IconData {
-    let w = 32usize;
-    let h = 32usize;
-    let mut rgba = vec![0u8; w * h * 4];
-
-    let set_px = |buf: &mut [u8], x: usize, y: usize, col: [u8; 4]| {
-        if x < w && y < h {
-            let idx = (y * w + x) * 4;
-            buf[idx..idx + 4].copy_from_slice(&col);
-        }
-    };
-
-    let bg = [18, 22, 31, 255];
-    let folder_top = [74, 158, 255, 255];
-    let folder_body = [44, 120, 224, 255];
-    let bolt = [255, 212, 71, 255];
-
-    for y in 0..h {
-        for x in 0..w {
-            // Rounded square background
-            let dx = if x < 4 { 4 - x } else if x >= w - 4 { x - (w - 5) } else { 0 };
-            let dy = if y < 4 { 4 - y } else if y >= h - 4 { y - (h - 5) } else { 0 };
-            if dx * dx + dy * dy <= 20 {
-                set_px(&mut rgba, x, y, bg);
-            }
-        }
+    if let Ok(img) = image::load_from_memory(velofm::ui::widgets::VELOFM_BRAND_ICON_PNG) {
+        let rgba = img.to_rgba8();
+        let (width, height) = (rgba.width(), rgba.height());
+        return IconData {
+            rgba: rgba.into_raw(),
+            width,
+            height,
+        };
     }
-
-    // Folder tab
-    for y in 7..11 {
-        for x in 5..15 {
-            set_px(&mut rgba, x, y, folder_top);
-        }
-    }
-    // Folder body
-    for y in 10..25 {
-        for x in 5..27 {
-            set_px(&mut rgba, x, y, if y <= 12 { folder_top } else { folder_body });
-        }
-    }
-
-    // Crisp V / lightning accent in center
-    let bolt_pixels = [
-        (17, 12), (16, 13), (17, 13), (15, 14), (16, 14),
-        (14, 15), (15, 15), (13, 16), (14, 16), (15, 16), (16, 16), (17, 16), (18, 16),
-        (15, 17), (16, 17), (17, 17), (15, 18), (16, 18),
-        (14, 19), (15, 19), (13, 20), (14, 20), (13, 21),
-    ];
-    for (x, y) in bolt_pixels {
-        set_px(&mut rgba, x, y, bolt);
-    }
-
     IconData {
-        rgba,
-        width: w as u32,
-        height: h as u32,
+        rgba: vec![0u8; 32 * 32 * 4],
+        width: 32,
+        height: 32,
     }
 }
 

@@ -645,3 +645,48 @@ pub fn attribute_toggle_card(
         .circle_filled(Pos2::new(rect.right() - 14.0, rect.center().y), 4.0, dot_col);
     resp
 }
+
+/// Embedded 256x256 PNG bytes of the VeloFM application icon.
+pub const VELOFM_BRAND_ICON_PNG: &[u8] = include_bytes!("../../assets/velofm_icon_256.png");
+
+/// Loads and caches the crisp 256x256 VeloFM brand icon as an `egui::TextureHandle`.
+pub fn brand_icon_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let cache_id = egui::Id::new("velofm_brand_icon_texture_v1");
+    if let Some(cached) = ctx.data(|d| d.get_temp::<Option<egui::TextureHandle>>(cache_id)) {
+        return cached;
+    }
+    let decoded = image::load_from_memory(VELOFM_BRAND_ICON_PNG)
+        .ok()
+        .map(|img| {
+            let rgba = img.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+            ctx.load_texture(
+                "velofm_brand_icon",
+                color_img,
+                egui::TextureOptions::LINEAR,
+            )
+        });
+    ctx.data_mut(|d| d.insert_temp(cache_id, decoded.clone()));
+    decoded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn brand_icon_assets_are_valid_multi_res_ico_and_transparent_png() {
+        let ico_bytes = include_bytes!("../../assets/velofm.ico");
+        assert!(ico_bytes.len() > 1024);
+        assert_eq!(&ico_bytes[0..4], &[0x00, 0x00, 0x01, 0x00]);
+        let frame_count = u16::from_le_bytes([ico_bytes[4], ico_bytes[5]]);
+        assert!(frame_count >= 6, "expected >= 6 ICO frames, got {frame_count}");
+
+        let img = image::load_from_memory(VELOFM_BRAND_ICON_PNG).expect("valid 256px icon PNG");
+        let rgba = img.to_rgba8();
+        assert_eq!(rgba.width(), 256);
+        assert_eq!(rgba.height(), 256);
+        assert_eq!(rgba.get_pixel(0, 0).0[3], 0, "corners must be transparent");
+    }
+}

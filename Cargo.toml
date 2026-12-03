@@ -1,6 +1,6 @@
 [package]
 name = "velofm"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 description = "Ultra-fast modern native Rust Windows File Explorer"
 authors = ["VeloFM Contributors"]

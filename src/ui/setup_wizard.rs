@@ -421,12 +421,25 @@ impl SetupWizardApp {
                                 Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 90)),
                                 egui::StrokeKind::Inside,
                             );
-                            let ir = badge_r.shrink(8.0);
                             match self.mode {
                                 WizardMode::Install => {
-                                    paint_folder_icon(ui.painter(), ir, p.accent, p.border);
+                                    if let Some(tex) = crate::ui::widgets::brand_icon_texture(ctx) {
+                                        ui.painter().image(
+                                            tex.id(),
+                                            badge_r.expand(2.0),
+                                            egui::Rect::from_min_max(
+                                                egui::Pos2::ZERO,
+                                                egui::Pos2::new(1.0, 1.0),
+                                            ),
+                                            Color32::WHITE,
+                                        );
+                                    } else {
+                                        let ir = badge_r.shrink(8.0);
+                                        paint_folder_icon(ui.painter(), ir, p.accent, p.border);
+                                    }
                                 }
                                 WizardMode::Uninstall => {
+                                    let ir = badge_r.shrink(8.0);
                                     paint_trash_icon(ui.painter(), ir, p.error);
                                 }
                             }
