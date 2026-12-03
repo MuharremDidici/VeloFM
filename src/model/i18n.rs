@@ -609,6 +609,98 @@ fn en(key: &'static str) -> &'static str {
         "update.pill_ready" => "Restart to update",
         "update.status_error" => "Update error",
 
+        // Themes (Expanded 12-Theme Engine)
+        "theme.tokyo_night" => "Tokyo Night",
+        "theme.dracula" => "Dracula",
+        "theme.gruvbox" => "Gruvbox Dark",
+        "theme.rose_pine" => "Rose Pine",
+        "theme.midnight_emerald" => "Midnight Emerald",
+        "theme.latte" => "Catppuccin Latte",
+        "theme.solarized_light" => "Solarized Light",
+        "theme.group.dark" => "Dark Themes",
+        "theme.group.light" => "Light Themes",
+        "theme.group.a11y" => "Accessibility",
+        "settings.live_preview" => "Live Theme Preview",
+        "settings.hex_accent" => "Hex Color (#RRGGBB)",
+        "settings.skip_git_network" => "Skip Git status checks on UNC network paths",
+
+        // This PC, Context Templates & Extended Navigation
+        "nav.this_pc" => "This PC",
+        "thispc.subtitle" => "Devices, Drives, Network Locations & Quick Access",
+        "thispc.devices_drives" => "Devices and Drives",
+        "thispc.network_locations" => "Network & Remote Connections",
+        "thispc.wsl_distros" => "Linux (WSL)",
+        "thispc.recent_places" => "Recent Locations",
+        "action.copy_quoted_path" => "Copy Quoted Path",
+        "action.copy_wsl_path" => "Copy WSL Path",
+        "action.new_template" => "New from Template...",
+
+        // Network & Remote Connections Suite
+        "net.hub_title" => "Network & Remote Connections",
+        "net.sidebar_section" => "NETWORK & REMOTE",
+        "net.browse_lan" => "Browse Local Network (LAN)...",
+        "net.tab.connect" => "Map / Connect",
+        "net.tab.saved" => "Mapped & Saved",
+        "net.tab.discover" => "LAN & WSL",
+        "net.proto.smb" => "SMB / Windows Share",
+        "net.proto.webdav" => "WebDAV (HTTP/HTTPS)",
+        "net.proto.ftp" => "FTP",
+        "net.proto.sftp" => "SFTP (OpenSSH)",
+        "net.drive_letter" => "Drive Letter",
+        "net.letter_none" => "(None / UNC Path)",
+        "net.host_share" => "Server / Share or URL",
+        "net.host_placeholder" => "\\\\192.168.1.10\\Shared or https://cloud.example.com/dav",
+        "net.port" => "Port",
+        "net.remote_path" => "Remote Path",
+        "net.use_credentials" => "Connect using different credentials",
+        "net.username" => "Username",
+        "net.password" => "Password (session only, never saved to disk)",
+        "net.reconnect_signin" => "Reconnect at sign-in (persistent drive)",
+        "net.save_bookmark" => "Save to Sidebar",
+        "net.display_name" => "Display Name",
+        "net.test_connection" => "Test Connection",
+        "net.connect_open" => "Connect & Open",
+        "net.windows_wizard" => "Windows Map Drive Wizard...",
+        "net.disconnect" => "Disconnect",
+        "net.copy_unc" => "Copy UNC Path",
+        "net.mapped_drives" => "Mapped Network Drives",
+        "net.saved_bookmarks" => "Saved Remote Connections",
+        "net.empty_mapped" => "No mapped network drives",
+        "net.empty_saved" => "No saved remote connections yet",
+        "net.scan_lan" => "Scan Local Network",
+        "net.scanning_lan" => "Scanning LAN hosts...",
+        "net.lan_hosts" => "Discovered LAN Hosts",
+        "net.shares_on" => "Shares on",
+        "net.map_this_share" => "Map Drive...",
+        "net.admin_share" => "Admin",
+        "net.open_remote_browser" => "Browse Remote Files",
+        "net.remote_browser_title" => "Remote File Browser",
+        "net.download_here" => "Download to Active Pane",
+        "net.upload_selected" => "Upload Selected from Pane",
+        "net.open_ssh" => "Open SSH Terminal",
+        "net.connected_toast" => "Connected to {target}",
+        "net.disconnected_toast" => "Disconnected {target}",
+        "net.hub_subtitle" => "Connect SMB shares, WebDAV, FTP, SFTP & WSL distros",
+        "net.proto.smb.short" => "Windows LAN shares & UNC",
+        "net.proto.webdav.short" => "HTTPS cloud mount",
+        "net.proto.ftp.short" => "Passive FTP client",
+        "net.proto.sftp.short" => "OpenSSH & terminal",
+
+        // Architectural UI Design Styles & Attributes
+        "style.label" => "Design Style",
+        "style.fluent" => "Modern Fluent",
+        "style.fluent.desc" => "Windows 11 Mica surface, clean hairlines & balanced rhythm",
+        "style.arc" => "Arc Spatial",
+        "style.arc.desc" => "Floating surface islands, pill tabs & soft spatial framing",
+        "style.linear" => "Linear Pro",
+        "style.linear.desc" => "Razor-sharp borders, compact precision & zero visual noise",
+        "style.bento" => "Bento Cards",
+        "style.bento.desc" => "Modular high-radius cards with clear hierarchy & breathing room",
+        "props.attr.readonly" => "Read-only",
+        "props.attr.hidden" => "Hidden",
+        "props.attr.system" => "System",
+        "props.attr.archive" => "Archive",
+
         _ => key,
     }
 }
@@ -1201,6 +1293,98 @@ fn tr_str(key: &'static str) -> &'static str {
         "update.pill_ready" => "Güncellemek için yeniden başlat",
         "update.status_error" => "Güncelleme hatası",
 
+        // Themes (Expanded 12-Theme Engine)
+        "theme.tokyo_night" => "Tokyo Night",
+        "theme.dracula" => "Dracula",
+        "theme.gruvbox" => "Gruvbox Koyu",
+        "theme.rose_pine" => "Rose Pine",
+        "theme.midnight_emerald" => "Gece Zümrüdü",
+        "theme.latte" => "Catppuccin Latte",
+        "theme.solarized_light" => "Solarized Açık",
+        "theme.group.dark" => "Koyu Temalar",
+        "theme.group.light" => "Açık Temalar",
+        "theme.group.a11y" => "Erişilebilirlik",
+        "settings.live_preview" => "Canlı Tema Önizlemesi",
+        "settings.hex_accent" => "Hex Renk (#RRGGBB)",
+        "settings.skip_git_network" => "UNC ağ yollarında Git durum kontrolünü atla",
+
+        // This PC, Context Templates & Extended Navigation
+        "nav.this_pc" => "Bu Bilgisayar",
+        "thispc.subtitle" => "Aygıtlar, Sürücüler, Ağ Konumları ve Hızlı Erişim",
+        "thispc.devices_drives" => "Aygıtlar ve Sürücüler",
+        "thispc.network_locations" => "Ağ ve Uzak Bağlantılar",
+        "thispc.wsl_distros" => "Linux (WSL)",
+        "thispc.recent_places" => "Son Konumlar",
+        "action.copy_quoted_path" => "Yolu Tırnaklı Kopyala",
+        "action.copy_wsl_path" => "WSL Yolunu Kopyala",
+        "action.new_template" => "Şablondan Yeni...",
+
+        // Network & Remote Connections Suite
+        "net.hub_title" => "Ağ ve Uzak Bağlantılar",
+        "net.sidebar_section" => "AĞ VE UZAK BAĞLANTILAR",
+        "net.browse_lan" => "Yerel Ağı (LAN) Tara...",
+        "net.tab.connect" => "Sürücü Eşle / Bağlan",
+        "net.tab.saved" => "Eşlenmiş ve Kayıtlı",
+        "net.tab.discover" => "LAN ve WSL",
+        "net.proto.smb" => "SMB / Windows Paylaşımı",
+        "net.proto.webdav" => "WebDAV (HTTP/HTTPS)",
+        "net.proto.ftp" => "FTP",
+        "net.proto.sftp" => "SFTP (OpenSSH)",
+        "net.drive_letter" => "Sürücü Harfi",
+        "net.letter_none" => "(Yok / UNC Yolu)",
+        "net.host_share" => "Sunucu / Paylaşım veya URL",
+        "net.host_placeholder" => "\\\\192.168.1.10\\Paylasim veya https://cloud.example.com/dav",
+        "net.port" => "Port",
+        "net.remote_path" => "Uzak Yol",
+        "net.use_credentials" => "Farklı kimlik bilgileriyle bağlan",
+        "net.username" => "Kullanıcı Adı",
+        "net.password" => "Parola (yalnızca oturumluk, diske kaydedilmez)",
+        "net.reconnect_signin" => "Oturum açıldığında yeniden bağlan (kalıcı sürücü)",
+        "net.save_bookmark" => "Kenar Çubuğuna Kaydet",
+        "net.display_name" => "Görünen Ad",
+        "net.test_connection" => "Bağlantıyı Test Et",
+        "net.connect_open" => "Bağlan ve Aç",
+        "net.windows_wizard" => "Windows Ağ Sürücüsü Sihirbazı...",
+        "net.disconnect" => "Bağlantıyı Kes",
+        "net.copy_unc" => "UNC Yolunu Kopyala",
+        "net.mapped_drives" => "Eşlenmiş Ağ Sürücüleri",
+        "net.saved_bookmarks" => "Kayıtlı Uzak Bağlantılar",
+        "net.empty_mapped" => "Eşlenmiş ağ sürücüsü yok",
+        "net.empty_saved" => "Henüz kayıtlı uzak bağlantı yok",
+        "net.scan_lan" => "Yerel Ağı Tara",
+        "net.scanning_lan" => "Yerel ağ cihazları taranıyor...",
+        "net.lan_hosts" => "Bulunan Yerel Ağ Cihazları",
+        "net.shares_on" => "Paylaşımlar:",
+        "net.map_this_share" => "Sürücü Eşle...",
+        "net.admin_share" => "Yönetici",
+        "net.open_remote_browser" => "Uzak Dosyaları Aç",
+        "net.remote_browser_title" => "Uzak Dosya Tarayıcısı",
+        "net.download_here" => "Etkin Panele İndir",
+        "net.upload_selected" => "Paneldeki Seçileni Yükle",
+        "net.open_ssh" => "SSH Terminali Aç",
+        "net.connected_toast" => "Bağlandı: {target}",
+        "net.disconnected_toast" => "Bağlantı kesildi: {target}",
+        "net.hub_subtitle" => "SMB paylaşımları, WebDAV, FTP, SFTP ve WSL uzak bağlantıları",
+        "net.proto.smb.short" => "Windows ağ & UNC",
+        "net.proto.webdav.short" => "HTTPS bulut diski",
+        "net.proto.ftp.short" => "Pasif FTP istemcisi",
+        "net.proto.sftp.short" => "OpenSSH & terminal",
+
+        // Mimari Arayüz Tasarım Stilleri ve Öznitelikler
+        "style.label" => "Arayüz Tasarım Stili",
+        "style.fluent" => "Modern Fluent",
+        "style.fluent.desc" => "Windows 11 yüzey derinliği, ince çizgiler ve dengeli hizalama",
+        "style.arc" => "Arc Spatial",
+        "style.arc.desc" => "Yüzen panel adacıkları, hap sekmeler ve ferah çerçeveleme",
+        "style.linear" => "Linear Pro",
+        "style.linear.desc" => "Keskin hatlar, kompakt hassasiyet ve sıfır görsel gürültü",
+        "style.bento" => "Bento Kartlar",
+        "style.bento.desc" => "Geniş köşeli modüler kartlar ve belirgin bilgi hiyerarşisi",
+        "props.attr.readonly" => "Salt Okunur",
+        "props.attr.hidden" => "Gizli",
+        "props.attr.system" => "Sistem",
+        "props.attr.archive" => "Arşiv",
+
         _ => key,
     }
 }
@@ -1300,6 +1484,20 @@ mod tests {
         for m in TerminalApp::ALL {
             assert_ne!(tr(Language::En, m.i18n_key()), m.i18n_key());
             assert_ne!(tr(Language::Tr, m.i18n_key()), m.i18n_key());
+        }
+        for theme in crate::model::ThemeKind::ALL {
+            assert_ne!(tr(Language::En, theme.i18n_key()), theme.i18n_key());
+            assert_ne!(tr(Language::Tr, theme.i18n_key()), theme.i18n_key());
+        }
+        for proto in crate::model::RemoteProtocol::ALL {
+            assert_ne!(tr(Language::En, proto.i18n_key()), proto.i18n_key());
+            assert_ne!(tr(Language::Tr, proto.i18n_key()), proto.i18n_key());
+        }
+        for style in crate::model::UiStyle::ALL {
+            assert_ne!(tr(Language::En, style.i18n_key()), style.i18n_key());
+            assert_ne!(tr(Language::Tr, style.i18n_key()), style.i18n_key());
+            assert_ne!(tr(Language::En, style.desc_key()), style.desc_key());
+            assert_ne!(tr(Language::Tr, style.desc_key()), style.desc_key());
         }
     }
 

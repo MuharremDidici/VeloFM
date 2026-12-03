@@ -112,7 +112,7 @@ pub fn render_active_tool_panel(
         ActiveTool::DirDiff => tr(lang, "diff.title"),
         ActiveTool::Archive => tr(lang, "archive.title"),
         ActiveTool::QuickJump => tr(lang, "tool.quick_jump"),
-        ActiveTool::Palette | ActiveTool::Settings => "",
+        ActiveTool::Palette | ActiveTool::Settings | ActiveTool::Network => "",
     };
 
     let screen = ctx.screen_rect();
@@ -176,7 +176,7 @@ pub fn render_active_tool_panel(
             ActiveTool::QuickJump => {
                 render_quick_jump_panel(ui, active_pane, snap, &mut actions);
             }
-            ActiveTool::Palette | ActiveTool::Settings => {}
+            ActiveTool::Palette | ActiveTool::Settings | ActiveTool::Network => {}
         });
 
     if !open {

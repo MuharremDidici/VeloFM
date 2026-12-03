@@ -1,7 +1,7 @@
 use bitflags::bitflags;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Type of filesystem entry displayed in a file pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -247,6 +247,172 @@ pub struct DriveInfo {
     pub file_system: String,
     pub total_bytes: u64,
     pub free_bytes: u64,
+    #[serde(default)]
+    pub remote_target: Option<String>,
+}
+
+/// Returns `true` when `path` is a Windows UNC network path (`\\server\share` or `\\server`)
+/// and NOT a Win32 extended-length local path (`\\?\C:\...`).
+pub fn is_unc_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    if s.starts_with(r"\\?\UNC\") {
+        return true;
+    }
+    if s.starts_with(r"\\?\") || s.starts_with(r"\\.\") {
+        return false;
+    }
+    s.starts_with(r"\\") || s.starts_with("//")
+}
+
+/// Parses a UNC path into `(server, optional_share)`.
+/// Examples:
+/// - `\\nas` -> `Some(("nas", None))`
+/// - `\\nas\media\movies` -> `Some(("nas", Some("media")))`
+pub fn parse_unc_parts(path: &Path) -> Option<(String, Option<String>)> {
+    if !is_unc_path(path) {
+        return None;
+    }
+    let raw = path.to_string_lossy();
+    let trimmed = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        rest
+    } else {
+        raw.trim_start_matches(['\\', '/'])
+    };
+    let mut parts = trimmed
+        .split(['\\', '/'])
+        .filter(|seg| !seg.is_empty());
+    let server = parts.next()?.to_string();
+    let share = parts.next().map(ToString::to_string);
+    Some((server, share))
+}
+
+/// Returns `Some(server)` if `path` refers to a UNC server root (`\\server` or `\\server\`),
+/// or `None` if it already includes a share (`\\server\share`) or is a local path.
+pub fn unc_server_root(path: &Path) -> Option<String> {
+    match parse_unc_parts(path) {
+        Some((server, None)) => Some(server),
+        _ => None,
+    }
+}
+
+/// Supported remote connection protocols in the Network Hub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum RemoteProtocol {
+    #[default]
+    Smb,
+    WebDav,
+    Ftp,
+    Sftp,
+}
+
+impl RemoteProtocol {
+    pub const ALL: [RemoteProtocol; 4] = [
+        RemoteProtocol::Smb,
+        RemoteProtocol::WebDav,
+        RemoteProtocol::Ftp,
+        RemoteProtocol::Sftp,
+    ];
+
+    pub fn default_port(self) -> u16 {
+        match self {
+            Self::Smb => 445,
+            Self::WebDav => 443,
+            Self::Ftp => 21,
+            Self::Sftp => 22,
+        }
+    }
+
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::Smb => "SMB",
+            Self::WebDav => "DAV",
+            Self::Ftp => "FTP",
+            Self::Sftp => "SFTP",
+        }
+    }
+
+    pub fn i18n_key(self) -> &'static str {
+        match self {
+            Self::Smb => "net.proto.smb",
+            Self::WebDav => "net.proto.webdav",
+            Self::Ftp => "net.proto.ftp",
+            Self::Sftp => "net.proto.sftp",
+        }
+    }
+}
+
+/// User-saved remote or network connection bookmark (passwords are never persisted).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedNetworkLocation {
+    pub id: String,
+    pub name: String,
+    pub protocol: RemoteProtocol,
+    pub host: String,
+    pub port: u16,
+    pub remote_path: String,
+    pub username: String,
+    pub drive_letter: Option<String>,
+    pub reconnect_on_startup: bool,
+}
+
+impl Default for SavedNetworkLocation {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            protocol: RemoteProtocol::Smb,
+            host: String::new(),
+            port: 445,
+            remote_path: String::new(),
+            username: String::new(),
+            drive_letter: None,
+            reconnect_on_startup: false,
+        }
+    }
+}
+
+/// SMB share returned by `NetShareEnum` on a network server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkShare {
+    pub name: String,
+    pub unc_path: String,
+    pub remark: String,
+    pub is_admin_share: bool,
+}
+
+/// Server or NAS host discovered on the LAN via `WNetOpenEnumW`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkHost {
+    pub name: String,
+    pub unc_root: String,
+    pub comment: String,
+}
+
+/// Installed Windows Subsystem for Linux distribution exposed via `\\wsl.localhost\<distro>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WslDistro {
+    pub name: String,
+    pub unc_path: PathBuf,
+    pub is_default: bool,
+}
+
+/// Directory item returned by remote FTP / SFTP sessions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteEntry {
+    pub name: String,
+    pub full_path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified: String,
+}
+
+/// Connectivity probe result shown in the Network Hub.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkTestResult {
+    pub reachable: bool,
+    pub latency_ms: Option<u64>,
+    pub message: String,
 }
 
 impl DriveInfo {
@@ -370,5 +536,30 @@ mod tests {
         entry.attributes = FileAttributes::HIDDEN;
         assert!(!entry.should_display(false, false));
         assert!(entry.should_display(true, false));
+    }
+
+    #[test]
+    fn unc_path_helpers_parse_servers_shares_and_extended_prefixes() {
+        assert!(!is_unc_path(Path::new(r"C:\Users\Gaming")));
+        assert!(!is_unc_path(Path::new(r"\\?\C:\Users\Gaming")));
+        assert!(!is_unc_path(Path::new(r"\\.\PhysicalDrive0")));
+
+        assert!(is_unc_path(Path::new(r"\\nas")));
+        assert!(is_unc_path(Path::new(r"\\nas\media\videos")));
+        assert!(is_unc_path(Path::new(r"\\?\UNC\nas\media")));
+
+        assert_eq!(
+            parse_unc_parts(Path::new(r"\\nas")),
+            Some(("nas".to_string(), None))
+        );
+        assert_eq!(
+            unc_server_root(Path::new(r"\\nas\")),
+            Some("nas".to_string())
+        );
+        assert_eq!(unc_server_root(Path::new(r"\\nas\media")), None);
+        assert_eq!(
+            parse_unc_parts(Path::new(r"\\?\UNC\fileserver\shared\docs")),
+            Some(("fileserver".to_string(), Some("shared".to_string())))
+        );
     }
 }

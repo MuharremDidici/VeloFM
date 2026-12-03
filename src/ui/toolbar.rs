@@ -1,13 +1,17 @@
 use crate::model::{tr, ActiveTool, Language, ThemeKind, UiDensity, ViewMode};
 use crate::ui::icons::{
     icon_button, paint_command_icon, paint_copy_icon, paint_folder_icon, paint_folder_plus_icon,
-    paint_nav_icon, paint_palette_icon, paint_paste_icon, paint_preview_icon, paint_rename_icon,
-    paint_settings_icon, paint_split_icon, paint_trash_icon, paint_view_icon, NavIconKind,
+    paint_linux_icon, paint_nav_icon, paint_network_icon, paint_palette_icon, paint_paste_icon,
+    paint_preview_icon, paint_rename_icon, paint_server_icon, paint_settings_icon,
+    paint_split_icon, paint_this_pc_icon, paint_trash_icon, paint_view_icon, NavIconKind,
     ViewIconKind,
 };
 use crate::ui::pane::resolve_drop_is_copy;
 use crate::ui::theme::ThemePalette;
-use crate::ui::{shared_state, DragPathsPayload, PaneState, UiAction, UiContextSnapshot};
+use crate::ui::{
+    shared_state, DragPathsPayload, NetworkHubTab, PaneState, UiAction, UiContextSnapshot,
+    VirtualView,
+};
 use egui::{
     Align, Color32, CornerRadius, DragAndDrop, Frame, Id, Key, Layout, Margin,
     PopupCloseBehavior, Pos2, Rect, RichText, Sense, Stroke, TextEdit, Vec2,
@@ -150,9 +154,9 @@ pub fn render_toolbar(
             + view_group_w
             + dual_w
             + prev_w
-            + (btn_h * 3.0) // palette, theme, settings
+            + (btn_h * 4.0) // network, palette, theme, settings
             + lang_w
-            + spacing_x * 10.0
+            + spacing_x * 11.0
             + 16.0;
 
         let bar_w = (avail_after_nav - right_fixed_w).clamp(150.0, 900.0);
@@ -160,16 +164,13 @@ pub fn render_toolbar(
         // 2. Breadcrumb / Editable Address Bar
         let addr_frame = Frame::new()
             .fill(p.bg_primary)
-            .stroke(Stroke::new(
-                1.0_f32,
-                if active_pane.address_editing {
-                    p.accent
-                } else {
-                    p.border_strong
-                },
-            ))
-            .corner_radius(CornerRadius::same(5))
-            .inner_margin(Margin::symmetric(6, 2));
+            .stroke(if active_pane.address_editing {
+                Stroke::new(1.5_f32, p.accent)
+            } else {
+                p.control_stroke()
+            })
+            .corner_radius(CornerRadius::same(p.input_radius()))
+            .inner_margin(Margin::symmetric(8, 2));
 
         let addr_resp = addr_frame.show(ui, |ui| {
             ui.set_width(bar_w);
@@ -331,18 +332,48 @@ pub fn render_toolbar(
 
                 shared_state(ui.ctx()).lock().unwrap().autocomplete_selected = autocomplete_selected;
             } else {
+                let is_this_pc = active_pane.current_tab().virtual_view == Some(VirtualView::ThisPc);
                 let current_path = active_pane.current_tab().path.clone();
                 let segments = path_breadcrumbs(&current_path);
 
                 ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    // Leading vector origin badge (This PC / WSL / UNC Server / Local Drive)
+                    let (badge_rect, _) = ui.allocate_exact_size(
+                        Vec2::splat((btn_h - 8.0).max(14.0)),
+                        Sense::hover(),
+                    );
+                    let path_lc = current_path.to_string_lossy().to_ascii_lowercase();
+                    if is_this_pc {
+                        paint_this_pc_icon(ui.painter(), badge_rect, p.accent);
+                    } else if path_lc.starts_with(r"\\wsl") {
+                        paint_linux_icon(ui.painter(), badge_rect, p.warning);
+                    } else if crate::model::is_unc_path(&current_path) {
+                        paint_server_icon(ui.painter(), badge_rect, p.info, p);
+                    } else {
+                        paint_folder_icon(ui.painter(), badge_rect, p.accent, p.border);
+                    }
+
                     egui::ScrollArea::horizontal()
                         .id_salt(("breadcrumb_scroll", pane_id))
                         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                        .max_width((bar_w - 28.0).max(60.0))
+                        .max_width((bar_w - 48.0).max(60.0))
                         .show(ui, |ui| {
                             ui.horizontal_centered(|ui| {
                                 ui.spacing_mut().item_spacing.x = 2.0;
+                                if is_this_pc {
+                                    let pc_resp = breadcrumb_segment_pill(
+                                        ui,
+                                        tr(lang, "nav.this_pc"),
+                                        true,
+                                        btn_h - 6.0,
+                                        p,
+                                    );
+                                    if pc_resp.clicked() {
+                                        actions.push(UiAction::OpenThisPc(pane_id));
+                                    }
+                                    return;
+                                }
                                 let count = segments.len();
                                 for (idx, (label, seg_path)) in segments.into_iter().enumerate() {
                                     let is_last = idx + 1 == count;
@@ -611,9 +642,9 @@ pub fn render_toolbar(
         let filter_id = Id::new(("velofm_filter_input", pane_id));
         let filter_frame = Frame::new()
             .fill(p.bg_primary)
-            .stroke(Stroke::new(1.0_f32, p.border_strong))
-            .corner_radius(CornerRadius::same(5))
-            .inner_margin(Margin::symmetric(6, 2));
+            .stroke(p.control_stroke())
+            .corner_radius(CornerRadius::same(p.input_radius()))
+            .inner_margin(Margin::symmetric(8, 2));
         filter_frame.show(ui, |ui| {
             ui.set_height(btn_h - 4.0);
             ui.horizontal_centered(|ui| {
@@ -745,8 +776,8 @@ pub fn render_toolbar(
                 .add(
                     egui::Button::new(RichText::new(lang_label).strong().color(p.text_primary))
                         .fill(p.bg_elevated)
-                        .stroke(Stroke::new(1.0_f32, p.border))
-                        .corner_radius(CornerRadius::same(5))
+                        .stroke(p.control_stroke())
+                        .corner_radius(CornerRadius::same(p.btn_radius()))
                         .min_size(Vec2::new(30.0, btn_h)),
                 )
                 .on_hover_text(tr(lang, "lang.label"))
@@ -759,7 +790,17 @@ pub fn render_toolbar(
                 actions.push(UiAction::SetLanguage(next));
             }
 
-            // Theme & Density quick menu (vector palette icon)
+            // Network & Remote Connections Hub button (`Ctrl+Shift+K`)
+            if icon_button(ui, icon_sz, true, false, p, |painter, r, col| {
+                paint_network_icon(painter, r, col);
+            })
+            .on_hover_text(format!("{} (Ctrl+Shift+K)", tr(lang, "net.hub_title")))
+            .clicked()
+            {
+                actions.push(UiAction::OpenNetworkHub(NetworkHubTab::Connect));
+            }
+
+            // Theme & Density quick menu (vector palette icon with dual-color swatches for 12 themes)
             let theme_popup_id = Id::new(("velofm_theme_menu", pane_id));
             let theme_open = ui.memory(|m| m.is_popup_open(theme_popup_id));
             let theme_btn = icon_button(ui, icon_sz, true, theme_open, p, |painter, r, col| {
@@ -775,32 +816,122 @@ pub fn render_toolbar(
                 &theme_btn,
                 PopupCloseBehavior::CloseOnClickOutside,
                 |ui| {
-                    ui.set_min_width(175.0);
-                    ui.label(
-                        RichText::new(tr(lang, "theme.label"))
-                            .strong()
-                            .color(p.text_secondary),
-                    );
-                    for t in ThemeKind::ALL {
-                        let selected = snap.theme == t;
-                        if ui.selectable_label(selected, tr(lang, t.i18n_key())).clicked() {
-                            actions.push(UiAction::SetTheme(t));
-                            ui.memory_mut(|m| m.close_popup());
-                        }
-                    }
-                    ui.separator();
-                    ui.label(
-                        RichText::new(tr(lang, "density.label"))
-                            .strong()
-                            .color(p.text_secondary),
-                    );
-                    for d in UiDensity::ALL {
-                        let selected = snap.density == d;
-                        if ui.selectable_label(selected, tr(lang, d.i18n_key())).clicked() {
-                            actions.push(UiAction::SetDensity(d));
-                            ui.memory_mut(|m| m.close_popup());
-                        }
-                    }
+                    ui.set_min_width(210.0);
+                    ui.set_max_height(460.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(460.0)
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(tr(lang, "style.label"))
+                                    .small()
+                                    .strong()
+                                    .color(p.accent),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                                for style in crate::model::UiStyle::ALL {
+                                    let active_s = snap.config.ui_style == style;
+                                    let var = if active_s {
+                                        crate::ui::widgets::ButtonVariant::SubtleAccent
+                                    } else {
+                                        crate::ui::widgets::ButtonVariant::Secondary
+                                    };
+                                    if crate::ui::widgets::modern_button_small(
+                                        ui,
+                                        tr(lang, style.i18n_key()),
+                                        var,
+                                        true,
+                                        p,
+                                    )
+                                    .clicked()
+                                    {
+                                        actions.push(UiAction::SetUiStyle(style));
+                                    }
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+                            for (group_key, group_slice) in [
+                                ("theme.group.dark", ThemeKind::DARK_THEMES.as_slice()),
+                                ("theme.group.light", ThemeKind::LIGHT_THEMES.as_slice()),
+                                ("theme.group.a11y", &[ThemeKind::HighContrast][..]),
+                            ] {
+                                ui.label(
+                                    RichText::new(tr(lang, group_key))
+                                        .small()
+                                        .strong()
+                                        .color(p.text_muted),
+                                );
+                                for &t in group_slice {
+                                    let tp = ThemePalette::from_theme(t);
+                                    let selected = snap.theme == t;
+                                    let row_clicked = ui
+                                        .horizontal(|ui| {
+                                            let (sw_r, _) = ui.allocate_exact_size(
+                                                Vec2::new(18.0, 12.0),
+                                                Sense::hover(),
+                                            );
+                                            let left_r = Rect::from_min_size(
+                                                sw_r.min,
+                                                Vec2::new(9.0, 12.0),
+                                            );
+                                            let right_r = Rect::from_min_size(
+                                                Pos2::new(sw_r.min.x + 9.0, sw_r.min.y),
+                                                Vec2::new(9.0, 12.0),
+                                            );
+                                            ui.painter().rect_filled(
+                                                left_r,
+                                                CornerRadius {
+                                                    nw: 3,
+                                                    sw: 3,
+                                                    ne: 0,
+                                                    se: 0,
+                                                },
+                                                tp.bg_primary,
+                                            );
+                                            ui.painter().rect_filled(
+                                                right_r,
+                                                CornerRadius {
+                                                    nw: 0,
+                                                    sw: 0,
+                                                    ne: 3,
+                                                    se: 3,
+                                                },
+                                                tp.accent,
+                                            );
+                                            ui.painter().rect_stroke(
+                                                sw_r,
+                                                CornerRadius::same(3),
+                                                Stroke::new(1.0_f32, p.border),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            ui.selectable_label(selected, tr(lang, t.i18n_key()))
+                                                .clicked()
+                                        })
+                                        .inner;
+                                    if row_clicked {
+                                        actions.push(UiAction::SetTheme(t));
+                                        ui.memory_mut(|m| m.close_popup());
+                                    }
+                                }
+                                ui.add_space(4.0);
+                            }
+                            ui.separator();
+                            ui.label(
+                                RichText::new(tr(lang, "density.label"))
+                                    .small()
+                                    .strong()
+                                    .color(p.text_muted),
+                            );
+                            for d in UiDensity::ALL {
+                                let selected = snap.density == d;
+                                if ui.selectable_label(selected, tr(lang, d.i18n_key())).clicked() {
+                                    actions.push(UiAction::SetDensity(d));
+                                    ui.memory_mut(|m| m.close_popup());
+                                }
+                            }
+                        });
                 },
             );
 
@@ -847,6 +978,14 @@ pub fn render_toolbar(
                     }
                     if ui.button(format!("{} (Ctrl+G)", tr(lang, "tool.quick_jump"))).clicked() {
                         actions.push(UiAction::OpenTool(ActiveTool::QuickJump));
+                        ui.memory_mut(|m| m.close_popup());
+                    }
+                    if ui.button(format!("{} (Ctrl+Shift+K)", tr(lang, "net.hub_title"))).clicked() {
+                        actions.push(UiAction::OpenNetworkHub(NetworkHubTab::Connect));
+                        ui.memory_mut(|m| m.close_popup());
+                    }
+                    if ui.button(format!("{} (Alt+Home)", tr(lang, "nav.this_pc"))).clicked() {
+                        actions.push(UiAction::OpenThisPc(pane_id));
                         ui.memory_mut(|m| m.close_popup());
                     }
                     if ui.button(format!("{} (Ctrl+B)", tr(lang, "tool.shelf"))).clicked() {
@@ -947,8 +1086,8 @@ pub fn render_toolbar(
             let vm = active_pane.current_tab().view_mode;
             Frame::new()
                 .fill(p.bg_elevated)
-                .stroke(Stroke::new(1.0_f32, p.border))
-                .corner_radius(CornerRadius::same(5))
+                .stroke(p.control_stroke())
+                .corner_radius(CornerRadius::same(p.btn_radius()))
                 .inner_margin(Margin::same(1))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -1002,6 +1141,15 @@ pub fn render_toolbar(
                 });
         });
     });
+
+    let bar_rect = ui.max_rect();
+    ui.painter().line_segment(
+        [
+            Pos2::new(bar_rect.left() - 8.0, bar_rect.bottom() + 2.0),
+            Pos2::new(bar_rect.right() + 8.0, bar_rect.bottom() + 2.0),
+        ],
+        Stroke::new(1.0_f32, p.border_subtle),
+    );
 
     actions
 }
@@ -1073,14 +1221,15 @@ fn toggle_icon_pill(
     } else {
         p.bg_elevated
     };
-    let stroke_col = if active { p.accent } else { p.border };
-    ui.painter().rect_filled(rect, CornerRadius::same(5), fill);
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(5),
-        Stroke::new(1.0_f32, stroke_col),
-        egui::StrokeKind::Inside,
-    );
+    let stroke = if active {
+        Stroke::new(1.2_f32, p.accent)
+    } else {
+        p.control_stroke()
+    };
+    let pill_r = CornerRadius::same(p.pill_radius().min(9));
+    ui.painter().rect_filled(rect, pill_r, fill);
+    ui.painter()
+        .rect_stroke(rect, pill_r, stroke, egui::StrokeKind::Inside);
 
     let icon_rect = Rect::from_min_size(
         Pos2::new(rect.left() + 8.0, rect.center().y - icon_size * 0.5),
@@ -1105,6 +1254,30 @@ fn toggle_icon_pill(
 }
 
 fn path_breadcrumbs(path: &Path) -> Vec<(String, PathBuf)> {
+    if let Some((server, share_opt)) = crate::model::parse_unc_parts(path) {
+        let mut result = Vec::new();
+        let server_root = PathBuf::from(format!("\\\\{server}"));
+        result.push((format!("\\\\{server}"), server_root.clone()));
+
+        if let Some(share) = share_opt {
+            let mut acc = PathBuf::from(format!("\\\\{server}\\{share}\\"));
+            result.push((share, acc.clone()));
+            let raw = path.to_string_lossy();
+            let trimmed = raw
+                .strip_prefix(r"\\?\UNC\")
+                .unwrap_or(raw.trim_start_matches(['\\', '/']));
+            for part in trimmed
+                .split(['\\', '/'])
+                .filter(|s| !s.is_empty())
+                .skip(2)
+            {
+                acc.push(part);
+                result.push((part.to_string(), acc.clone()));
+            }
+        }
+        return result;
+    }
+
     let mut result = Vec::new();
     let mut acc = PathBuf::new();
     for comp in path.components() {

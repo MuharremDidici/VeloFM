@@ -1,7 +1,7 @@
 use crate::model::{
     shortcut_for_id, tr, ActiveTool, Language, SortColumn, ThemeKind, UiDensity, ViewMode,
 };
-use crate::ui::{ActiveModal, PowerToolState, UiAction, UiContextSnapshot};
+use crate::ui::{ActiveModal, NetworkHubTab, PowerToolState, UiAction, UiContextSnapshot};
 use egui::{
     Align, Color32, CornerRadius, Id, Key, Layout, Margin, RichText, ScrollArea, Stroke, Vec2,
 };
@@ -67,8 +67,15 @@ fn build_commands(lang: Language, active_pane: usize) -> Vec<PaletteCommand> {
     let cat_theme = tr(lang, "palette.cat.theme");
     let cat_ws = tr(lang, "palette.cat.workspace");
 
-    vec![
+    let mut cmds = vec![
         // Navigation
+        make_cmd(
+            cat_nav,
+            tr(lang, "nav.this_pc").to_string(),
+            "this pc computer drives wsl bu bilgisayar suruculer",
+            reg_shortcut("this_pc", None),
+            UiAction::OpenThisPc(active_pane),
+        ),
         make_cmd(
             cat_nav,
             tr(lang, "nav.back").to_string(),
@@ -453,62 +460,28 @@ fn build_commands(lang: Language, active_pane: usize) -> Vec<PaletteCommand> {
             reg_shortcut("toggle_terminal", None),
             UiAction::ToggleTerminal,
         ),
-        // Themes, Density & Language
         make_cmd(
-            cat_theme,
-            format!(
-                "{}: {}",
-                tr(lang, "theme.label"),
-                tr(lang, ThemeKind::ObsidianDark.i18n_key())
-            ),
-            "theme obsidian dark koyu",
-            "",
-            UiAction::SetTheme(ThemeKind::ObsidianDark),
+            cat_tools,
+            tr(lang, "net.hub_title").to_string(),
+            "network hub remote smb webdav ftp sftp wsl ag uzak",
+            reg_shortcut("network_hub", None),
+            UiAction::OpenNetworkHub(NetworkHubTab::Connect),
         ),
         make_cmd(
-            cat_theme,
-            format!(
-                "{}: {}",
-                tr(lang, "theme.label"),
-                tr(lang, ThemeKind::FluentLight.i18n_key())
-            ),
-            "theme fluent light acik",
+            cat_tools,
+            tr(lang, "net.browse_lan").to_string(),
+            "browse lan network discovery shares yerelde ag tara",
             "",
-            UiAction::SetTheme(ThemeKind::FluentLight),
+            UiAction::OpenNetworkHub(NetworkHubTab::Discover),
         ),
         make_cmd(
-            cat_theme,
-            format!(
-                "{}: {}",
-                tr(lang, "theme.label"),
-                tr(lang, ThemeKind::CatppuccinMocha.i18n_key())
-            ),
-            "theme catppuccin mocha",
+            cat_tools,
+            tr(lang, "net.windows_wizard").to_string(),
+            "windows map network drive wizard sihirbaz",
             "",
-            UiAction::SetTheme(ThemeKind::CatppuccinMocha),
+            UiAction::OpenWindowsMapDriveDialog,
         ),
-        make_cmd(
-            cat_theme,
-            format!(
-                "{}: {}",
-                tr(lang, "theme.label"),
-                tr(lang, ThemeKind::Nord.i18n_key())
-            ),
-            "theme nord",
-            "",
-            UiAction::SetTheme(ThemeKind::Nord),
-        ),
-        make_cmd(
-            cat_theme,
-            format!(
-                "{}: {}",
-                tr(lang, "theme.label"),
-                tr(lang, ThemeKind::HighContrast.i18n_key())
-            ),
-            "theme high contrast yuksek kontrast",
-            "",
-            UiAction::SetTheme(ThemeKind::HighContrast),
-        ),
+        // Density & Language
         make_cmd(
             cat_theme,
             format!(
@@ -606,7 +579,47 @@ fn build_commands(lang: Language, active_pane: usize) -> Vec<PaletteCommand> {
             "",
             UiAction::CheckForUpdates { manual: true },
         ),
-    ]
+    ];
+
+    for theme in ThemeKind::ALL {
+        let tone_kw = if theme == ThemeKind::HighContrast {
+            "high contrast accessibility erisilebilirlik"
+        } else if theme.is_dark() {
+            "dark koyu"
+        } else {
+            "light acik"
+        };
+        cmds.push(make_cmd(
+            cat_theme,
+            format!(
+                "{}: {}",
+                tr(lang, "theme.label"),
+                tr(lang, theme.i18n_key())
+            ),
+            &format!("theme tema {} {}", tone_kw, tr(lang, theme.i18n_key()).to_lowercase()),
+            "",
+            UiAction::SetTheme(theme),
+        ));
+    }
+
+    for style in crate::model::UiStyle::ALL {
+        cmds.push(make_cmd(
+            cat_theme,
+            format!(
+                "{}: {}",
+                tr(lang, "style.label"),
+                tr(lang, style.i18n_key())
+            ),
+            &format!(
+                "style stil design tasarim layout {}",
+                tr(lang, style.i18n_key()).to_lowercase()
+            ),
+            "",
+            UiAction::SetUiStyle(style),
+        ));
+    }
+
+    cmds
 }
 
 fn cached_commands(ctx: &egui::Context, lang: Language, active_pane: usize) -> Arc<CachedCommandCatalog> {

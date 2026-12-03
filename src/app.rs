@@ -1,18 +1,18 @@
 use crate::fs_core::scanner::{cmp_ignore_case, natural_cmp};
 use crate::fs_core::{
     set_default_conflict_policy, set_git_status_enabled, set_show_system_files,
-    set_watcher_debounce_ms, set_watcher_enabled, set_worker_language, spawn_duplicate_items,
-    spawn_worker_runtime, WorkerHandle,
+    set_skip_git_on_network, set_watcher_debounce_ms, set_watcher_enabled, set_worker_language,
+    spawn_duplicate_items, spawn_worker_runtime, WorkerHandle,
 };
 use crate::model::{
     config_dir, load_config, save_config, tr, tr_fmt, ActiveTool, AggregateProperties, AppConfig,
     AutoFolderSizeMode, BackspaceAction, CliOptions, FileEntry, Language, PaneSnapshot,
-    PreviewContent, PreviewData, SortColumn, SortDirection, StartupMode, TagColor, TerminalApp,
-    TransferJob, TransferKind, TransferState, UndoAction, UpdateCheckOutcome, UpdateState,
-    ViewMode, WorkerEvent, WorkerRequest, WorkspaceSnapshot,
+    PreviewContent, PreviewData, RemoteProtocol, SavedNetworkLocation, SortColumn, SortDirection,
+    StartupMode, TagColor, TerminalApp, TransferJob, TransferKind, TransferState, UndoAction,
+    UpdateCheckOutcome, UpdateState, ViewMode, WorkerEvent, WorkerRequest, WorkspaceSnapshot,
 };
 use crate::platform::updater::{self, StagedUpdate};
-use crate::platform::windows_api;
+use crate::platform::{network, remote_fs, windows_api};
 use crate::tools::{batch_rename, search};
 use crate::ui::theme::{
     apply_theme_from_config, canvas_frame, install_system_fonts, panel_frame, sidebar_frame,
@@ -20,9 +20,9 @@ use crate::ui::theme::{
 };
 use crate::ui::{
     command_palette, modals, pane, power_panels, preview_panel, shared_state, sidebar, status_bar,
-    terminal_drawer, toolbar, ActiveModal, InlineCreateState, InlineRenameState, PaneState,
-    PowerToolState, TabState, TerminalDrawerState, ToastItem, ToastKind, UiAction,
-    UiContextSnapshot,
+    terminal_drawer, toolbar, ActiveModal, InlineCreateState, InlineRenameState, NetworkHubTab,
+    PaneState, PowerToolState, TabState, TerminalDrawerState, ToastItem, ToastKind, UiAction,
+    UiContextSnapshot, VirtualView,
 };
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use egui::{Key, Pos2, Rect, Sense, UiBuilder, Vec2, ViewportCommand};
@@ -88,6 +88,9 @@ impl VeloApp {
         }
         if let Some(theme) = cli.theme {
             config.theme = theme;
+        }
+        if let Some(style) = cli.style {
+            config.ui_style = style;
         }
         if cli.dual_pane {
             config.dual_pane = true;
@@ -186,7 +189,40 @@ impl VeloApp {
             ..Default::default()
         };
         let mut modal = None;
-        if cli.open_recycle_bin {
+        if let Some(sec) = cli.open_settings_section {
+            shared_state(&cc.egui_ctx).lock().unwrap().settings_section = sec;
+        }
+        if let Some(prop_path) = cli.open_properties.as_ref().filter(|p| p.exists()) {
+            let norm = normalize_win_path(prop_path);
+            if let Some(entry) = entry_from_path_for_properties(&norm) {
+                let is_dir = entry.is_dir();
+                let calc_dir = is_dir && config.calculate_dir_size_on_properties;
+                let symlink_target = if entry.kind.is_symlink() {
+                    std::fs::read_link(&norm).ok()
+                } else {
+                    None
+                };
+                let rename_input = entry.name.clone();
+                modal = Some(ActiveModal::Properties {
+                    entry: Box::new(entry),
+                    hashes: None,
+                    computing_hashes: false,
+                    dir_stats: None,
+                    computing_dir_size: calc_dir,
+                    symlink_target,
+                    verify_hash_input: String::new(),
+                    rename_input,
+                    attributes_error: None,
+                });
+                if calc_dir {
+                    let request_id = alloc_startup_id(&mut next_id);
+                    let _ = workers.tx.send(WorkerRequest::ComputeDirSize {
+                        request_id,
+                        path: norm,
+                    });
+                }
+            }
+        } else if cli.open_recycle_bin {
             modal = Some(ActiveModal::RecycleBin {
                 items: Vec::new(),
                 selected: HashSet::new(),
@@ -232,6 +268,14 @@ impl VeloApp {
                         respect_gitignore: true,
                         max_results: 1000,
                     });
+                }
+                ActiveTool::Network => {
+                    shared_state(&cc.egui_ctx)
+                        .lock()
+                        .unwrap()
+                        .network_hub
+                        .available_letters = network::available_drive_letters();
+                    modal = Some(ActiveModal::NetworkHub);
                 }
                 other => tools.active_tool = Some(other),
             }
@@ -337,10 +381,32 @@ impl VeloApp {
         });
     }
 
+    fn apply_dwm_chrome(&self) {
+        windows_api::apply_window_chrome(
+            0,
+            self.config.theme.is_dark(),
+            [
+                self.palette.bg_secondary.r(),
+                self.palette.bg_secondary.g(),
+                self.palette.bg_secondary.b(),
+            ],
+            [
+                self.palette.text_primary.r(),
+                self.palette.text_primary.g(),
+                self.palette.text_primary.b(),
+            ],
+            [
+                self.palette.border.r(),
+                self.palette.border.g(),
+                self.palette.border.b(),
+            ],
+        );
+    }
+
     fn reapply_theme_and_worker_config(&mut self, ctx: &egui::Context) {
         sync_worker_config(&self.config);
         self.palette = apply_theme_from_config(ctx, &self.config);
-        windows_api::set_dark_titlebar(0, self.config.theme.is_dark());
+        self.apply_dwm_chrome();
     }
 
     fn push_undo(&mut self, action: UndoAction) {
@@ -424,16 +490,30 @@ impl VeloApp {
         }
     }
 
+    fn sync_pane_watch(&self, pane_id: usize) {
+        let path = self.pane_ref(pane_id).current_tab().path.clone();
+        let _ = self
+            .workers
+            .tx
+            .send(WorkerRequest::WatchDir { pane_id, path });
+    }
+
     fn navigate_pane(&mut self, pane_id: usize, target: PathBuf, record_history: bool) {
-        let prev_path = self.pane_ref(pane_id).current_tab().path.clone();
-        if prev_path == target {
+        let (prev_path, was_virtual) = {
+            let tab = self.pane_mut(pane_id).current_tab_mut();
+            let p = tab.path.clone();
+            let v = tab.virtual_view.take().is_some();
+            (p, v)
+        };
+        if prev_path == target && !was_virtual {
             self.trigger_scan(pane_id);
             return;
         }
         {
             let pane = self.pane_mut(pane_id);
             let tab = pane.current_tab_mut();
-            if record_history {
+            tab.virtual_view = None;
+            if record_history && prev_path != target {
                 tab.back_history.push(prev_path);
                 if tab.back_history.len() > MAX_BACK_HISTORY {
                     let excess = tab.back_history.len() - MAX_BACK_HISTORY;
@@ -663,8 +743,15 @@ impl VeloApp {
                 drives,
                 known_folders,
             } => {
-                self.drives = drives;
-                self.known_folders = known_folders;
+                self.drives = drives.clone();
+                self.known_folders = known_folders.clone();
+                {
+                    let shared = shared_state(ctx);
+                    let mut g = shared.lock().unwrap();
+                    g.drives_snapshot = drives;
+                    g.known_folders_snapshot = known_folders;
+                    g.network_hub.available_letters = network::available_drive_letters();
+                }
                 self.sync_quick_jump_state(ctx);
             }
             WorkerEvent::TreeChildrenLoaded { parent, children } => {
@@ -1312,6 +1399,154 @@ impl VeloApp {
                     self.push_toast(ctx, message, ToastKind::Error);
                 }
             }
+            WorkerEvent::WslDistrosLoaded { distros } => {
+                shared_state(ctx).lock().unwrap().wsl_distros = distros;
+            }
+            WorkerEvent::NetworkDriveMapped {
+                request_id: _,
+                mapped_path,
+                open_after_connect,
+            } => {
+                {
+                    let shared = shared_state(ctx);
+                    let mut g = shared.lock().unwrap();
+                    g.network_hub.connecting = false;
+                    g.network_hub.available_letters = network::available_drive_letters();
+                    if let Err(err) = &mapped_path {
+                        g.network_hub.status_error = Some(err.clone());
+                    } else {
+                        g.network_hub.status_error = None;
+                    }
+                }
+                match mapped_path {
+                    Ok(target) => {
+                        let _ = self.workers.tx.send(WorkerRequest::RefreshDrives);
+                        self.push_toast(
+                            ctx,
+                            tr_fmt(lang, "net.connected_toast", &[("target", &target)]),
+                            ToastKind::Success,
+                        );
+                        if open_after_connect {
+                            let nav_path = PathBuf::from(&target);
+                            self.navigate_pane(self.active_pane, nav_path, true);
+                            if matches!(self.modal, Some(ActiveModal::NetworkHub)) {
+                                self.modal = None;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.push_toast(ctx, err, ToastKind::Error);
+                    }
+                }
+            }
+            WorkerEvent::NetworkDriveDisconnected { target, result } => {
+                let _ = self.workers.tx.send(WorkerRequest::RefreshDrives);
+                match result {
+                    Ok(()) => {
+                        shared_state(ctx).lock().unwrap().network_hub.available_letters =
+                            network::available_drive_letters();
+                        self.push_toast(
+                            ctx,
+                            tr_fmt(lang, "net.disconnected_toast", &[("target", &target)]),
+                            ToastKind::Success,
+                        );
+                    }
+                    Err(err) => {
+                        shared_state(ctx).lock().unwrap().network_hub.status_error =
+                            Some(err.clone());
+                        self.push_toast(ctx, err, ToastKind::Error);
+                    }
+                }
+            }
+            WorkerEvent::LanHostsDiscovered { request_id: _, hosts } => {
+                let shared = shared_state(ctx);
+                let mut g = shared.lock().unwrap();
+                g.network_hub.lan_scanning = false;
+                match hosts {
+                    Ok(list) => {
+                        g.network_hub.lan_hosts = list;
+                        g.network_hub.status_error = None;
+                    }
+                    Err(err) => {
+                        g.network_hub.status_error = Some(err);
+                    }
+                }
+            }
+            WorkerEvent::ServerSharesListed {
+                request_id: _,
+                server,
+                shares,
+            } => {
+                let shared = shared_state(ctx);
+                let mut g = shared.lock().unwrap();
+                g.network_hub.shares_loading = None;
+                match shares {
+                    Ok(list) => {
+                        g.network_hub.host_shares.insert(server, list);
+                        g.network_hub.status_error = None;
+                    }
+                    Err(err) => {
+                        g.network_hub.status_error = Some(err);
+                    }
+                }
+            }
+            WorkerEvent::NetworkTestCompleted { request_id: _, result } => {
+                let shared = shared_state(ctx);
+                let mut g = shared.lock().unwrap();
+                g.network_hub.testing = false;
+                g.network_hub.test_result = Some(result);
+            }
+            WorkerEvent::RemoteDirListed {
+                request_id: _,
+                remote_dir,
+                entries,
+            } => {
+                let shared = shared_state(ctx);
+                let mut g = shared.lock().unwrap();
+                g.remote_browser.loading = false;
+                match entries {
+                    Ok(list) => {
+                        g.remote_browser.current_dir = remote_dir.clone();
+                        g.remote_browser.path_input = remote_dir;
+                        g.remote_browser.entries = list;
+                        g.remote_browser.selected = None;
+                        g.remote_browser.error = None;
+                    }
+                    Err(err) => {
+                        g.remote_browser.error = Some(err);
+                    }
+                }
+            }
+            WorkerEvent::RemoteOpFinished {
+                request_id: _,
+                message,
+            } => {
+                match message {
+                    Ok(msg) => {
+                        self.push_toast(ctx, msg, ToastKind::Success);
+                        self.trigger_scan(self.active_pane);
+                        let rb = shared_state(ctx).lock().unwrap().remote_browser.clone();
+                        if matches!(self.modal, Some(ActiveModal::RemoteBrowser)) {
+                            shared_state(ctx).lock().unwrap().remote_browser.loading = true;
+                            let id = self.alloc_id();
+                            let _ = self.workers.tx.send(WorkerRequest::RemoteListDir {
+                                request_id: id,
+                                protocol: rb.protocol,
+                                host: rb.host,
+                                port: rb.port,
+                                username: rb.username,
+                                password: rb.password,
+                                remote_dir: rb.current_dir,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        shared_state(ctx).lock().unwrap().remote_browser.loading = false;
+                        shared_state(ctx).lock().unwrap().remote_browser.error = Some(err.clone());
+                        self.push_toast(ctx, err, ToastKind::Error);
+                    }
+                }
+            }
             WorkerEvent::Error {
                 pane_id,
                 tab_id,
@@ -1413,7 +1648,8 @@ impl VeloApp {
                 UiAction::Navigate { pane_id, path }
                 | UiAction::NavigateSiblingFolder { pane_id, path } => {
                     self.active_pane = pane_id;
-                    self.navigate_pane(pane_id, path, true);
+                    let resolved = expand_address_input(&path.to_string_lossy());
+                    self.navigate_pane(pane_id, resolved, true);
                 }
                 UiAction::RequestSiblingDirs { pane_id, parent } => {
                     let tab_id = self.pane_ref(pane_id).current_tab().id;
@@ -1501,7 +1737,9 @@ impl VeloApp {
                         let pane = self.pane_mut(pane_id);
                         if pane.tabs.len() > 1 && tab_idx < pane.tabs.len() {
                             let removed = pane.tabs.remove(tab_idx);
-                            if pane.active_tab >= pane.tabs.len() {
+                            if tab_idx < pane.active_tab {
+                                pane.active_tab -= 1;
+                            } else if pane.active_tab >= pane.tabs.len() {
                                 pane.active_tab = pane.tabs.len() - 1;
                             }
                             pane.address_input = pane.current_tab().path.display().to_string();
@@ -1512,6 +1750,7 @@ impl VeloApp {
                     };
                     if let Some(snap) = closed_snap {
                         shared_state(ctx).lock().unwrap().push_closed_tab(snap);
+                        self.sync_pane_watch(pane_id);
                     }
                 }
                 UiAction::CloseActiveTab(pane_id) => {
@@ -1531,6 +1770,7 @@ impl VeloApp {
                     };
                     if let Some(snap) = closed_snap {
                         shared_state(ctx).lock().unwrap().push_closed_tab(snap);
+                        self.sync_pane_watch(pane_id);
                     }
                 }
                 UiAction::CloseOtherTabs { pane_id, keep_idx } => {
@@ -1558,6 +1798,8 @@ impl VeloApp {
                         for s in closed {
                             g.push_closed_tab(s);
                         }
+                        drop(g);
+                        self.sync_pane_watch(pane_id);
                     }
                 }
                 UiAction::CloseTabsToRight { pane_id, from_idx } => {
@@ -1584,6 +1826,8 @@ impl VeloApp {
                         for s in closed {
                             g.push_closed_tab(s);
                         }
+                        drop(g);
+                        self.sync_pane_watch(pane_id);
                     }
                 }
                 UiAction::OpenTabInOtherPane { pane_id, tab_idx } => {
@@ -1602,28 +1846,52 @@ impl VeloApp {
                     }
                 }
                 UiAction::SelectTab { pane_id, tab_idx } => {
-                    let pane = self.pane_mut(pane_id);
-                    if tab_idx < pane.tabs.len() {
-                        pane.active_tab = tab_idx;
-                        pane.address_input = pane.current_tab().path.display().to_string();
+                    let changed = {
+                        let pane = self.pane_mut(pane_id);
+                        if tab_idx < pane.tabs.len() {
+                            pane.active_tab = tab_idx;
+                            pane.address_input = pane.current_tab().path.display().to_string();
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        self.sync_pane_watch(pane_id);
                     }
                 }
                 UiAction::NextTab(pane_id) => {
-                    let pane = self.pane_mut(pane_id);
-                    if pane.tabs.len() > 1 {
-                        pane.active_tab = (pane.active_tab + 1) % pane.tabs.len();
-                        pane.address_input = pane.current_tab().path.display().to_string();
+                    let changed = {
+                        let pane = self.pane_mut(pane_id);
+                        if pane.tabs.len() > 1 {
+                            pane.active_tab = (pane.active_tab + 1) % pane.tabs.len();
+                            pane.address_input = pane.current_tab().path.display().to_string();
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        self.sync_pane_watch(pane_id);
                     }
                 }
                 UiAction::PrevTab(pane_id) => {
-                    let pane = self.pane_mut(pane_id);
-                    if pane.tabs.len() > 1 {
-                        pane.active_tab = if pane.active_tab == 0 {
-                            pane.tabs.len() - 1
+                    let changed = {
+                        let pane = self.pane_mut(pane_id);
+                        if pane.tabs.len() > 1 {
+                            pane.active_tab = if pane.active_tab == 0 {
+                                pane.tabs.len() - 1
+                            } else {
+                                pane.active_tab - 1
+                            };
+                            pane.address_input = pane.current_tab().path.display().to_string();
+                            true
                         } else {
-                            pane.active_tab - 1
-                        };
-                        pane.address_input = pane.current_tab().path.display().to_string();
+                            false
+                        }
+                    };
+                    if changed {
+                        self.sync_pane_watch(pane_id);
                     }
                 }
                 UiAction::ReopenClosedTab(pane_id) => {
@@ -2475,6 +2743,11 @@ impl VeloApp {
                     self.reapply_theme_and_worker_config(ctx);
                     self.mark_config_dirty();
                 }
+                UiAction::SetUiStyle(style) => {
+                    self.config.ui_style = style;
+                    self.reapply_theme_and_worker_config(ctx);
+                    self.mark_config_dirty();
+                }
                 UiAction::SetCustomAccent(accent) => {
                     self.config.custom_accent = accent;
                     self.reapply_theme_and_worker_config(ctx);
@@ -2695,6 +2968,15 @@ impl VeloApp {
                 UiAction::SetEnableGitStatus(v) => {
                     self.config.enable_git_status = v;
                     set_git_status_enabled(v);
+                    self.trigger_scan(0);
+                    if self.config.dual_pane {
+                        self.trigger_scan(1);
+                    }
+                    self.mark_config_dirty();
+                }
+                UiAction::SetSkipGitOnNetwork(v) => {
+                    self.config.skip_git_on_network = v;
+                    set_skip_git_on_network(v);
                     self.trigger_scan(0);
                     if self.config.dual_pane {
                         self.trigger_scan(1);
@@ -3551,8 +3833,416 @@ impl VeloApp {
                     self.config.update_include_prereleases = v;
                     self.mark_config_dirty();
                 }
+                UiAction::OpenThisPc(pane_id) => {
+                    self.active_pane = pane_id.min(1);
+                    let pane = self.pane_mut(pane_id);
+                    pane.current_tab_mut().virtual_view = Some(VirtualView::ThisPc);
+                    pane.address_input = tr(lang, "nav.this_pc").to_string();
+                    if self.drives.is_empty() {
+                        let _ = self.workers.tx.send(WorkerRequest::RefreshDrives);
+                    }
+                }
+                UiAction::CreateTemplateFile { pane_id, extension } => {
+                    let ext_clean = extension.trim().trim_start_matches('.');
+                    let base = match ext_clean.to_ascii_lowercase().as_str() {
+                        "txt" => "New Text Document",
+                        "md" => "New Document",
+                        "json" => "New Data",
+                        "rs" => "new_module",
+                        "py" => "new_script",
+                        _ => "New File",
+                    };
+                    let pane = self.pane_ref(pane_id);
+                    let parent = pane.current_tab().path.clone();
+                    let existing: HashSet<String> = pane
+                        .current_tab()
+                        .entries
+                        .iter()
+                        .map(|e| e.name.to_ascii_lowercase())
+                        .collect();
+                    let candidate = format!("{base}.{ext_clean}");
+                    let name = if !existing.contains(&candidate.to_ascii_lowercase()) {
+                        candidate
+                    } else {
+                        let mut idx = 2usize;
+                        loop {
+                            let try_name = format!("{base} ({idx}).{ext_clean}");
+                            if !existing.contains(&try_name.to_ascii_lowercase()) {
+                                break try_name;
+                            }
+                            idx += 1;
+                        }
+                    };
+                    let _ = self.workers.tx.send(WorkerRequest::CreateFile {
+                        pane_id,
+                        parent,
+                        name,
+                    });
+                }
+                UiAction::CopyQuotedPaths(paths) => {
+                    let count = paths.len();
+                    let joined = paths
+                        .iter()
+                        .map(|p| format!("\"{}\"", p.display()))
+                        .collect::<Vec<_>>()
+                        .join("\r\n");
+                    if !joined.is_empty() {
+                        ctx.copy_text(joined);
+                        let count_s = count.to_string();
+                        self.push_toast(
+                            ctx,
+                            tr_fmt(lang, "toast.copied_paths", &[("count", &count_s)]),
+                            ToastKind::Success,
+                        );
+                    }
+                }
+                UiAction::CopyWslPaths(paths) => {
+                    let count = paths.len();
+                    let joined = paths
+                        .iter()
+                        .map(|p| windows_to_wsl_path(p))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if !joined.is_empty() {
+                        ctx.copy_text(joined);
+                        let count_s = count.to_string();
+                        self.push_toast(
+                            ctx,
+                            tr_fmt(lang, "toast.copied_paths", &[("count", &count_s)]),
+                            ToastKind::Success,
+                        );
+                    }
+                }
+                UiAction::OpenNetworkHub(tab) => {
+                    let mut should_scan_lan = false;
+                    {
+                        let shared = shared_state(ctx);
+                        let mut g = shared.lock().unwrap();
+                        g.network_hub.active_tab = tab;
+                        g.network_hub.available_letters = network::available_drive_letters();
+                        g.network_hub.status_error = None;
+                        if tab == NetworkHubTab::Discover
+                            && g.network_hub.lan_hosts.is_empty()
+                            && !g.network_hub.lan_scanning
+                        {
+                            g.network_hub.lan_scanning = true;
+                            should_scan_lan = true;
+                        }
+                    }
+                    self.modal = Some(ActiveModal::NetworkHub);
+                    if should_scan_lan {
+                        let req_id = self.alloc_id();
+                        let _ = self
+                            .workers
+                            .tx
+                            .send(WorkerRequest::DiscoverLanHosts { request_id: req_id });
+                    }
+                }
+                UiAction::OpenRemoteBrowser(loc) => {
+                    let remote_dir = if loc.remote_path.trim().is_empty() {
+                        "/".to_string()
+                    } else {
+                        loc.remote_path.trim().to_string()
+                    };
+                    let password = {
+                        let shared = shared_state(ctx);
+                        let mut g = shared.lock().unwrap();
+                        let pwd = g.remote_browser.password.clone();
+                        g.remote_browser.protocol = loc.protocol;
+                        g.remote_browser.name = loc.name.clone();
+                        g.remote_browser.host = loc.host.clone();
+                        g.remote_browser.port = if loc.port == 0 {
+                            loc.protocol.default_port()
+                        } else {
+                            loc.port
+                        };
+                        g.remote_browser.username = loc.username.clone();
+                        g.remote_browser.password = pwd.clone();
+                        g.remote_browser.current_dir = remote_dir.clone();
+                        g.remote_browser.path_input = remote_dir.clone();
+                        g.remote_browser.entries.clear();
+                        g.remote_browser.selected = None;
+                        g.remote_browser.loading = true;
+                        g.remote_browser.error = None;
+                        pwd
+                    };
+                    self.modal = Some(ActiveModal::RemoteBrowser);
+                    let req_id = self.alloc_id();
+                    let _ = self.workers.tx.send(WorkerRequest::RemoteListDir {
+                        request_id: req_id,
+                        protocol: loc.protocol,
+                        host: loc.host,
+                        port: if loc.port == 0 {
+                            loc.protocol.default_port()
+                        } else {
+                            loc.port
+                        },
+                        username: loc.username,
+                        password,
+                        remote_dir,
+                    });
+                }
+                UiAction::ConnectNetworkLocation(loc) => {
+                    if matches!(loc.protocol, RemoteProtocol::Smb | RemoteProtocol::WebDav) {
+                        let target = if let Some(letter) = &loc.drive_letter {
+                            let l = letter.trim().trim_end_matches(':');
+                            format!("{l}:\\")
+                        } else {
+                            network::normalize_remote_target(
+                                loc.protocol,
+                                &loc.host,
+                                loc.port,
+                                &loc.remote_path,
+                            )
+                        };
+                        self.navigate_pane(self.active_pane, PathBuf::from(target), true);
+                        if matches!(self.modal, Some(ActiveModal::NetworkHub)) {
+                            self.modal = None;
+                        }
+                    } else {
+                        let rb_action = UiAction::OpenRemoteBrowser(loc);
+                        self.handle_actions(ctx, vec![rb_action]);
+                    }
+                }
+                UiAction::MapNetworkDrive {
+                    drive_letter,
+                    remote_path,
+                    username,
+                    password,
+                    persistent,
+                    open_after_connect,
+                    save_bookmark,
+                } => {
+                    if let Some(bm) = save_bookmark {
+                        self.upsert_saved_network_location(bm);
+                    }
+                    let req_id = self.alloc_id();
+                    let _ = self.workers.tx.send(WorkerRequest::MapNetworkDrive {
+                        request_id: req_id,
+                        drive_letter,
+                        remote_path,
+                        username,
+                        password,
+                        persistent,
+                        open_after_connect,
+                    });
+                }
+                UiAction::DisconnectNetworkDrive { target, force } => {
+                    let _ = self
+                        .workers
+                        .tx
+                        .send(WorkerRequest::DisconnectNetworkDrive { target, force });
+                }
+                UiAction::SaveNetworkLocation(loc) => {
+                    self.upsert_saved_network_location(loc);
+                }
+                UiAction::RemoveSavedNetworkLocation(id) => {
+                    self.config.saved_network_locations.retain(|l| l.id != id);
+                    self.mark_config_dirty();
+                }
+                UiAction::DiscoverLanHosts => {
+                    let req_id = self.alloc_id();
+                    let _ = self
+                        .workers
+                        .tx
+                        .send(WorkerRequest::DiscoverLanHosts { request_id: req_id });
+                }
+                UiAction::EnumerateServerShares(server) => {
+                    let req_id = self.alloc_id();
+                    let _ = self.workers.tx.send(WorkerRequest::EnumerateServerShares {
+                        request_id: req_id,
+                        server,
+                    });
+                }
+                UiAction::TestNetworkConnection {
+                    protocol,
+                    host,
+                    port,
+                    remote_path,
+                } => {
+                    let req_id = self.alloc_id();
+                    let _ = self.workers.tx.send(WorkerRequest::TestNetworkConnection {
+                        request_id: req_id,
+                        protocol,
+                        host,
+                        port,
+                        remote_path,
+                    });
+                }
+                UiAction::OpenWindowsMapDriveDialog => {
+                    if let Err(err) = network::open_windows_map_drive_dialog() {
+                        self.push_toast(ctx, err, ToastKind::Error);
+                    }
+                }
+                UiAction::RemoteNavigate(remote_dir) => {
+                    let rb = {
+                        let shared = shared_state(ctx);
+                        let mut g = shared.lock().unwrap();
+                        g.remote_browser.loading = true;
+                        g.remote_browser.error = None;
+                        g.remote_browser.path_input = remote_dir.clone();
+                        g.remote_browser.clone()
+                    };
+                    let req_id = self.alloc_id();
+                    let _ = self.workers.tx.send(WorkerRequest::RemoteListDir {
+                        request_id: req_id,
+                        protocol: rb.protocol,
+                        host: rb.host,
+                        port: rb.port,
+                        username: rb.username,
+                        password: rb.password,
+                        remote_dir,
+                    });
+                }
+                UiAction::RemoteRefresh => {
+                    let rb = {
+                        let shared = shared_state(ctx);
+                        let mut g = shared.lock().unwrap();
+                        g.remote_browser.loading = true;
+                        g.remote_browser.error = None;
+                        g.remote_browser.clone()
+                    };
+                    let req_id = self.alloc_id();
+                    let _ = self.workers.tx.send(WorkerRequest::RemoteListDir {
+                        request_id: req_id,
+                        protocol: rb.protocol,
+                        host: rb.host,
+                        port: rb.port,
+                        username: rb.username,
+                        password: rb.password,
+                        remote_dir: rb.current_dir,
+                    });
+                }
+                UiAction::RemoteDownload { remote_file, name } => {
+                    let dest_dir = self.active_pane_ref().current_tab().path.clone();
+                    let local_dest = dest_dir.join(name);
+                    let rb = {
+                        let shared = shared_state(ctx);
+                        let mut g = shared.lock().unwrap();
+                        g.remote_browser.loading = true;
+                        g.remote_browser.error = None;
+                        g.remote_browser.clone()
+                    };
+                    let req_id = self.alloc_id();
+                    let _ = self.workers.tx.send(WorkerRequest::RemoteDownload {
+                        request_id: req_id,
+                        protocol: rb.protocol,
+                        host: rb.host,
+                        port: rb.port,
+                        username: rb.username,
+                        password: rb.password,
+                        remote_file,
+                        local_dest,
+                    });
+                }
+                UiAction::RemoteUploadSelected(pane_id) => {
+                    let selected_file = {
+                        let tab = self.pane_ref(pane_id).current_tab();
+                        primary_target_path(tab)
+                            .filter(|p| p.is_file())
+                            .or_else(|| tab.selected.iter().find(|p| p.is_file()).cloned())
+                    };
+                    if let Some(local_file) = selected_file {
+                        let rb = {
+                            let shared = shared_state(ctx);
+                            let mut g = shared.lock().unwrap();
+                            g.remote_browser.loading = true;
+                            g.remote_browser.error = None;
+                            g.remote_browser.clone()
+                        };
+                        let name = local_file
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "upload.bin".to_string());
+                        let remote_dest =
+                            remote_fs::join_remote_path(&rb.current_dir, &name);
+                        let req_id = self.alloc_id();
+                        let _ = self.workers.tx.send(WorkerRequest::RemoteUpload {
+                            request_id: req_id,
+                            protocol: rb.protocol,
+                            host: rb.host,
+                            port: rb.port,
+                            username: rb.username,
+                            password: rb.password,
+                            local_file,
+                            remote_dest,
+                        });
+                    } else {
+                        self.push_toast(
+                            ctx,
+                            tr(lang, "err.not_found"),
+                            ToastKind::Warning,
+                        );
+                    }
+                }
+                UiAction::RemoteMkdir(name) => {
+                    let rb = {
+                        let shared = shared_state(ctx);
+                        let mut g = shared.lock().unwrap();
+                        g.remote_browser.loading = true;
+                        g.remote_browser.error = None;
+                        g.remote_browser.clone()
+                    };
+                    let remote_path = remote_fs::join_remote_path(&rb.current_dir, &name);
+                    let req_id = self.alloc_id();
+                    let _ = self.workers.tx.send(WorkerRequest::RemoteMkdir {
+                        request_id: req_id,
+                        protocol: rb.protocol,
+                        host: rb.host,
+                        port: rb.port,
+                        username: rb.username,
+                        password: rb.password,
+                        remote_path,
+                    });
+                }
+                UiAction::RemoteDelete {
+                    remote_path,
+                    is_dir,
+                } => {
+                    let rb = {
+                        let shared = shared_state(ctx);
+                        let mut g = shared.lock().unwrap();
+                        g.remote_browser.loading = true;
+                        g.remote_browser.error = None;
+                        g.remote_browser.clone()
+                    };
+                    let req_id = self.alloc_id();
+                    let _ = self.workers.tx.send(WorkerRequest::RemoteDelete {
+                        request_id: req_id,
+                        protocol: rb.protocol,
+                        host: rb.host,
+                        port: rb.port,
+                        username: rb.username,
+                        password: rb.password,
+                        remote_path,
+                        is_dir,
+                    });
+                }
+                UiAction::OpenSshTerminal {
+                    host,
+                    port,
+                    username,
+                } => {
+                    if let Err(err) = remote_fs::open_ssh_terminal(&host, port, &username) {
+                        self.push_toast(ctx, err, ToastKind::Error);
+                    }
+                }
             }
         }
+    }
+
+    fn upsert_saved_network_location(&mut self, loc: SavedNetworkLocation) {
+        if let Some(existing) = self
+            .config
+            .saved_network_locations
+            .iter_mut()
+            .find(|l| l.id == loc.id || (l.protocol == loc.protocol && l.host == loc.host && l.remote_path == loc.remote_path))
+        {
+            *existing = loc;
+        } else {
+            self.config.saved_network_locations.push(loc);
+        }
+        self.mark_config_dirty();
     }
 
     fn enqueue_transfer(&mut self, kind: TransferKind, sources: Vec<PathBuf>, destination: PathBuf) {
@@ -3691,6 +4381,14 @@ impl VeloApp {
             }
             if m.ctrl && !m.shift && i.key_pressed(Key::G) {
                 open_quick_jump = true;
+                return;
+            }
+            if m.ctrl && m.shift && i.key_pressed(Key::K) {
+                actions.push(UiAction::OpenNetworkHub(NetworkHubTab::Connect));
+                return;
+            }
+            if m.alt && !m.ctrl && !m.shift && i.key_pressed(Key::Home) {
+                actions.push(UiAction::OpenThisPc(pane_id));
                 return;
             }
             if m.ctrl && i.key_pressed(Key::Backtick) {
@@ -4355,7 +5053,7 @@ impl eframe::App for VeloApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.dwm_applied_once {
             self.dwm_applied_once = true;
-            windows_api::set_dark_titlebar(0, self.config.theme.is_dark());
+            self.apply_dwm_chrome();
         }
 
         if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
@@ -4395,6 +5093,22 @@ impl eframe::App for VeloApp {
         self.handle_global_shortcuts(ctx, &mut actions);
         if let Some(msg) = self.status_message.take() {
             self.push_toast(ctx, msg, ToastKind::Info);
+        }
+
+        {
+            let active_tab = self.active_pane_ref().current_tab();
+            let active_path = active_tab.path.clone();
+            let active_virtual = active_tab.virtual_view;
+            let shared = shared_state(ctx);
+            let mut g = shared.lock().unwrap();
+            g.active_pane_path = active_path;
+            g.active_pane_virtual = active_virtual;
+            if g.drives_snapshot.len() != self.drives.len() {
+                g.drives_snapshot = self.drives.clone();
+            }
+            if g.known_folders_snapshot.len() != self.known_folders.len() {
+                g.known_folders_snapshot = self.known_folders.clone();
+            }
         }
 
         let snap = UiContextSnapshot {
@@ -4548,9 +5262,18 @@ impl eframe::App for VeloApp {
         egui::CentralPanel::default()
             .frame(canvas_frame(&self.palette))
             .show(ctx, |ui| {
+                let islands = self.palette.floating_islands();
+                let pane_island_frame = || {
+                    egui::Frame::new()
+                        .fill(self.palette.bg_primary)
+                        .stroke(self.palette.card_stroke())
+                        .corner_radius(egui::CornerRadius::same(self.palette.card_radius()))
+                        .inner_margin(egui::Margin::ZERO)
+                };
+                let mut pane_rects: [Option<Rect>; 2] = [None, None];
                 if self.config.dual_pane {
                     let avail = ui.available_rect_before_wrap();
-                    let splitter_w = 4.0_f32;
+                    let splitter_w = if islands { 8.0_f32 } else { 4.0_f32 };
                     let usable_w = (avail.width() - splitter_w).max(360.0);
                     let min_pane = 180.0_f32.min(usable_w * 0.45);
                     let left_w = (usable_w * self.dual_pane_ratio)
@@ -4565,15 +5288,28 @@ impl eframe::App for VeloApp {
                         Pos2::new(splitter_rect.max.x, avail.min.y),
                         avail.max,
                     );
+                    pane_rects = [Some(left_rect), Some(right_rect)];
 
                     ui.scope_builder(UiBuilder::new().max_rect(left_rect), |ui| {
                         ui.set_clip_rect(left_rect);
-                        actions.extend(pane::render_pane(
-                            ui,
-                            &mut self.left_pane,
-                            self.active_pane == 0,
-                            &snap,
-                        ));
+                        if islands {
+                            pane_island_frame().show(ui, |ui| {
+                                ui.set_min_size(left_rect.size());
+                                actions.extend(pane::render_pane(
+                                    ui,
+                                    &mut self.left_pane,
+                                    self.active_pane == 0,
+                                    &snap,
+                                ));
+                            });
+                        } else {
+                            actions.extend(pane::render_pane(
+                                ui,
+                                &mut self.left_pane,
+                                self.active_pane == 0,
+                                &snap,
+                            ));
+                        }
                     });
 
                     let split_resp = ui.interact(
@@ -4597,50 +5333,103 @@ impl eframe::App for VeloApp {
                     } else {
                         snap.palette.border
                     };
-                    let cx = splitter_rect.center().x;
-                    ui.painter().line_segment(
-                        [
-                            Pos2::new(cx, splitter_rect.top()),
-                            Pos2::new(cx, splitter_rect.bottom()),
-                        ],
-                        egui::Stroke::new(
-                            if split_resp.hovered() || split_resp.dragged() {
-                                2.0_f32
-                            } else {
-                                1.0_f32
-                            },
+                    if islands {
+                        let grip_h = if split_resp.hovered() || split_resp.dragged() {
+                            52.0
+                        } else {
+                            28.0
+                        };
+                        let grip_rect = Rect::from_center_size(
+                            splitter_rect.center(),
+                            Vec2::new(3.0, grip_h),
+                        );
+                        ui.painter().rect_filled(
+                            grip_rect,
+                            egui::CornerRadius::same(2),
                             line_col,
-                        ),
-                    );
+                        );
+                    } else {
+                        let cx = splitter_rect.center().x;
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(cx, splitter_rect.top()),
+                                Pos2::new(cx, splitter_rect.bottom()),
+                            ],
+                            egui::Stroke::new(
+                                if split_resp.hovered() || split_resp.dragged() {
+                                    2.0_f32
+                                } else {
+                                    1.0_f32
+                                },
+                                line_col,
+                            ),
+                        );
+                    }
 
                     ui.scope_builder(UiBuilder::new().max_rect(right_rect), |ui| {
                         ui.set_clip_rect(right_rect);
-                        actions.extend(pane::render_pane(
-                            ui,
-                            &mut self.right_pane,
-                            self.active_pane == 1,
-                            &snap,
-                        ));
+                        if islands {
+                            pane_island_frame().show(ui, |ui| {
+                                ui.set_min_size(right_rect.size());
+                                actions.extend(pane::render_pane(
+                                    ui,
+                                    &mut self.right_pane,
+                                    self.active_pane == 1,
+                                    &snap,
+                                ));
+                            });
+                        } else {
+                            actions.extend(pane::render_pane(
+                                ui,
+                                &mut self.right_pane,
+                                self.active_pane == 1,
+                                &snap,
+                            ));
+                        }
                     });
                 } else {
-                    actions.extend(pane::render_pane(
-                        ui,
-                        &mut self.left_pane,
-                        true,
-                        &snap,
-                    ));
+                    pane_rects[0] = Some(ui.max_rect());
+                    if islands {
+                        let avail_size = ui.available_size();
+                        pane_island_frame().show(ui, |ui| {
+                            ui.set_min_size(avail_size);
+                            actions.extend(pane::render_pane(
+                                ui,
+                                &mut self.left_pane,
+                                true,
+                                &snap,
+                            ));
+                        });
+                    } else {
+                        actions.extend(pane::render_pane(
+                            ui,
+                            &mut self.left_pane,
+                            true,
+                            &snap,
+                        ));
+                    }
                 }
 
-                // External OS drag-and-drop overlay & drop capture
-                let (hovered_os_files, dropped_os_files, shift_down) = ctx.input(|i| {
+                // External OS drag-and-drop overlay & drop capture (hit-tested per pane in dual-pane mode)
+                let (hovered_os_files, dropped_os_files, shift_down, pointer_pos) = ctx.input(|i| {
                     (
                         !i.raw.hovered_files.is_empty(),
                         i.raw.dropped_files.clone(),
                         i.modifiers.shift,
+                        i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()),
                     )
                 });
+                let drop_pane = if self.config.dual_pane {
+                    match (pointer_pos, pane_rects[1]) {
+                        (Some(pos), Some(r)) if r.contains(pos) => 1,
+                        (Some(pos), Some(_)) if pane_rects[0].is_some_and(|l| l.contains(pos)) => 0,
+                        _ => self.active_pane,
+                    }
+                } else {
+                    0
+                };
                 if hovered_os_files {
-                    let rect = ui.max_rect();
+                    let rect = pane_rects[drop_pane].unwrap_or_else(|| ui.max_rect());
                     ui.painter().rect_filled(
                         rect,
                         6.0,
@@ -4672,7 +5461,7 @@ impl eframe::App for VeloApp {
                         .collect();
                     if !paths.is_empty() {
                         actions.push(UiAction::ExternalFilesDropped {
-                            pane_id: self.active_pane,
+                            pane_id: drop_pane,
                             paths,
                             copy: !shift_down,
                         });
@@ -4750,6 +5539,7 @@ fn sync_worker_config(config: &AppConfig) {
     set_watcher_debounce_ms(config.watcher_debounce_ms);
     set_show_system_files(config.show_system_files);
     set_git_status_enabled(config.enable_git_status);
+    set_skip_git_on_network(config.skip_git_on_network);
     set_default_conflict_policy(config.default_conflict_policy);
 }
 
@@ -4933,17 +5723,106 @@ fn dir_title(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
+fn strip_win_extended_prefix(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 fn normalize_win_path(path: &Path) -> PathBuf {
     match std::fs::canonicalize(path) {
-        Ok(canon) => {
-            let s = canon.to_string_lossy();
-            if let Some(stripped) = s.strip_prefix(r"\\?\") {
-                PathBuf::from(stripped)
+        Ok(canon) => strip_win_extended_prefix(&canon),
+        Err(_) => strip_win_extended_prefix(path),
+    }
+}
+
+/// Expands leading `~` and `%VAR%` environment variables in user-entered paths.
+fn expand_address_input(raw: &str) -> PathBuf {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return PathBuf::new();
+    }
+    let home_expanded = if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with(r"~\")
+    {
+        if let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+            let tail = trimmed
+                .trim_start_matches('~')
+                .trim_start_matches(['/', '\\']);
+            if tail.is_empty() {
+                home.display().to_string()
             } else {
-                canon
+                home.join(tail).display().to_string()
             }
+        } else {
+            trimmed.to_string()
         }
-        Err(_) => path.to_path_buf(),
+    } else {
+        trimmed.to_string()
+    };
+
+    let mut out = String::with_capacity(home_expanded.len());
+    let mut rest = home_expanded.as_str();
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start + 1..];
+        if let Some(end) = after_start.find('%') {
+            let var_name = &after_start[..end];
+            if !var_name.is_empty() {
+                if let Ok(val) = std::env::var(var_name) {
+                    out.push_str(&val);
+                    rest = &after_start[end + 1..];
+                    continue;
+                }
+            }
+            out.push('%');
+            out.push_str(var_name);
+            out.push('%');
+            rest = &after_start[end + 1..];
+        } else {
+            out.push_str(&rest[start..]);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    PathBuf::from(out)
+}
+
+fn windows_to_wsl_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some((server, Some(_distro))) = crate::model::parse_unc_parts(path) {
+        if server.eq_ignore_ascii_case("wsl.localhost") || server.eq_ignore_ascii_case("wsl$") {
+            let trimmed = raw.trim_start_matches(['\\', '/']);
+            let mut comps = trimmed.split(['\\', '/']).filter(|s| !s.is_empty());
+            let _ = comps.next(); // server
+            let _ = comps.next(); // distro
+            let tail: Vec<&str> = comps.collect();
+            return if tail.is_empty() {
+                "/".to_string()
+            } else {
+                format!("/{}", tail.join("/"))
+            };
+        }
+        let fwd = raw.replace('\\', "/");
+        return format!("//{}", fwd.trim_start_matches('/'));
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = (bytes[0] as char).to_ascii_lowercase();
+        let rest = raw[2..].replace('\\', "/");
+        let rest = rest.trim_start_matches('/');
+        if rest.is_empty() {
+            format!("/mnt/{drive}")
+        } else {
+            format!("/mnt/{drive}/{rest}")
+        }
+    } else {
+        raw.replace('\\', "/")
     }
 }
 
@@ -5079,6 +5958,56 @@ fn filter_tab_only(tab: &mut TabState, tag_filter: Option<TagColor>) {
     tab.recompute_cached_stats();
 }
 
+fn entry_from_path_for_properties(path: &Path) -> Option<FileEntry> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    let is_symlink = meta.file_type().is_symlink();
+    let is_dir = if is_symlink {
+        std::fs::metadata(path)
+            .map(|m| m.is_dir())
+            .unwrap_or_else(|_| meta.is_dir())
+    } else {
+        meta.is_dir()
+    };
+    let kind = match (is_dir, is_symlink) {
+        (true, true) => crate::model::EntryKind::SymlinkDir,
+        (true, false) => crate::model::EntryKind::Directory,
+        (false, true) => crate::model::EntryKind::SymlinkFile,
+        (false, false) => crate::model::EntryKind::File,
+    };
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    let extension = if is_dir {
+        String::new()
+    } else {
+        path.extension()
+            .map(|e| e.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    #[cfg(windows)]
+    let attributes = {
+        use std::os::windows::fs::MetadataExt;
+        crate::model::FileAttributes::from_bits_truncate(meta.file_attributes())
+    };
+    #[cfg(not(windows))]
+    let attributes = crate::model::FileAttributes::empty();
+    let modified = meta.modified().ok().map(chrono::DateTime::<chrono::Utc>::from);
+    let created = meta.created().ok().map(chrono::DateTime::<chrono::Utc>::from);
+    Some(FileEntry {
+        name,
+        path: path.to_path_buf(),
+        kind,
+        size: if is_dir { 0 } else { meta.len() },
+        modified,
+        created,
+        extension,
+        attributes,
+        git_status: None,
+        tag: None,
+    })
+}
+
 fn sort_and_filter_tab(
     tab: &mut TabState,
     folders_first: bool,
@@ -5087,7 +6016,6 @@ fn sort_and_filter_tab(
 ) {
     let col = tab.sort_column;
     let dir = tab.sort_direction;
-    let folder_sizes = tab.folder_sizes.clone();
 
     let cmp_name = |a: &str, b: &str| {
         if natural_sort {
@@ -5097,38 +6025,48 @@ fn sort_and_filter_tab(
         }
     };
 
-    tab.entries_mut().sort_by(|a, b| {
-        if folders_first {
-            match (a.is_dir(), b.is_dir()) {
-                (true, false) => return std::cmp::Ordering::Less,
-                (false, true) => return std::cmp::Ordering::Greater,
-                _ => {}
+    {
+        let folder_sizes = &tab.folder_sizes;
+        let entries = Arc::make_mut(&mut tab.entries);
+        entries.sort_by(|a, b| {
+            if folders_first {
+                match (a.is_dir(), b.is_dir()) {
+                    (true, false) => return std::cmp::Ordering::Less,
+                    (false, true) => return std::cmp::Ordering::Greater,
+                    _ => {}
+                }
             }
-        }
-        let ord = match col {
-            SortColumn::Name => cmp_name(&a.name, &b.name),
-            SortColumn::Size => {
-                let sa = if a.is_dir() {
-                    folder_sizes.get(&a.path).copied().unwrap_or(0)
-                } else {
-                    a.size
-                };
-                let sb = if b.is_dir() {
-                    folder_sizes.get(&b.path).copied().unwrap_or(0)
-                } else {
-                    b.size
-                };
-                sa.cmp(&sb)
+            let primary = match col {
+                SortColumn::Name => cmp_name(&a.name, &b.name),
+                SortColumn::Size => {
+                    let sa = if a.is_dir() {
+                        folder_sizes.get(&a.path).copied().unwrap_or(0)
+                    } else {
+                        a.size
+                    };
+                    let sb = if b.is_dir() {
+                        folder_sizes.get(&b.path).copied().unwrap_or(0)
+                    } else {
+                        b.size
+                    };
+                    sa.cmp(&sb)
+                }
+                SortColumn::Modified => a.modified.cmp(&b.modified),
+                SortColumn::Type | SortColumn::Extension => {
+                    cmp_ignore_case(&a.extension, &b.extension)
+                }
+            };
+            let ordered = match dir {
+                SortDirection::Ascending => primary,
+                SortDirection::Descending => primary.reverse(),
+            };
+            if matches!(col, SortColumn::Name) {
+                ordered
+            } else {
+                ordered.then_with(|| cmp_name(&a.name, &b.name))
             }
-            SortColumn::Modified => a.modified.cmp(&b.modified),
-            SortColumn::Type | SortColumn::Extension => cmp_ignore_case(&a.extension, &b.extension)
-                .then_with(|| cmp_name(&a.name, &b.name)),
-        };
-        match dir {
-            SortDirection::Ascending => ord,
-            SortDirection::Descending => ord.reverse(),
-        }
-    });
+        });
+    }
 
     filter_tab_only(tab, tag_filter);
 }
@@ -5539,5 +6477,29 @@ mod tests {
             app.modal,
             Some(ActiveModal::TransferConflict { .. })
         ));
+    }
+
+    #[test]
+    fn path_helpers_normalize_unc_expand_env_and_convert_wsl() {
+        assert_eq!(
+            strip_win_extended_prefix(Path::new(r"\\?\UNC\nas\media\video")),
+            PathBuf::from(r"\\nas\media\video")
+        );
+        assert_eq!(
+            strip_win_extended_prefix(Path::new(r"\\?\C:\Users\Test")),
+            PathBuf::from(r"C:\Users\Test")
+        );
+        assert_eq!(
+            windows_to_wsl_path(Path::new(r"C:\Users\Test\file.rs")),
+            "/mnt/c/Users/Test/file.rs"
+        );
+        assert_eq!(
+            windows_to_wsl_path(Path::new(r"\\wsl.localhost\Ubuntu\home\me")),
+            "/home/me"
+        );
+        if let Ok(home) = std::env::var("USERPROFILE") {
+            assert_eq!(expand_address_input("~"), PathBuf::from(&home));
+            assert_eq!(expand_address_input("%USERPROFILE%"), PathBuf::from(&home));
+        }
     }
 }

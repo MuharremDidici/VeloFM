@@ -52,7 +52,7 @@ struct MarkdownModeState {
 fn clear_preview_tex_cache(ctx: &egui::Context) {
     let tex_cache_id = Id::new("velofm_preview_tex_cache");
     ctx.data_mut(|d| {
-        d.remove::<CachedPreviewTexture>(tex_cache_id);
+        d.remove_temp::<Option<CachedPreviewTexture>>(tex_cache_id);
     });
 }
 
@@ -236,9 +236,9 @@ fn render_preview_body(
     // Header Card
     egui::Frame::new()
         .fill(palette.bg_secondary)
-        .stroke(Stroke::new(1.0_f32, palette.border))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::same(8))
+        .stroke(palette.card_stroke())
+        .corner_radius(CornerRadius::same(palette.card_radius()))
+        .inner_margin(Margin::same(10))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.add(
@@ -295,38 +295,58 @@ fn render_preview_body(
                         actions.push(UiAction::QuickLookNext);
                     }
                 }
-                if ui
-                    .small_button(tr(lang, "action.open"))
-                    .on_hover_text(format!("{} (Enter)", tr(lang, "action.open")))
-                    .clicked()
+                if crate::ui::widgets::modern_button_small(
+                    ui,
+                    tr(lang, "action.open"),
+                    crate::ui::widgets::ButtonVariant::SubtleAccent,
+                    true,
+                    palette,
+                )
+                .on_hover_text(format!("{} (Enter)", tr(lang, "action.open")))
+                .clicked()
                 {
                     actions.push(UiAction::OpenEntry {
                         pane_id: snap.active_pane,
                         path: data.path.clone(),
                     });
                 }
-                if ui
-                    .small_button(tr(lang, "action.copy_path"))
-                    .on_hover_text(format!("{} (Ctrl+Shift+C)", tr(lang, "action.copy_path")))
-                    .clicked()
+                if crate::ui::widgets::modern_button_small(
+                    ui,
+                    tr(lang, "action.copy_path"),
+                    crate::ui::widgets::ButtonVariant::Secondary,
+                    true,
+                    palette,
+                )
+                .on_hover_text(format!("{} (Ctrl+Shift+C)", tr(lang, "action.copy_path")))
+                .clicked()
                 {
                     ui.ctx().copy_text(path_str);
                     actions.push(UiAction::CopyPathText(vec![data.path.clone()]));
                 }
                 if !is_dir
-                    && ui
-                        .small_button("#")
-                        .on_hover_text(tr(lang, "props.compute_hashes"))
-                        .clicked()
+                    && crate::ui::widgets::modern_button_small(
+                        ui,
+                        "#",
+                        crate::ui::widgets::ButtonVariant::Secondary,
+                        true,
+                        palette,
+                    )
+                    .on_hover_text(tr(lang, "props.compute_hashes"))
+                    .clicked()
                 {
                     actions.push(UiAction::ShowProperties(data.path.clone()));
                     actions.push(UiAction::ComputeHashes(data.path.clone()));
                 }
                 if !is_quick_look
-                    && ui
-                        .small_button(tr(lang, "action.properties"))
-                        .on_hover_text(format!("{} (Alt+Enter)", tr(lang, "action.properties")))
-                        .clicked()
+                    && crate::ui::widgets::modern_button_small(
+                        ui,
+                        tr(lang, "action.properties"),
+                        crate::ui::widgets::ButtonVariant::Secondary,
+                        true,
+                        palette,
+                    )
+                    .on_hover_text(format!("{} (Alt+Enter)", tr(lang, "action.properties")))
+                    .clicked()
                 {
                     actions.push(UiAction::ShowProperties(data.path.clone()));
                 }
@@ -687,7 +707,8 @@ fn render_image_preview(
 
     let tex_cache_id = Id::new("velofm_preview_tex_cache");
     let cached_hit = ui.ctx().data(|d| {
-        d.get_temp::<CachedPreviewTexture>(tex_cache_id)
+        d.get_temp::<Option<CachedPreviewTexture>>(tex_cache_id)
+            .flatten()
             .filter(|c| c.path == path && c.width == width && c.height == height)
             .map(|c| c.handle)
     });
@@ -712,12 +733,12 @@ fn render_image_preview(
         ui.ctx().data_mut(|d| {
             d.insert_temp(
                 tex_cache_id,
-                CachedPreviewTexture {
+                Some(CachedPreviewTexture {
                     path: path.to_path_buf(),
                     width,
                     height,
                     handle: handle.clone(),
-                },
+                }),
             );
         });
         handle
@@ -846,9 +867,9 @@ fn render_hex_preview(
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                     for row in rows {
                         let mut job = LayoutJob::default();
-                        if let Some((offset, rest)) = row.split_once(':') {
+                        if let Some((offset, rest)) = row.split_once(" | ") {
                             job.append(
-                                &format!("{offset}:"),
+                                offset,
                                 0.0,
                                 TextFormat {
                                     font_id: mono_font.clone(),
@@ -857,14 +878,53 @@ fn render_hex_preview(
                                 },
                             );
                             job.append(
-                                rest,
+                                " | ",
                                 0.0,
                                 TextFormat {
                                     font_id: mono_font.clone(),
-                                    color: palette.text_primary,
+                                    color: palette.text_muted,
                                     ..Default::default()
                                 },
                             );
+                            if let Some((hex_part, ascii_part)) = rest.rsplit_once(" | ") {
+                                job.append(
+                                    hex_part,
+                                    0.0,
+                                    TextFormat {
+                                        font_id: mono_font.clone(),
+                                        color: palette.text_primary,
+                                        ..Default::default()
+                                    },
+                                );
+                                job.append(
+                                    " | ",
+                                    0.0,
+                                    TextFormat {
+                                        font_id: mono_font.clone(),
+                                        color: palette.text_muted,
+                                        ..Default::default()
+                                    },
+                                );
+                                job.append(
+                                    ascii_part,
+                                    0.0,
+                                    TextFormat {
+                                        font_id: mono_font.clone(),
+                                        color: palette.text_secondary,
+                                        ..Default::default()
+                                    },
+                                );
+                            } else {
+                                job.append(
+                                    rest,
+                                    0.0,
+                                    TextFormat {
+                                        font_id: mono_font.clone(),
+                                        color: palette.text_primary,
+                                        ..Default::default()
+                                    },
+                                );
+                            }
                         } else {
                             job.append(
                                 row,

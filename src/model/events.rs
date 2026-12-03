@@ -1,7 +1,8 @@
-use crate::model::config::{AppConfig, ConflictPolicy, Language, ThemeKind};
+use crate::model::config::{AppConfig, ConflictPolicy, Language, SettingsSection, ThemeKind, UiStyle};
 use crate::model::entry::{
-    DiffStatus, DriveInfo, DuplicateEntry, FileAttributes, FileEntry, GitFileStatus, SortColumn,
-    SortDirection, SystemIntegrationStatus,
+    DiffStatus, DriveInfo, DuplicateEntry, FileAttributes, FileEntry, GitFileStatus, NetworkHost,
+    NetworkShare, NetworkTestResult, RemoteEntry, RemoteProtocol, SortColumn, SortDirection,
+    SystemIntegrationStatus, WslDistro,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -26,6 +27,7 @@ pub enum ActiveTool {
     DirDiff,
     Archive,
     QuickJump,
+    Network,
 }
 
 impl ActiveTool {
@@ -40,6 +42,7 @@ impl ActiveTool {
             "diff" | "dir-diff" => Some(Self::DirDiff),
             "archive" | "zip" => Some(Self::Archive),
             "quick-jump" | "jump" => Some(Self::QuickJump),
+            "network" | "remote" => Some(Self::Network),
             _ => None,
         }
     }
@@ -54,9 +57,12 @@ pub struct CliOptions {
     pub explorer_fallback_args: Vec<String>,
     pub lang: Option<Language>,
     pub theme: Option<ThemeKind>,
+    pub style: Option<UiStyle>,
     pub dual_pane: bool,
     pub preview: bool,
     pub open_tool: Option<ActiveTool>,
+    pub open_settings_section: Option<SettingsSection>,
+    pub open_properties: Option<PathBuf>,
     pub screenshot: Option<PathBuf>,
     pub install_default: bool,
     pub uninstall_default: bool,
@@ -126,11 +132,29 @@ impl CliOptions {
                         i += 1;
                     }
                 }
+                "--style" => {
+                    if let Some(val) = raw_args.get(i + 1) {
+                        opts.style = UiStyle::from_cli_str(val);
+                        i += 1;
+                    }
+                }
                 "--dual-pane" => opts.dual_pane = true,
                 "--preview" => opts.preview = true,
                 "--open-tool" => {
                     if let Some(val) = raw_args.get(i + 1) {
                         opts.open_tool = ActiveTool::from_cli_str(val);
+                        i += 1;
+                    }
+                }
+                "--settings-section" => {
+                    if let Some(val) = raw_args.get(i + 1) {
+                        opts.open_settings_section = SettingsSection::from_cli_str(val);
+                        i += 1;
+                    }
+                }
+                "--properties" => {
+                    if let Some(val) = raw_args.get(i + 1) {
+                        opts.open_properties = Some(PathBuf::from(clean_windows_path_arg(val)));
                         i += 1;
                     }
                 }
@@ -729,6 +753,82 @@ pub enum WorkerRequest {
     CancelJob {
         job_id: u64,
     },
+    // Network & Remote Connections
+    MapNetworkDrive {
+        request_id: u64,
+        drive_letter: Option<String>,
+        remote_path: String,
+        username: Option<String>,
+        password: Option<String>,
+        persistent: bool,
+        open_after_connect: bool,
+    },
+    DisconnectNetworkDrive {
+        target: String,
+        force: bool,
+    },
+    DiscoverLanHosts {
+        request_id: u64,
+    },
+    EnumerateServerShares {
+        request_id: u64,
+        server: String,
+    },
+    TestNetworkConnection {
+        request_id: u64,
+        protocol: RemoteProtocol,
+        host: String,
+        port: u16,
+        remote_path: String,
+    },
+    RemoteListDir {
+        request_id: u64,
+        protocol: RemoteProtocol,
+        host: String,
+        port: u16,
+        username: String,
+        password: String,
+        remote_dir: String,
+    },
+    RemoteDownload {
+        request_id: u64,
+        protocol: RemoteProtocol,
+        host: String,
+        port: u16,
+        username: String,
+        password: String,
+        remote_file: String,
+        local_dest: PathBuf,
+    },
+    RemoteUpload {
+        request_id: u64,
+        protocol: RemoteProtocol,
+        host: String,
+        port: u16,
+        username: String,
+        password: String,
+        local_file: PathBuf,
+        remote_dest: String,
+    },
+    RemoteMkdir {
+        request_id: u64,
+        protocol: RemoteProtocol,
+        host: String,
+        port: u16,
+        username: String,
+        password: String,
+        remote_path: String,
+    },
+    RemoteDelete {
+        request_id: u64,
+        protocol: RemoteProtocol,
+        host: String,
+        port: u16,
+        username: String,
+        password: String,
+        remote_path: String,
+        is_dir: bool,
+    },
 }
 
 /// Metadata describing an available GitHub release and its selected Windows installer/archive asset.
@@ -965,6 +1065,41 @@ pub enum WorkerEvent {
     UpdateFailed {
         message: String,
         cancelled: bool,
+    },
+    // Network & Remote Connections
+    WslDistrosLoaded {
+        distros: Vec<WslDistro>,
+    },
+    NetworkDriveMapped {
+        request_id: u64,
+        mapped_path: Result<String, String>,
+        open_after_connect: bool,
+    },
+    NetworkDriveDisconnected {
+        target: String,
+        result: Result<(), String>,
+    },
+    LanHostsDiscovered {
+        request_id: u64,
+        hosts: Result<Vec<NetworkHost>, String>,
+    },
+    ServerSharesListed {
+        request_id: u64,
+        server: String,
+        shares: Result<Vec<NetworkShare>, String>,
+    },
+    NetworkTestCompleted {
+        request_id: u64,
+        result: NetworkTestResult,
+    },
+    RemoteDirListed {
+        request_id: u64,
+        remote_dir: String,
+        entries: Result<Vec<RemoteEntry>, String>,
+    },
+    RemoteOpFinished {
+        request_id: u64,
+        message: Result<String, String>,
     },
     Error {
         pane_id: Option<PaneId>,

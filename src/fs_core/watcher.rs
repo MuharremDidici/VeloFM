@@ -217,6 +217,10 @@ impl DirectoryWatcher {
     }
 
     pub fn watch(&mut self, pane_id: usize, path: &Path) -> Result<(), String> {
+        if crate::model::unc_server_root(path).is_some() {
+            self.unwatch_pane(pane_id);
+            return Ok(());
+        }
         if !path.is_dir() {
             return Err(format!("Cannot watch non-directory {}", path.display()));
         }

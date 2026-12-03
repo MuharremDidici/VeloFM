@@ -66,6 +66,11 @@ pub fn set_git_status_enabled(enabled: bool) {
     git_status::set_git_status_enabled(enabled);
 }
 
+/// Controls whether background Git status checks are skipped on UNC network paths.
+pub fn set_skip_git_on_network(skip: bool) {
+    git_status::set_skip_git_on_network(skip);
+}
+
 /// Enables or disables directory watcher auto-refresh.
 pub fn set_watcher_enabled(enabled: bool) {
     WATCHER_ENABLED.store(enabled, Ordering::Relaxed);
@@ -707,12 +712,20 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                         spawn_io(move || {
                             let drives = windows_api::enumerate_drives();
                             let known_folders = windows_api::known_folders();
+                            let wsl_distros = crate::platform::network::enumerate_wsl_distros();
                             emit(
                                 &tx,
                                 &ctx_c,
                                 WorkerEvent::DrivesLoaded {
                                     drives,
                                     known_folders,
+                                },
+                            );
+                            emit(
+                                &tx,
+                                &ctx_c,
+                                WorkerEvent::WslDistrosLoaded {
+                                    distros: wsl_distros,
                                 },
                             );
                         });
@@ -2057,6 +2070,319 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                         if let Some(flag) = job_cancels.lock().unwrap().get(&job_id) {
                             flag.store(true, Ordering::Relaxed);
                         }
+                    }
+                    WorkerRequest::MapNetworkDrive {
+                        request_id,
+                        drive_letter,
+                        remote_path,
+                        username,
+                        password,
+                        persistent,
+                        open_after_connect,
+                    } => {
+                        let tx = ev_tx.clone();
+                        let ctx_c = ctx.clone();
+                        spawn_io(move || {
+                            let mapped_path = crate::platform::network::map_network_drive(
+                                drive_letter.as_deref(),
+                                &remote_path,
+                                username.as_deref(),
+                                password.as_deref(),
+                                persistent,
+                            );
+                            if mapped_path.is_ok() {
+                                windows_api::invalidate_drives_cache();
+                                let drives = windows_api::enumerate_drives();
+                                let known_folders = windows_api::known_folders();
+                                emit(
+                                    &tx,
+                                    &ctx_c,
+                                    WorkerEvent::DrivesLoaded {
+                                        drives,
+                                        known_folders,
+                                    },
+                                );
+                            }
+                            emit(
+                                &tx,
+                                &ctx_c,
+                                WorkerEvent::NetworkDriveMapped {
+                                    request_id,
+                                    mapped_path,
+                                    open_after_connect,
+                                },
+                            );
+                        });
+                    }
+                    WorkerRequest::DisconnectNetworkDrive { target, force } => {
+                        let tx = ev_tx.clone();
+                        let ctx_c = ctx.clone();
+                        spawn_io(move || {
+                            let result =
+                                crate::platform::network::disconnect_network_drive(&target, force);
+                            if result.is_ok() {
+                                windows_api::invalidate_drives_cache();
+                                let drives = windows_api::enumerate_drives();
+                                let known_folders = windows_api::known_folders();
+                                emit(
+                                    &tx,
+                                    &ctx_c,
+                                    WorkerEvent::DrivesLoaded {
+                                        drives,
+                                        known_folders,
+                                    },
+                                );
+                            }
+                            emit(
+                                &tx,
+                                &ctx_c,
+                                WorkerEvent::NetworkDriveDisconnected { target, result },
+                            );
+                        });
+                    }
+                    WorkerRequest::DiscoverLanHosts { request_id } => {
+                        let tx = ev_tx.clone();
+                        let ctx_c = ctx.clone();
+                        spawn_io(move || {
+                            let hosts = crate::platform::network::discover_lan_hosts(
+                                std::time::Duration::from_secs(4),
+                            );
+                            emit(
+                                &tx,
+                                &ctx_c,
+                                WorkerEvent::LanHostsDiscovered { request_id, hosts },
+                            );
+                        });
+                    }
+                    WorkerRequest::EnumerateServerShares { request_id, server } => {
+                        let tx = ev_tx.clone();
+                        let ctx_c = ctx.clone();
+                        spawn_io(move || {
+                            let shares = crate::platform::network::enumerate_server_shares(&server);
+                            emit(
+                                &tx,
+                                &ctx_c,
+                                WorkerEvent::ServerSharesListed {
+                                    request_id,
+                                    server,
+                                    shares,
+                                },
+                            );
+                        });
+                    }
+                    WorkerRequest::TestNetworkConnection {
+                        request_id,
+                        protocol,
+                        host,
+                        port,
+                        remote_path,
+                    } => {
+                        let tx = ev_tx.clone();
+                        let ctx_c = ctx.clone();
+                        spawn_io(move || {
+                            let result = crate::platform::network::test_connection(
+                                protocol,
+                                &host,
+                                port,
+                                &remote_path,
+                            );
+                            emit(
+                                &tx,
+                                &ctx_c,
+                                WorkerEvent::NetworkTestCompleted { request_id, result },
+                            );
+                        });
+                    }
+                    WorkerRequest::RemoteListDir {
+                        request_id,
+                        protocol,
+                        host,
+                        port,
+                        username,
+                        password,
+                        remote_dir,
+                    } => {
+                        let tx = ev_tx.clone();
+                        let ctx_c = ctx.clone();
+                        spawn_io(move || {
+                            let entries = crate::platform::remote_fs::remote_list(
+                                protocol,
+                                &host,
+                                port,
+                                &username,
+                                &password,
+                                &remote_dir,
+                            );
+                            emit(
+                                &tx,
+                                &ctx_c,
+                                WorkerEvent::RemoteDirListed {
+                                    request_id,
+                                    remote_dir,
+                                    entries,
+                                },
+                            );
+                        });
+                    }
+                    WorkerRequest::RemoteDownload {
+                        request_id,
+                        protocol,
+                        host,
+                        port,
+                        username,
+                        password,
+                        remote_file,
+                        local_dest,
+                    } => {
+                        let tx = ev_tx.clone();
+                        let ctx_c = ctx.clone();
+                        let lang = worker_language();
+                        spawn_io(move || {
+                            let res = crate::platform::remote_fs::remote_download(
+                                protocol,
+                                &host,
+                                port,
+                                &username,
+                                &password,
+                                &remote_file,
+                                &local_dest,
+                            )
+                            .map(|bytes| match lang {
+                                Language::Tr => format!(
+                                    "İndirildi: {} ({})",
+                                    local_dest.display(),
+                                    crate::model::format_bytes(bytes)
+                                ),
+                                Language::En => format!(
+                                    "Downloaded {} ({})",
+                                    local_dest.display(),
+                                    crate::model::format_bytes(bytes)
+                                ),
+                            });
+                            emit(
+                                &tx,
+                                &ctx_c,
+                                WorkerEvent::RemoteOpFinished {
+                                    request_id,
+                                    message: res,
+                                },
+                            );
+                        });
+                    }
+                    WorkerRequest::RemoteUpload {
+                        request_id,
+                        protocol,
+                        host,
+                        port,
+                        username,
+                        password,
+                        local_file,
+                        remote_dest,
+                    } => {
+                        let tx = ev_tx.clone();
+                        let ctx_c = ctx.clone();
+                        let lang = worker_language();
+                        spawn_io(move || {
+                            let res = crate::platform::remote_fs::remote_upload(
+                                protocol,
+                                &host,
+                                port,
+                                &username,
+                                &password,
+                                &local_file,
+                                &remote_dest,
+                            )
+                            .map(|bytes| match lang {
+                                Language::Tr => format!(
+                                    "Yüklendi: {remote_dest} ({})",
+                                    crate::model::format_bytes(bytes)
+                                ),
+                                Language::En => format!(
+                                    "Uploaded {remote_dest} ({})",
+                                    crate::model::format_bytes(bytes)
+                                ),
+                            });
+                            emit(
+                                &tx,
+                                &ctx_c,
+                                WorkerEvent::RemoteOpFinished {
+                                    request_id,
+                                    message: res,
+                                },
+                            );
+                        });
+                    }
+                    WorkerRequest::RemoteMkdir {
+                        request_id,
+                        protocol,
+                        host,
+                        port,
+                        username,
+                        password,
+                        remote_path,
+                    } => {
+                        let tx = ev_tx.clone();
+                        let ctx_c = ctx.clone();
+                        let lang = worker_language();
+                        spawn_io(move || {
+                            let res = crate::platform::remote_fs::remote_mkdir(
+                                protocol,
+                                &host,
+                                port,
+                                &username,
+                                &password,
+                                &remote_path,
+                            )
+                            .map(|()| match lang {
+                                Language::Tr => format!("Uzak klasör oluşturuldu: {remote_path}"),
+                                Language::En => format!("Created remote folder: {remote_path}"),
+                            });
+                            emit(
+                                &tx,
+                                &ctx_c,
+                                WorkerEvent::RemoteOpFinished {
+                                    request_id,
+                                    message: res,
+                                },
+                            );
+                        });
+                    }
+                    WorkerRequest::RemoteDelete {
+                        request_id,
+                        protocol,
+                        host,
+                        port,
+                        username,
+                        password,
+                        remote_path,
+                        is_dir,
+                    } => {
+                        let tx = ev_tx.clone();
+                        let ctx_c = ctx.clone();
+                        let lang = worker_language();
+                        spawn_io(move || {
+                            let res = crate::platform::remote_fs::remote_delete(
+                                protocol,
+                                &host,
+                                port,
+                                &username,
+                                &password,
+                                &remote_path,
+                                is_dir,
+                            )
+                            .map(|()| match lang {
+                                Language::Tr => format!("Uzak öğe silindi: {remote_path}"),
+                                Language::En => format!("Deleted remote item: {remote_path}"),
+                            });
+                            emit(
+                                &tx,
+                                &ctx_c,
+                                WorkerEvent::RemoteOpFinished {
+                                    request_id,
+                                    message: res,
+                                },
+                            );
+                        });
                     }
                 }
             }

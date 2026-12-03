@@ -1,4 +1,6 @@
-use crate::model::entry::{SortColumn, SortDirection, TagColor, ViewMode};
+use crate::model::entry::{
+    SavedNetworkLocation, SortColumn, SortDirection, TagColor, ViewMode,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -8,19 +10,50 @@ use std::path::{Path, PathBuf};
 pub enum ThemeKind {
     #[default]
     ObsidianDark,
-    FluentLight,
     CatppuccinMocha,
     Nord,
+    TokyoNight,
+    Dracula,
+    GruvboxDark,
+    RosePine,
+    MidnightEmerald,
+    FluentLight,
+    CatppuccinLatte,
+    SolarizedLight,
     HighContrast,
 }
 
 impl ThemeKind {
-    pub const ALL: [ThemeKind; 5] = [
+    pub const ALL: [ThemeKind; 12] = [
         ThemeKind::ObsidianDark,
-        ThemeKind::FluentLight,
         ThemeKind::CatppuccinMocha,
         ThemeKind::Nord,
+        ThemeKind::TokyoNight,
+        ThemeKind::Dracula,
+        ThemeKind::GruvboxDark,
+        ThemeKind::RosePine,
+        ThemeKind::MidnightEmerald,
+        ThemeKind::FluentLight,
+        ThemeKind::CatppuccinLatte,
+        ThemeKind::SolarizedLight,
         ThemeKind::HighContrast,
+    ];
+
+    pub const DARK_THEMES: [ThemeKind; 8] = [
+        ThemeKind::ObsidianDark,
+        ThemeKind::CatppuccinMocha,
+        ThemeKind::Nord,
+        ThemeKind::TokyoNight,
+        ThemeKind::Dracula,
+        ThemeKind::GruvboxDark,
+        ThemeKind::RosePine,
+        ThemeKind::MidnightEmerald,
+    ];
+
+    pub const LIGHT_THEMES: [ThemeKind; 3] = [
+        ThemeKind::FluentLight,
+        ThemeKind::CatppuccinLatte,
+        ThemeKind::SolarizedLight,
     ];
 
     pub fn from_cli_str(s: &str) -> Option<Self> {
@@ -29,22 +62,86 @@ impl ThemeKind {
             "light" | "fluent" | "fluent-light" => Some(Self::FluentLight),
             "mocha" | "catppuccin" | "catppuccin-mocha" => Some(Self::CatppuccinMocha),
             "nord" => Some(Self::Nord),
+            "tokyo" | "tokyo-night" | "tokyonight" => Some(Self::TokyoNight),
+            "dracula" => Some(Self::Dracula),
+            "gruvbox" | "gruvbox-dark" => Some(Self::GruvboxDark),
+            "rose" | "rose-pine" | "rosepine" => Some(Self::RosePine),
+            "emerald" | "midnight" | "midnight-emerald" => Some(Self::MidnightEmerald),
+            "latte" | "catppuccin-latte" => Some(Self::CatppuccinLatte),
+            "solarized" | "solarized-light" => Some(Self::SolarizedLight),
             "hc" | "high-contrast" | "high_contrast" => Some(Self::HighContrast),
             _ => None,
         }
     }
 
     pub fn is_dark(self) -> bool {
-        !matches!(self, Self::FluentLight)
+        !matches!(
+            self,
+            Self::FluentLight | Self::CatppuccinLatte | Self::SolarizedLight
+        )
     }
 
     pub fn i18n_key(self) -> &'static str {
         match self {
             Self::ObsidianDark => "theme.dark",
-            Self::FluentLight => "theme.light",
             Self::CatppuccinMocha => "theme.mocha",
             Self::Nord => "theme.nord",
+            Self::TokyoNight => "theme.tokyo_night",
+            Self::Dracula => "theme.dracula",
+            Self::GruvboxDark => "theme.gruvbox",
+            Self::RosePine => "theme.rose_pine",
+            Self::MidnightEmerald => "theme.midnight_emerald",
+            Self::FluentLight => "theme.light",
+            Self::CatppuccinLatte => "theme.latte",
+            Self::SolarizedLight => "theme.solarized_light",
             Self::HighContrast => "theme.hc",
+        }
+    }
+}
+
+/// Architectural visual design style governing geometry, surfaces, and tab/island layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum UiStyle {
+    #[default]
+    ModernFluent,
+    ArcSpatial,
+    LinearMinimal,
+    BentoCards,
+}
+
+impl UiStyle {
+    pub const ALL: [UiStyle; 4] = [
+        UiStyle::ModernFluent,
+        UiStyle::ArcSpatial,
+        UiStyle::LinearMinimal,
+        UiStyle::BentoCards,
+    ];
+
+    pub fn from_cli_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fluent" | "modern" | "modern-fluent" | "win11" => Some(Self::ModernFluent),
+            "arc" | "spatial" | "glass" | "arc-spatial" => Some(Self::ArcSpatial),
+            "linear" | "minimal" | "linear-minimal" => Some(Self::LinearMinimal),
+            "bento" | "cards" | "bento-cards" => Some(Self::BentoCards),
+            _ => None,
+        }
+    }
+
+    pub fn i18n_key(self) -> &'static str {
+        match self {
+            Self::ModernFluent => "style.fluent",
+            Self::ArcSpatial => "style.arc",
+            Self::LinearMinimal => "style.linear",
+            Self::BentoCards => "style.bento",
+        }
+    }
+
+    pub fn desc_key(self) -> &'static str {
+        match self {
+            Self::ModernFluent => "style.fluent.desc",
+            Self::ArcSpatial => "style.arc.desc",
+            Self::LinearMinimal => "style.linear.desc",
+            Self::BentoCards => "style.bento.desc",
         }
     }
 }
@@ -490,6 +587,21 @@ impl SettingsSection {
             Self::About => "settings.sec.about",
         }
     }
+
+    pub fn from_cli_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "general" => Some(Self::General),
+            "appearance" | "theme" | "style" => Some(Self::Appearance),
+            "browsing" | "views" => Some(Self::Browsing),
+            "fileops" | "file-ops" | "safety" => Some(Self::FileOps),
+            "performance" | "cache" => Some(Self::Performance),
+            "preview" | "terminal" => Some(Self::PreviewTerminal),
+            "shortcuts" => Some(Self::Shortcuts),
+            "system" => Some(Self::System),
+            "about" => Some(Self::About),
+            _ => None,
+        }
+    }
 }
 
 /// Unified shortcut grouping shared between Settings -> Shortcuts and Command Palette.
@@ -606,6 +718,12 @@ pub const SHORTCUT_REGISTRY: &[ShortcutDef] = &[
         category: ShortcutCategory::Navigation,
         keys: "Ctrl+G",
         description_key: "tool.quick_jump",
+    },
+    ShortcutDef {
+        id: "this_pc",
+        category: ShortcutCategory::Navigation,
+        keys: "Alt+Home",
+        description_key: "nav.this_pc",
     },
     ShortcutDef {
         id: "open_selected",
@@ -815,6 +933,12 @@ pub const SHORTCUT_REGISTRY: &[ShortcutDef] = &[
         keys: "Alt+Shift+S",
         description_key: "tool.folder_sizes",
     },
+    ShortcutDef {
+        id: "network_hub",
+        category: ShortcutCategory::Tools,
+        keys: "Ctrl+Shift+K",
+        description_key: "net.hub_title",
+    },
     // Terminal
     ShortcutDef {
         id: "toggle_terminal",
@@ -903,6 +1027,7 @@ pub struct AppConfig {
 
     // 2. Appearance
     pub theme: ThemeKind,
+    pub ui_style: UiStyle,
     pub custom_accent: Option<[u8; 3]>,
     pub density: UiDensity,
     pub font_scale: f32,
@@ -943,6 +1068,7 @@ pub struct AppConfig {
     pub enable_dir_watcher: bool,
     pub watcher_debounce_ms: u64,
     pub enable_git_status: bool,
+    pub skip_git_on_network: bool,
     pub skip_cloud_placeholders: bool,
 
     // 6. Preview & Terminal
@@ -968,6 +1094,7 @@ pub struct AppConfig {
     pub pinned: Vec<PinnedItem>,
     pub tags: HashMap<PathBuf, TagColor>,
     pub workspaces: Vec<WorkspaceSnapshot>,
+    pub saved_network_locations: Vec<SavedNetworkLocation>,
     pub recent_paths: Vec<PathBuf>,
     pub window_width: f32,
     pub window_height: f32,
@@ -988,6 +1115,7 @@ impl Default for AppConfig {
 
             // 2. Appearance
             theme: ThemeKind::ObsidianDark,
+            ui_style: UiStyle::ModernFluent,
             custom_accent: None,
             density: UiDensity::Default,
             font_scale: 1.0,
@@ -1028,6 +1156,7 @@ impl Default for AppConfig {
             enable_dir_watcher: true,
             watcher_debounce_ms: 120,
             enable_git_status: true,
+            skip_git_on_network: true,
             skip_cloud_placeholders: true,
 
             // 6. Preview & Terminal
@@ -1053,6 +1182,7 @@ impl Default for AppConfig {
             pinned: Vec::new(),
             tags: HashMap::new(),
             workspaces: Vec::new(),
+            saved_network_locations: Vec::new(),
             recent_paths: Vec::new(),
             window_width: 1360.0,
             window_height: 840.0,
@@ -1125,6 +1255,7 @@ impl AppConfig {
             }
             SettingsSection::Appearance => {
                 self.theme = def.theme;
+                self.ui_style = def.ui_style;
                 self.custom_accent = def.custom_accent;
                 self.density = def.density;
                 self.font_scale = def.font_scale;
@@ -1165,6 +1296,7 @@ impl AppConfig {
                 self.enable_dir_watcher = def.enable_dir_watcher;
                 self.watcher_debounce_ms = def.watcher_debounce_ms;
                 self.enable_git_status = def.enable_git_status;
+                self.skip_git_on_network = def.skip_git_on_network;
                 self.skip_cloud_placeholders = def.skip_cloud_placeholders;
             }
             SettingsSection::PreviewTerminal => {
@@ -1339,5 +1471,25 @@ window_height = 900.0
             assert!(!def.description_key.is_empty());
         }
         assert!(shortcuts_registry().len() >= 35);
+    }
+
+    #[test]
+    fn ui_style_parses_cli_and_roundtrips_toml() {
+        assert_eq!(UiStyle::from_cli_str("fluent"), Some(UiStyle::ModernFluent));
+        assert_eq!(UiStyle::from_cli_str("arc"), Some(UiStyle::ArcSpatial));
+        assert_eq!(UiStyle::from_cli_str("linear"), Some(UiStyle::LinearMinimal));
+        assert_eq!(UiStyle::from_cli_str("bento"), Some(UiStyle::BentoCards));
+        assert_eq!(UiStyle::from_cli_str("unknown"), None);
+
+        let mut cfg = AppConfig {
+            ui_style: UiStyle::ArcSpatial,
+            ..Default::default()
+        };
+        let raw = toml::to_string_pretty(&cfg).expect("serialize");
+        let parsed: AppConfig = toml::from_str(&raw).expect("deserialize");
+        assert_eq!(parsed.ui_style, UiStyle::ArcSpatial);
+
+        cfg.reset_section(SettingsSection::Appearance);
+        assert_eq!(cfg.ui_style, UiStyle::ModernFluent);
     }
 }

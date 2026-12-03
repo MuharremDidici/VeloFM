@@ -3,10 +3,14 @@ use crate::model::{
     FileEntry, Language, SortColumn, SortDirection, TagColor, ViewMode,
 };
 use crate::ui::icons::{
-    paint_cut_badge, paint_entry_icon_ex, paint_folder_icon, paint_git_pill, paint_tag_dot,
+    paint_cloud_icon, paint_cut_badge, paint_disconnect_icon, paint_drive_icon,
+    paint_entry_icon_ex, paint_folder_icon, paint_git_pill, paint_known_folder_icon,
+    paint_linux_icon, paint_network_icon, paint_server_icon, paint_symlink_arrow, paint_tag_dot,
+    paint_this_pc_icon, KnownFolderKind,
 };
 use crate::ui::{
-    shared_state, DragPathsPayload, InlineRenameState, TabState, UiAction, UiContextSnapshot,
+    shared_state, DragPathsPayload, InlineRenameState, NetworkHubTab, TabState, UiAction,
+    UiContextSnapshot, VirtualView,
 };
 use chrono::{DateTime, Local, Utc};
 use crossbeam_channel::{unbounded, Receiver, Sender};
@@ -22,6 +26,7 @@ use std::sync::{Arc, Mutex};
 
 const THUMB_MAX_PENDING: usize = 6;
 const THUMB_FAILED_CAP: usize = 512;
+const THUMB_UNC_MAX_BYTES: u64 = 2 * 1024 * 1024;
 
 struct DecodedThumb {
     generation: u64,
@@ -33,8 +38,8 @@ struct DecodedThumb {
 
 struct ThumbnailCache {
     generation: u64,
-    textures: HashMap<PathBuf, TextureHandle>,
-    lru: VecDeque<PathBuf>,
+    access_tick: u64,
+    textures: HashMap<PathBuf, (TextureHandle, u64)>,
     pending: HashSet<PathBuf>,
     failed: HashSet<PathBuf>,
     failed_order: VecDeque<PathBuf>,
@@ -47,8 +52,8 @@ impl Default for ThumbnailCache {
         let (tx, rx) = unbounded();
         Self {
             generation: 0,
+            access_tick: 0,
             textures: HashMap::new(),
-            lru: VecDeque::new(),
             pending: HashSet::new(),
             failed: HashSet::new(),
             failed_order: VecDeque::new(),
@@ -61,8 +66,8 @@ impl Default for ThumbnailCache {
 impl ThumbnailCache {
     fn clear(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+        self.access_tick = 0;
         self.textures.clear();
-        self.lru.clear();
         self.pending.clear();
         self.failed.clear();
         self.failed_order.clear();
@@ -79,21 +84,18 @@ impl ThumbnailCache {
         }
     }
 
-    fn touch_lru(&mut self, path: &Path) {
-        if let Some(pos) = self.lru.iter().position(|p| p == path) {
-            if pos + 1 < self.lru.len() {
-                if let Some(item) = self.lru.remove(pos) {
-                    self.lru.push_back(item);
-                }
-            }
-        }
-    }
-
     fn evict_to_capacity(&mut self, capacity: usize) {
         let cap = capacity.clamp(16, 2048);
-        while self.lru.len() > cap {
-            if let Some(old) = self.lru.pop_front() {
-                self.textures.remove(&old);
+        while self.textures.len() > cap {
+            if let Some(oldest_key) = self
+                .textures
+                .iter()
+                .min_by_key(|(_, (_, tick))| *tick)
+                .map(|(k, _)| k.clone())
+            {
+                self.textures.remove(&oldest_key);
+            } else {
+                break;
             }
         }
     }
@@ -114,11 +116,8 @@ impl ThumbnailCache {
                 img,
                 TextureOptions::LINEAR,
             );
-            if self.textures.insert(item.path.clone(), tex).is_none() {
-                self.lru.push_back(item.path);
-            } else {
-                self.touch_lru(&item.path);
-            }
+            self.access_tick = self.access_tick.wrapping_add(1);
+            self.textures.insert(item.path, (tex, self.access_tick));
         }
         self.evict_to_capacity(capacity);
     }
@@ -129,13 +128,17 @@ impl ThumbnailCache {
         path: &Path,
         file_size: u64,
         max_file_mb: u64,
-    ) -> Option<&TextureHandle> {
-        if self.textures.contains_key(path) {
-            self.touch_lru(path);
-            return self.textures.get(path);
+    ) -> Option<TextureHandle> {
+        if let Some((tex, tick)) = self.textures.get_mut(path) {
+            self.access_tick = self.access_tick.wrapping_add(1);
+            *tick = self.access_tick;
+            return Some(tex.clone());
         }
         let max_bytes = max_file_mb.saturating_mul(1024 * 1024);
         if max_bytes > 0 && file_size > max_bytes {
+            return None;
+        }
+        if crate::model::is_unc_path(path) && file_size > THUMB_UNC_MAX_BYTES {
             return None;
         }
         if !self.pending.contains(path)
@@ -147,9 +150,13 @@ impl ThumbnailCache {
             let tx = self.tx.clone();
             let ctx_clone = ctx.clone();
             let generation = self.generation;
-            rayon::spawn(move || {
-                let decoded = match image::open(&path_buf) {
-                    Ok(img) => {
+            crate::fs_core::spawn_io(move || {
+                let decoded_img = image::ImageReader::open(&path_buf)
+                    .ok()
+                    .and_then(|r| r.with_guessed_format().ok())
+                    .and_then(|r| r.decode().ok());
+                let decoded = match decoded_img {
+                    Some(img) => {
                         let thumb = img.thumbnail(96, 96).to_rgba8();
                         let w = thumb.width() as usize;
                         let h = thumb.height() as usize;
@@ -161,7 +168,7 @@ impl ThumbnailCache {
                             rgba: thumb.into_raw(),
                         }
                     }
-                    Err(_) => DecodedThumb {
+                    None => DecodedThumb {
                         generation,
                         path: path_buf,
                         width: 0,
@@ -304,7 +311,12 @@ pub fn render_file_view(
 
     // Clear hovered drop target from previous frame
     let drop_target_id = Id::new("velofm_hovered_drop_dir");
-    ui.ctx().data_mut(|d| d.remove::<PathBuf>(drop_target_id));
+    ui.ctx().data_mut(|d| d.remove_temp::<PathBuf>(drop_target_id));
+
+    if tab.virtual_view == Some(VirtualView::ThisPc) {
+        render_this_pc_dashboard(ui, pane_id, snap, &mut actions);
+        return actions;
+    }
 
     if tab.filtered_indices.is_empty() {
         render_empty_or_loading_state(ui, pane_id, tab, snap, &mut actions);
@@ -736,6 +748,16 @@ fn render_details_table(
                         is_cut,
                         snap.config.show_folder_icons_color,
                     );
+                    if entry.kind.is_symlink() {
+                        paint_symlink_arrow(ui.painter(), icon_rect, p);
+                    }
+                    if entry.attributes.is_cloud_only() {
+                        let c_rect = Rect::from_min_size(
+                            Pos2::new(icon_rect.right() - 8.0, icon_rect.top() - 1.0),
+                            Vec2::splat(9.0),
+                        );
+                        paint_cloud_icon(ui.painter(), c_rect, p.info);
+                    }
 
                     if is_renaming {
                         if let Some(ref mut ren) = inline_rename {
@@ -912,10 +934,18 @@ fn render_details_table(
                 if first_visible_row.is_none() {
                     first_visible_row = Some((vis_idx, row_resp.rect.top()));
                 }
-                if is_cursor && !is_selected {
+                let row_radius = CornerRadius::same(p.btn_radius().min(7));
+                if is_selected {
                     row_painter.rect_stroke(
-                        row_resp.rect,
-                        CornerRadius::same(3),
+                        row_resp.rect.shrink2(Vec2::new(2.0, 1.0)),
+                        row_radius,
+                        Stroke::new(1.0_f32, p.accent),
+                        egui::StrokeKind::Inside,
+                    );
+                } else if is_cursor {
+                    row_painter.rect_stroke(
+                        row_resp.rect.shrink2(Vec2::new(2.0, 1.0)),
+                        row_radius,
                         Stroke::new(1.0_f32, p.accent_hover),
                         egui::StrokeKind::Inside,
                     );
@@ -1055,7 +1085,6 @@ fn render_grid_view(
         .drag_to_scroll(false)
         .auto_shrink([false, false])
         .show_rows(ui, row_stride, num_rows, |ui, row_range| {
-            let mut cache = cache_arc.lock().unwrap();
             for row_idx in row_range {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
@@ -1103,12 +1132,13 @@ fn render_grid_view(
                         } else if is_cursor {
                             Stroke::new(1.2_f32, p.accent_hover)
                         } else {
-                            Stroke::new(1.0_f32, p.border)
+                            p.card_stroke()
                         };
-                        ui.painter().rect_filled(tile_rect, CornerRadius::same(6), bg);
+                        let tile_r = CornerRadius::same(p.card_radius().min(10));
+                        ui.painter().rect_filled(tile_rect, tile_r, bg);
                         ui.painter().rect_stroke(
                             tile_rect,
-                            CornerRadius::same(6),
+                            tile_r,
                             stroke,
                             egui::StrokeKind::Inside,
                         );
@@ -1124,19 +1154,23 @@ fn render_grid_view(
                             && !entry.is_dir()
                             && !entry.attributes.is_cloud_only()
                         {
-                            if let Some(tex) = cache.get_or_request(
-                                ui.ctx(),
-                                &entry.path,
-                                entry.size,
-                                snap.config.thumbnail_max_file_mb,
-                            ) {
+                            let maybe_tex = {
+                                let mut cache = cache_arc.lock().unwrap();
+                                cache.get_or_request(
+                                    ui.ctx(),
+                                    &entry.path,
+                                    entry.size,
+                                    snap.config.thumbnail_max_file_mb,
+                                )
+                            };
+                            if let Some(tex) = maybe_tex {
                                 let tex_size = tex.size_vec2();
                                 let scale = (thumb_box.width() / tex_size.x.max(1.0))
                                     .min(thumb_box.height() / tex_size.y.max(1.0))
                                     .min(1.0);
                                 let draw_size = tex_size * scale;
                                 let img_rect = Rect::from_center_size(thumb_box.center(), draw_size);
-                                egui::Image::new(tex)
+                                egui::Image::new(&tex)
                                     .corner_radius(CornerRadius::same(4))
                                     .paint_at(ui, img_rect);
                                 if is_cut {
@@ -1168,6 +1202,26 @@ fn render_grid_view(
                                 p,
                                 is_cut,
                                 snap.config.show_folder_icons_color,
+                            );
+                        }
+                        if entry.kind.is_symlink() {
+                            paint_symlink_arrow(
+                                ui.painter(),
+                                Rect::from_min_size(
+                                    Pos2::new(tile_rect.left() + 6.0, tile_rect.bottom() - 56.0),
+                                    Vec2::splat(16.0),
+                                ),
+                                p,
+                            );
+                        }
+                        if entry.attributes.is_cloud_only() {
+                            paint_cloud_icon(
+                                ui.painter(),
+                                Rect::from_min_size(
+                                    Pos2::new(tile_rect.right() - 20.0, tile_rect.top() + 22.0),
+                                    Vec2::splat(13.0),
+                                ),
+                                p.info,
                             );
                         }
 
@@ -1436,25 +1490,26 @@ fn render_compact_list(
                             resp.scroll_to_me(None);
                         }
 
+                        let compact_r = CornerRadius::same(p.btn_radius().min(7));
                         if is_selected {
                             ui.painter()
-                                .rect_filled(rect, CornerRadius::same(4), p.bg_selected);
+                                .rect_filled(rect, compact_r, p.bg_selected);
                             ui.painter().rect_stroke(
                                 rect,
-                                CornerRadius::same(4),
+                                compact_r,
                                 Stroke::new(1.0_f32, p.accent),
                                 egui::StrokeKind::Inside,
                             );
                         } else if is_cursor {
                             ui.painter().rect_stroke(
                                 rect,
-                                CornerRadius::same(4),
+                                compact_r,
                                 Stroke::new(1.0_f32, p.accent_hover),
                                 egui::StrokeKind::Inside,
                             );
                         } else if resp.hovered() {
                             ui.painter()
-                                .rect_filled(rect, CornerRadius::same(4), p.bg_hover);
+                                .rect_filled(rect, compact_r, p.bg_hover);
                         }
 
                         let icon_sz = (row_h - 6.0).clamp(14.0, 20.0);
@@ -1657,7 +1712,7 @@ fn handle_marquee_selection(
                 let mrect = Rect::from_two_pos(start_screen, curr);
                 g.marquee_rect = Some((pane_id, mrect));
 
-                tab.selected = if g.marquee_additive {
+                let mut next_selected = if g.marquee_additive {
                     g.marquee_initial_selection.clone()
                 } else {
                     HashSet::new()
@@ -1667,25 +1722,30 @@ fn handle_marquee_selection(
                 for vis_idx in hits {
                     if let Some(&entry_idx) = tab.filtered_indices.get(vis_idx) {
                         if let Some(entry) = entries.get(entry_idx) {
-                            tab.selected.insert(entry.path.clone());
+                            next_selected.insert(entry.path.clone());
                             tab.cursor_index = Some(vis_idx);
                         }
                     }
                 }
-                tab.recompute_selected_bytes();
+                if next_selected != tab.selected {
+                    tab.selected = next_selected;
+                    tab.recompute_selected_bytes();
+                }
             }
         }
     }
 
-    if released && g.marquee_start.is_some_and(|(pid, _)| pid == pane_id) {
+    if (!primary_down || released) && g.marquee_start.is_some_and(|(pid, _)| pid == pane_id) {
         g.marquee_start = None;
         g.marquee_rect = None;
         g.marquee_additive = false;
         g.marquee_initial_selection.clear();
-        if let Some(cursor) = tab.cursor_index {
-            if let Some(&entry_idx) = tab.filtered_indices.get(cursor) {
-                if let Some(entry) = entries.get(entry_idx) {
-                    actions.push(UiAction::RequestPreview(entry.path.clone()));
+        if released {
+            if let Some(cursor) = tab.cursor_index {
+                if let Some(&entry_idx) = tab.filtered_indices.get(cursor) {
+                    if let Some(entry) = entries.get(entry_idx) {
+                        actions.push(UiAction::RequestPreview(entry.path.clone()));
+                    }
                 }
             }
         }
@@ -1946,6 +2006,14 @@ fn handle_item_interactions(
             actions.push(UiAction::CopyPathText(selected_paths.clone()));
             ui.close_menu();
         }
+        if ui.button(tr(lang, "action.copy_quoted_path")).clicked() {
+            actions.push(UiAction::CopyQuotedPaths(selected_paths.clone()));
+            ui.close_menu();
+        }
+        if ui.button(tr(lang, "action.copy_wsl_path")).clicked() {
+            actions.push(UiAction::CopyWslPaths(selected_paths.clone()));
+            ui.close_menu();
+        }
         if ui.button(tr(lang, "action.copy_name")).clicked() {
             actions.push(UiAction::CopyFileNames(selected_paths.clone()));
             ui.close_menu();
@@ -2127,6 +2195,22 @@ fn background_context_menu(
             actions.push(UiAction::RequestNewFile(pane_id));
             ui.close_menu();
         }
+        ui.menu_button(tr(lang, "action.new_template"), |ui| {
+            for (label, ext) in [
+                ("Text Document (.txt)", "txt"),
+                ("Markdown Note (.md)", "md"),
+                ("JSON Data (.json)", "json"),
+                ("PowerShell Script (.ps1)", "ps1"),
+            ] {
+                if ui.button(label).clicked() {
+                    actions.push(UiAction::CreateTemplateFile {
+                        pane_id,
+                        extension: ext.to_string(),
+                    });
+                    ui.close_menu();
+                }
+            }
+        });
         ui.separator();
         ui.menu_button(tr(lang, "settings.default_view"), |ui| {
             for (mode, key) in [
@@ -2488,6 +2572,553 @@ fn render_item_tooltip(
             .small()
             .color(p.text_secondary),
     );
+}
+
+/// Renders the Windows 11++ "This PC / Home" dashboard inside the file pane.
+pub fn render_this_pc_dashboard(
+    ui: &mut egui::Ui,
+    pane_id: usize,
+    snap: &UiContextSnapshot<'_>,
+    actions: &mut Vec<UiAction>,
+) {
+    let p = snap.palette;
+    let lang = snap.lang;
+    let (drives, known_folders, wsl_distros) = {
+        let shared = shared_state(ui.ctx());
+        let g = shared.lock().unwrap();
+        (
+            g.drives_snapshot.clone(),
+            g.known_folders_snapshot.clone(),
+            g.wsl_distros.clone(),
+        )
+    };
+
+    ScrollArea::vertical()
+        .id_salt(("velofm_this_pc_scroll", pane_id))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            egui::Frame::new()
+                .inner_margin(Margin::symmetric(16, 14))
+                .show(ui, |ui| {
+                    // Hero header banner
+                    egui::Frame::new()
+                        .fill(p.bg_secondary)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(14, 12))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                let (icon_r, _) =
+                                    ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+                                paint_this_pc_icon(ui.painter(), icon_r, p.accent);
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new(tr(lang, "nav.this_pc"))
+                                            .size(snap.density.font_size() + 4.0)
+                                            .strong()
+                                            .color(p.text_primary),
+                                    );
+                                    ui.label(
+                                        RichText::new(tr(lang, "thispc.subtitle"))
+                                            .small()
+                                            .color(p.text_secondary),
+                                    );
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if crate::ui::widgets::modern_button_small(
+                                        ui,
+                                        tr(lang, "nav.refresh"),
+                                        crate::ui::widgets::ButtonVariant::Secondary,
+                                        true,
+                                        p,
+                                    )
+                                    .clicked()
+                                    {
+                                        actions.push(UiAction::RefreshPane(pane_id));
+                                    }
+                                    if crate::ui::widgets::modern_button_small(
+                                        ui,
+                                        tr(lang, "net.tab.discover"),
+                                        crate::ui::widgets::ButtonVariant::Secondary,
+                                        true,
+                                        p,
+                                    )
+                                    .clicked()
+                                    {
+                                        actions.push(UiAction::OpenNetworkHub(
+                                            NetworkHubTab::Discover,
+                                        ));
+                                    }
+                                    if crate::ui::widgets::modern_button_small(
+                                        ui,
+                                        &format!("+ {}", tr(lang, "net.tab.connect")),
+                                        crate::ui::widgets::ButtonVariant::Primary,
+                                        true,
+                                        p,
+                                    )
+                                    .clicked()
+                                    {
+                                        actions.push(UiAction::OpenNetworkHub(
+                                            NetworkHubTab::Connect,
+                                        ));
+                                    }
+                                });
+                            });
+                        });
+
+                    ui.add_space(12.0);
+
+                    // 1. Quick Access Known Folders Grid
+                    if !known_folders.is_empty() {
+                        ui.label(
+                            RichText::new(tr(lang, "sidebar.quick_access"))
+                                .small()
+                                .strong()
+                                .color(p.text_muted),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::splat(8.0);
+                            for (key, path) in &known_folders {
+                                let label = tr(lang, match key.as_str() {
+                                    "folder.desktop" => "folder.desktop",
+                                    "folder.downloads" => "folder.downloads",
+                                    "folder.documents" => "folder.documents",
+                                    "folder.pictures" => "folder.pictures",
+                                    "folder.music" => "folder.music",
+                                    "folder.videos" => "folder.videos",
+                                    _ => "folder.home",
+                                });
+                                let kind = KnownFolderKind::from_key(key);
+                                let card_w = 152.0_f32;
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    Vec2::new(card_w, 46.0),
+                                    Sense::click(),
+                                );
+                                let fill = if resp.hovered() {
+                                    p.bg_hover
+                                } else {
+                                    p.bg_secondary
+                                };
+                                let stroke_col = if resp.hovered() {
+                                    p.accent
+                                } else {
+                                    p.border
+                                };
+                                ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    CornerRadius::same(7),
+                                    Stroke::new(1.0_f32, stroke_col),
+                                    egui::StrokeKind::Inside,
+                                );
+                                let ir = Rect::from_min_size(
+                                    Pos2::new(rect.left() + 10.0, rect.center().y - 10.0),
+                                    Vec2::splat(20.0),
+                                );
+                                let ic = match kind {
+                                    KnownFolderKind::Desktop => p.info,
+                                    KnownFolderKind::Downloads => p.success,
+                                    KnownFolderKind::Documents => p.accent,
+                                    KnownFolderKind::Pictures => Color32::from_rgb(0xBC, 0x8C, 0xFF),
+                                    KnownFolderKind::Music => Color32::from_rgb(0xFB, 0x8F, 0x44),
+                                    KnownFolderKind::Videos => p.warning,
+                                    KnownFolderKind::Home => p.accent,
+                                };
+                                paint_known_folder_icon(ui.painter(), ir, kind, ic, p);
+                                ui.painter().text(
+                                    Pos2::new(ir.right() + 8.0, rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    truncate_chars(label, 16),
+                                    FontId::proportional(snap.density.font_size()),
+                                    p.text_primary,
+                                );
+                                if resp.clicked() {
+                                    actions.push(UiAction::Navigate {
+                                        pane_id,
+                                        path: path.clone(),
+                                    });
+                                } else if resp.middle_clicked() {
+                                    actions.push(UiAction::OpenInNewTab {
+                                        pane_id,
+                                        path: path.clone(),
+                                    });
+                                }
+                            }
+                        });
+                        ui.add_space(14.0);
+                    }
+
+                    // 2. Devices and Drives Cards
+                    ui.label(
+                        RichText::new(tr(lang, "thispc.devices_drives"))
+                            .small()
+                            .strong()
+                            .color(p.text_muted),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::splat(10.0);
+                        for drive in &drives {
+                            let card_sz = Vec2::new(258.0, 82.0);
+                            let (rect, resp) = ui.allocate_exact_size(card_sz, Sense::click());
+                            let fill = if resp.hovered() {
+                                p.bg_hover
+                            } else {
+                                p.bg_secondary
+                            };
+                            let stroke = if resp.hovered() {
+                                Stroke::new(1.2_f32, p.accent)
+                            } else {
+                                p.card_stroke()
+                            };
+                            let drive_r = CornerRadius::same(p.card_radius());
+                            ui.painter().rect_filled(rect, drive_r, fill);
+                            ui.painter().rect_stroke(
+                                rect,
+                                drive_r,
+                                stroke,
+                                egui::StrokeKind::Inside,
+                            );
+
+                            let ir = Rect::from_min_size(
+                                Pos2::new(rect.left() + 12.0, rect.top() + 12.0),
+                                Vec2::splat(26.0),
+                            );
+                            paint_drive_icon(ui.painter(), ir, drive.kind, p);
+
+                            let title = if drive.label.is_empty() {
+                                format!("{} ({})", tr(lang, "sidebar.local_disk"), drive.letter)
+                            } else {
+                                format!("{} ({})", drive.label, drive.letter)
+                            };
+                            ui.painter().text(
+                                Pos2::new(ir.right() + 10.0, rect.top() + 18.0),
+                                Align2::LEFT_CENTER,
+                                truncate_chars(&title, 22),
+                                FontId::proportional(snap.density.font_size()),
+                                p.text_primary,
+                            );
+
+                            if !drive.file_system.is_empty() {
+                                ui.painter().text(
+                                    Pos2::new(rect.right() - 10.0, rect.top() + 18.0),
+                                    Align2::RIGHT_CENTER,
+                                    &drive.file_system,
+                                    FontId::monospace(10.0),
+                                    p.text_muted,
+                                );
+                            }
+
+                            if let Some(ref unc) = drive.remote_target {
+                                ui.painter().text(
+                                    Pos2::new(ir.right() + 10.0, rect.top() + 33.0),
+                                    Align2::LEFT_CENTER,
+                                    truncate_chars(unc, 28),
+                                    FontId::monospace(10.5),
+                                    p.info,
+                                );
+                            }
+
+                            if drive.total_bytes > 0 {
+                                let bar_rect = Rect::from_min_max(
+                                    Pos2::new(ir.right() + 10.0, rect.bottom() - 32.0),
+                                    Pos2::new(rect.right() - 12.0, rect.bottom() - 25.0),
+                                );
+                                ui.painter()
+                                    .rect_filled(bar_rect, CornerRadius::same(3), p.bg_recessed);
+                                let frac = drive.used_fraction();
+                                if frac > 0.0 {
+                                    let fill_w = (bar_rect.width() * frac).max(3.0);
+                                    let bar_col = if frac > 0.92 {
+                                        p.error
+                                    } else if frac > 0.80 {
+                                        p.warning
+                                    } else {
+                                        p.accent
+                                    };
+                                    ui.painter().rect_filled(
+                                        Rect::from_min_size(
+                                            bar_rect.min,
+                                            Vec2::new(fill_w, bar_rect.height()),
+                                        ),
+                                        CornerRadius::same(3),
+                                        bar_col,
+                                    );
+                                }
+                                let cap_txt = tr_fmt(
+                                    lang,
+                                    "sidebar.free_of",
+                                    &[
+                                        ("free", &format_bytes(drive.free_bytes)),
+                                        ("total", &format_bytes(drive.total_bytes)),
+                                    ],
+                                );
+                                ui.painter().text(
+                                    Pos2::new(ir.right() + 10.0, rect.bottom() - 14.0),
+                                    Align2::LEFT_CENTER,
+                                    cap_txt,
+                                    FontId::proportional(11.0),
+                                    p.text_secondary,
+                                );
+                            }
+
+                            if resp.clicked() {
+                                actions.push(UiAction::Navigate {
+                                    pane_id,
+                                    path: drive.path.clone(),
+                                });
+                            } else if resp.middle_clicked() {
+                                actions.push(UiAction::OpenInNewTab {
+                                    pane_id,
+                                    path: drive.path.clone(),
+                                });
+                            }
+                            resp.context_menu(|ui| {
+                                if ui.button(tr(lang, "action.open")).clicked() {
+                                    actions.push(UiAction::Navigate {
+                                        pane_id,
+                                        path: drive.path.clone(),
+                                    });
+                                    ui.close_menu();
+                                }
+                                if ui.button(tr(lang, "action.open_new_tab")).clicked() {
+                                    actions.push(UiAction::OpenInNewTab {
+                                        pane_id,
+                                        path: drive.path.clone(),
+                                    });
+                                    ui.close_menu();
+                                }
+                                if let Some(ref unc) = drive.remote_target {
+                                    if ui.button(tr(lang, "net.copy_unc")).clicked() {
+                                        ui.ctx().copy_text(unc.clone());
+                                        ui.close_menu();
+                                    }
+                                    if ui
+                                        .button(
+                                            RichText::new(tr(lang, "net.disconnect")).color(p.error),
+                                        )
+                                        .clicked()
+                                    {
+                                        actions.push(UiAction::DisconnectNetworkDrive {
+                                            target: drive.letter.clone(),
+                                            force: false,
+                                        });
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
+                        }
+                    });
+
+                    ui.add_space(14.0);
+
+                    // 3. Saved Network & Remote Locations
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(tr(lang, "thispc.network_locations"))
+                                .small()
+                                .strong()
+                                .color(p.text_muted),
+                        );
+                        if ui
+                            .small_button(format!("+ {}", tr(lang, "net.hub_title")))
+                            .clicked()
+                        {
+                            actions.push(UiAction::OpenNetworkHub(NetworkHubTab::Connect));
+                        }
+                    });
+                    ui.add_space(4.0);
+                    if snap.config.saved_network_locations.is_empty() {
+                        ui.label(
+                            RichText::new(tr(lang, "net.empty_saved"))
+                                .small()
+                                .color(p.text_muted),
+                        );
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::splat(8.0);
+                            for loc in &snap.config.saved_network_locations {
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    Vec2::new(240.0, 52.0),
+                                    Sense::click(),
+                                );
+                                let fill = if resp.hovered() {
+                                    p.bg_hover
+                                } else {
+                                    p.bg_secondary
+                                };
+                                let stroke_col = if resp.hovered() { p.accent } else { p.border };
+                                ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    CornerRadius::same(7),
+                                    Stroke::new(1.0_f32, stroke_col),
+                                    egui::StrokeKind::Inside,
+                                );
+                                let ir = Rect::from_min_size(
+                                    Pos2::new(rect.left() + 10.0, rect.center().y - 10.0),
+                                    Vec2::splat(20.0),
+                                );
+                                if matches!(
+                                    loc.protocol,
+                                    crate::model::RemoteProtocol::Smb
+                                        | crate::model::RemoteProtocol::WebDav
+                                ) {
+                                    paint_server_icon(ui.painter(), ir, p.info, p);
+                                } else {
+                                    paint_network_icon(ui.painter(), ir, p.accent);
+                                }
+                                let title = if loc.name.trim().is_empty() {
+                                    loc.host.as_str()
+                                } else {
+                                    loc.name.as_str()
+                                };
+                                ui.painter().text(
+                                    Pos2::new(ir.right() + 8.0, rect.top() + 17.0),
+                                    Align2::LEFT_CENTER,
+                                    truncate_chars(title, 20),
+                                    FontId::proportional(snap.density.font_size()),
+                                    p.text_primary,
+                                );
+                                ui.painter().text(
+                                    Pos2::new(rect.right() - 8.0, rect.top() + 17.0),
+                                    Align2::RIGHT_CENTER,
+                                    loc.protocol.badge(),
+                                    FontId::monospace(10.0),
+                                    p.accent,
+                                );
+                                ui.painter().text(
+                                    Pos2::new(ir.right() + 8.0, rect.bottom() - 15.0),
+                                    Align2::LEFT_CENTER,
+                                    truncate_chars(&loc.host, 28),
+                                    FontId::monospace(10.5),
+                                    p.text_muted,
+                                );
+                                if resp.clicked() {
+                                    actions.push(UiAction::ConnectNetworkLocation(loc.clone()));
+                                }
+                                resp.context_menu(|ui| {
+                                    if ui.button(tr(lang, "net.connect_open")).clicked() {
+                                        actions.push(UiAction::ConnectNetworkLocation(loc.clone()));
+                                        ui.close_menu();
+                                    }
+                                    if ui
+                                        .button(
+                                            RichText::new(tr(lang, "sidebar.delete_workspace"))
+                                                .color(p.error),
+                                        )
+                                        .clicked()
+                                    {
+                                        actions.push(UiAction::RemoveSavedNetworkLocation(
+                                            loc.id.clone(),
+                                        ));
+                                        ui.close_menu();
+                                    }
+                                });
+                            }
+                        });
+                    }
+
+                    // 4. WSL Linux Distributions
+                    if !wsl_distros.is_empty() {
+                        ui.add_space(14.0);
+                        ui.label(
+                            RichText::new(tr(lang, "thispc.wsl_distros"))
+                                .small()
+                                .strong()
+                                .color(p.text_muted),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::splat(8.0);
+                            for distro in &wsl_distros {
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    Vec2::new(190.0, 44.0),
+                                    Sense::click(),
+                                );
+                                let fill = if resp.hovered() {
+                                    p.bg_hover
+                                } else {
+                                    p.bg_secondary
+                                };
+                                let stroke_col = if resp.hovered() { p.accent } else { p.border };
+                                ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    CornerRadius::same(7),
+                                    Stroke::new(1.0_f32, stroke_col),
+                                    egui::StrokeKind::Inside,
+                                );
+                                let ir = Rect::from_min_size(
+                                    Pos2::new(rect.left() + 10.0, rect.center().y - 9.0),
+                                    Vec2::splat(18.0),
+                                );
+                                paint_linux_icon(ui.painter(), ir, p.warning);
+                                ui.painter().text(
+                                    Pos2::new(ir.right() + 8.0, rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    truncate_chars(&distro.name, 18),
+                                    FontId::proportional(snap.density.font_size()),
+                                    p.text_primary,
+                                );
+                                if resp.clicked() {
+                                    actions.push(UiAction::Navigate {
+                                        pane_id,
+                                        path: distro.unc_path.clone(),
+                                    });
+                                } else if resp.middle_clicked() {
+                                    actions.push(UiAction::OpenInNewTab {
+                                        pane_id,
+                                        path: distro.unc_path.clone(),
+                                    });
+                                }
+                            }
+                        });
+                    }
+
+                    // 5. Recent Locations Pills
+                    if !snap.config.recent_paths.is_empty() {
+                        ui.add_space(14.0);
+                        ui.label(
+                            RichText::new(tr(lang, "thispc.recent_places"))
+                                .small()
+                                .strong()
+                                .color(p.text_muted),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::splat(6.0);
+                            for rp in snap.config.recent_paths.iter().take(10) {
+                                let label = rp
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or_else(|| rp.display().to_string());
+                                let btn = ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(truncate_chars(&label, 28))
+                                                .small()
+                                                .color(p.text_secondary),
+                                        )
+                                        .fill(p.bg_secondary)
+                                        .stroke(Stroke::new(1.0_f32, p.border))
+                                        .corner_radius(CornerRadius::same(12)),
+                                    )
+                                    .on_hover_text(rp.display().to_string());
+                                if btn.clicked() {
+                                    actions.push(UiAction::Navigate {
+                                        pane_id,
+                                        path: rp.clone(),
+                                    });
+                                }
+                            }
+                        });
+                    }
+                    let _ = paint_disconnect_icon;
+                });
+        });
 }
 
 #[cfg(test)]

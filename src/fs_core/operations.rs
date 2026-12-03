@@ -1,3 +1,4 @@
+use crate::fs_core::watcher::paths_equal_ci;
 use crate::model::{
     ConflictAction, FileHashes, RecycleItem, TransferJob, TransferKind, TransferState, UndoAction,
     WorkerEvent,
@@ -15,7 +16,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const STREAM_BUF_SIZE: usize = 256 * 1024;
+const STREAM_BUF_SIZE: usize = 512 * 1024;
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(80);
 const MAX_COPY_ORIGIN_CACHE: usize = 64;
 
@@ -121,7 +122,7 @@ pub fn rename_item(from: &Path, new_name: &str) -> Result<(PathBuf, UndoAction),
             },
         ));
     }
-    if to.exists() {
+    if to.exists() && !paths_equal_ci(from, &to) {
         return Err(format!("Destination '{}' already exists", to.display()));
     }
     fs::rename(from, &to).map_err(|e| format!("Failed to rename '{}': {e}", from.display()))?;
@@ -307,6 +308,7 @@ fn update_speed_and_maybe_emit(
 fn stream_copy_file(
     src: &Path,
     dest: &Path,
+    buf: &mut [u8],
     job: &mut TransferJob,
     cancel: &AtomicBool,
     paused: &AtomicBool,
@@ -315,6 +317,9 @@ fn stream_copy_file(
     started_at: Instant,
     last_emit: &mut Instant,
 ) -> Result<(), String> {
+    if paths_equal_ci(src, dest) {
+        return Err("Cannot overwrite a file with itself".to_string());
+    }
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Failed to create parent dir: {e}"))?;
     }
@@ -324,7 +329,6 @@ fn stream_copy_file(
     let mut writer = File::create(dest)
         .map_err(|e| format!("Failed to create '{}': {e}", dest.display()))?;
 
-    let mut buf = vec![0u8; STREAM_BUF_SIZE];
     loop {
         if let Err(e) = wait_if_paused_or_cancelled(job, cancel, paused, tx, ctx) {
             drop(writer);
@@ -333,7 +337,7 @@ fn stream_copy_file(
         }
 
         let n = reader
-            .read(&mut buf)
+            .read(buf)
             .map_err(|e| format!("Read error on '{}': {e}", src.display()))?;
         if n == 0 {
             break;
@@ -453,8 +457,61 @@ pub fn execute_transfer(
     }
 
     let is_move = job.kind == TransferKind::Move;
-    let source_totals: Vec<(u64, usize)> = job
-        .sources
+    let mut created_paths: Vec<PathBuf> = Vec::new();
+    let mut copy_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut move_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut remaining_sources: Vec<PathBuf> = Vec::new();
+
+    job.bytes_done = 0;
+    job.items_done = 0;
+    job.state = TransferState::Running;
+
+    // Fast-path O(1) same-volume Move before walking directory trees for byte totals.
+    if is_move {
+        for src in job.sources.clone() {
+            wait_if_paused_or_cancelled(job, cancel, paused, tx, ctx)?;
+            let Some(file_name) = src.file_name() else {
+                continue;
+            };
+            let target = job.destination.join(file_name);
+            if paths_equal_ci(&src, &target) {
+                job.items_done += 1;
+                continue;
+            }
+            if is_same_or_descendant(&src, &job.destination) {
+                job.state = TransferState::Failed;
+                emit_event(tx, ctx, WorkerEvent::TransferProgress { job: job.clone() });
+                return Err(format!(
+                    "Cannot copy or move '{}' into itself",
+                    src.display()
+                ));
+            }
+            if !target.exists() {
+                job.current_item = file_name.to_string_lossy().into_owned();
+                if fs::rename(&src, &target).is_ok() {
+                    job.items_done += 1;
+                    move_pairs.push((src, target));
+                    continue;
+                }
+            }
+            remaining_sources.push(src);
+        }
+        if remaining_sources.is_empty() {
+            job.items_total = job.items_done;
+            job.state = TransferState::Completed;
+            job.eta_seconds = Some(0);
+            update_speed_and_maybe_emit(job, started_at, &mut last_emit, tx, ctx, true);
+            return Ok(if move_pairs.is_empty() {
+                None
+            } else {
+                Some(UndoAction::Move { pairs: move_pairs })
+            });
+        }
+    } else {
+        remaining_sources = job.sources.clone();
+    }
+
+    let source_totals: Vec<(u64, usize)> = remaining_sources
         .iter()
         .map(|s| count_tree_totals(std::slice::from_ref(s)))
         .collect();
@@ -463,26 +520,30 @@ pub fn execute_transfer(
         .fold(0u64, |acc, &(b, _)| acc.saturating_add(b));
     let total_items: usize = source_totals
         .iter()
-        .fold(0usize, |acc, &(_, i)| acc.saturating_add(i));
+        .fold(job.items_done, |acc, &(_, i)| acc.saturating_add(i));
 
     job.bytes_total = total_bytes;
     job.items_total = total_items;
-    job.bytes_done = 0;
-    job.items_done = 0;
-    job.state = TransferState::Running;
     emit_event(tx, ctx, WorkerEvent::TransferProgress { job: job.clone() });
 
-    let mut created_paths: Vec<PathBuf> = Vec::new();
-    let mut copy_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut move_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut copy_buf = vec![0u8; STREAM_BUF_SIZE];
 
-    for (src_idx, src) in job.sources.clone().into_iter().enumerate() {
+    for (src_idx, src) in remaining_sources.into_iter().enumerate() {
         wait_if_paused_or_cancelled(job, cancel, paused, tx, ctx)?;
 
         let Some(file_name) = src.file_name() else {
             continue;
         };
         let mut target = job.destination.join(file_name);
+
+        if paths_equal_ci(&src, &target) {
+            if is_move {
+                job.items_done += 1;
+                continue;
+            } else {
+                target = unique_auto_name(&target);
+            }
+        }
 
         if is_same_or_descendant(&src, &job.destination) {
             job.state = TransferState::Failed;
@@ -493,8 +554,6 @@ pub fn execute_transfer(
             ));
         }
 
-        // Fast-path rename for Move when destination does not yet exist.
-        // Uses precomputed `source_totals[src_idx]` directly without re-walking `target`.
         if is_move && !target.exists() {
             job.current_item = file_name.to_string_lossy().into_owned();
             if fs::rename(&src, &target).is_ok() {
@@ -536,6 +595,7 @@ pub fn execute_transfer(
             &src,
             &target,
             is_move,
+            &mut copy_buf,
             job,
             cancel,
             paused,
@@ -579,6 +639,7 @@ fn transfer_entry_recursive(
     src: &Path,
     dest: &Path,
     is_move: bool,
+    copy_buf: &mut [u8],
     job: &mut TransferJob,
     cancel: &AtomicBool,
     paused: &AtomicBool,
@@ -643,6 +704,7 @@ fn transfer_entry_recursive(
                 &child_src,
                 &child_dest,
                 is_move,
+                copy_buf,
                 job,
                 cancel,
                 paused,
@@ -672,6 +734,7 @@ fn transfer_entry_recursive(
     stream_copy_file(
         src,
         dest,
+        copy_buf,
         job,
         cancel,
         paused,
@@ -742,7 +805,7 @@ pub fn undo_action(action: &UndoAction) -> Result<Option<UndoAction>, String> {
             if !to.exists() {
                 return Err(format!("Cannot undo rename: '{}' not found", to.display()));
             }
-            if from.exists() {
+            if from.exists() && !paths_equal_ci(from, to) {
                 return Err(format!(
                     "Cannot undo rename: '{}' already exists",
                     from.display()
@@ -815,7 +878,7 @@ pub fn redo_action(action: &UndoAction) -> Result<Option<UndoAction>, String> {
             if !from.exists() {
                 return Err(format!("Cannot redo rename: '{}' not found", from.display()));
             }
-            if to.exists() {
+            if to.exists() && !paths_equal_ci(from, to) {
                 return Err(format!(
                     "Cannot redo rename: '{}' already exists",
                     to.display()
@@ -1115,6 +1178,74 @@ mod tests {
             h.blake3,
             "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn case_only_rename_and_undo_redo_succeeds() {
+        let dir = make_temp_dir("case_rename");
+        let lower = dir.join("readme.md");
+        fs::write(&lower, b"hello case").unwrap();
+
+        let (upper, undo) = rename_item(&lower, "Readme.md").expect("case-only rename");
+        assert_eq!(
+            upper.file_name().unwrap().to_string_lossy(),
+            "Readme.md"
+        );
+        assert_eq!(fs::read(&upper).unwrap(), b"hello case");
+
+        let redo = undo_action(&undo).expect("undo case rename").unwrap();
+        let entries_after_undo: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.file_name().to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(entries_after_undo, vec!["readme.md".to_string()]);
+
+        redo_action(&redo).expect("redo case rename");
+        let entries_after_redo: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.file_name().to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(entries_after_redo, vec!["Readme.md".to_string()]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_directory_copy_auto_renames_without_data_loss() {
+        let dir = make_temp_dir("same_dir_copy");
+        let src_file = dir.join("report.txt");
+        fs::write(&src_file, b"important-data-preserved").unwrap();
+
+        let (tx, _rx) = unbounded();
+        let ctx = egui::Context::default();
+        let cancel = AtomicBool::new(false);
+        let paused = AtomicBool::new(false);
+
+        let mut copy_job = TransferJob {
+            id: 99,
+            kind: TransferKind::Copy,
+            sources: vec![src_file.clone()],
+            destination: dir.clone(),
+            state: TransferState::Queued,
+            bytes_done: 0,
+            bytes_total: 0,
+            items_done: 0,
+            items_total: 0,
+            current_item: String::new(),
+            bytes_per_sec: 0.0,
+            eta_seconds: None,
+        };
+        execute_transfer(&mut copy_job, &cancel, &paused, &tx, &ctx, |_, _| {
+            ConflictAction::Overwrite
+        })
+        .expect("same-dir copy should succeed");
+
+        assert_eq!(copy_job.state, TransferState::Completed);
+        assert_eq!(fs::read(&src_file).unwrap(), b"important-data-preserved");
+        let copy_dst = dir.join("report (2).txt");
+        assert_eq!(fs::read(&copy_dst).unwrap(), b"important-data-preserved");
 
         let _ = fs::remove_dir_all(&dir);
     }

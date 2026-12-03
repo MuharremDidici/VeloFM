@@ -10,15 +10,17 @@ pub mod status_bar;
 pub mod terminal_drawer;
 pub mod theme;
 pub mod toolbar;
+pub mod widgets;
 
 use crate::model::{
     ActiveTool, AggregateProperties, AppConfig, ArchiveEntry, AutoFolderSizeMode, BackspaceAction,
     BatchRenamePreview, BatchRenameRule, ClickMode, ConflictAction, ConflictPolicy, DateFormat,
     DetailsColumn, DirDiffItem, DiskNode, DragDropPolicy, DuplicateGroup, FileAttributes,
-    FileEntry, FileHashes, Language, PreviewData, RecycleItem, SearchHit, SearchQuery,
+    FileEntry, FileHashes, Language, NetworkHost, NetworkShare, NetworkTestResult, PreviewData,
+    RecycleItem, RemoteEntry, RemoteProtocol, SavedNetworkLocation, SearchHit, SearchQuery,
     SettingsSection, ShortcutCategory, SortColumn, SortDirection, StartupMode,
     SystemIntegrationStatus, TabSnapshot, TagColor, TerminalApp, ThemeKind, TransferConflict,
-    TransferJob, TreemapRect, UiDensity, UpdateState, ViewMode,
+    TransferJob, TreemapRect, UiDensity, UiStyle, UpdateState, ViewMode, WslDistro,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -63,12 +65,28 @@ impl Default for DetailsColumnWidths {
     }
 }
 
+/// Virtual non-filesystem view displayed inside a tab (e.g., This PC Dashboard).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VirtualView {
+    ThisPc,
+}
+
+/// Active tab inside the Network & Remote Connections Hub modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum NetworkHubTab {
+    #[default]
+    Connect,
+    Saved,
+    Discover,
+}
+
 /// State of an individual browser tab inside a pane.
 #[derive(Debug, Clone)]
 pub struct TabState {
     pub id: u64,
     pub path: PathBuf,
     pub title: String,
+    pub virtual_view: Option<VirtualView>,
     pub entries: Arc<Vec<FileEntry>>,
     pub entries_generation: u64,
     pub filtered_indices: Vec<usize>,
@@ -106,6 +124,7 @@ impl TabState {
             id,
             path,
             title,
+            virtual_view: None,
             entries: Arc::new(Vec::new()),
             entries_generation: 0,
             filtered_indices: Vec::new(),
@@ -366,6 +385,8 @@ pub enum ActiveModal {
     ConfirmResetSettings,
     Shortcuts,
     UpdateDialog,
+    NetworkHub,
+    RemoteBrowser,
 }
 
 /// State of the collapsible Quick PowerShell drawer.
@@ -476,6 +497,7 @@ pub enum UiAction {
 
     // Appearance & Settings Studio
     SetTheme(ThemeKind),
+    SetUiStyle(UiStyle),
     SetCustomAccent(Option<[u8; 3]>),
     SetDensity(UiDensity),
     SetFontScale(f32),
@@ -513,6 +535,7 @@ pub enum UiAction {
     SetEnableDirWatcher(bool),
     SetWatcherDebounceMs(u64),
     SetEnableGitStatus(bool),
+    SetSkipGitOnNetwork(bool),
     SetSkipCloudPlaceholders(bool),
     SetPreviewMaxKb(usize),
     SetPreviewMarkdownRendered(bool),
@@ -633,6 +656,43 @@ pub enum UiAction {
     SetAutoCheckUpdates(bool),
     SetAutoDownloadUpdates(bool),
     SetUpdateIncludePrereleases(bool),
+
+    // This PC, Templates, Extended Copy & Network / Remote Connections
+    OpenThisPc(usize),
+    CreateTemplateFile { pane_id: usize, extension: String },
+    CopyQuotedPaths(Vec<PathBuf>),
+    CopyWslPaths(Vec<PathBuf>),
+    OpenNetworkHub(NetworkHubTab),
+    OpenRemoteBrowser(SavedNetworkLocation),
+    ConnectNetworkLocation(SavedNetworkLocation),
+    MapNetworkDrive {
+        drive_letter: Option<String>,
+        remote_path: String,
+        username: Option<String>,
+        password: Option<String>,
+        persistent: bool,
+        open_after_connect: bool,
+        save_bookmark: Option<SavedNetworkLocation>,
+    },
+    DisconnectNetworkDrive { target: String, force: bool },
+    SaveNetworkLocation(SavedNetworkLocation),
+    RemoveSavedNetworkLocation(String),
+    DiscoverLanHosts,
+    EnumerateServerShares(String),
+    TestNetworkConnection {
+        protocol: RemoteProtocol,
+        host: String,
+        port: u16,
+        remote_path: String,
+    },
+    OpenWindowsMapDriveDialog,
+    RemoteNavigate(String),
+    RemoteRefresh,
+    RemoteDownload { remote_file: String, name: String },
+    RemoteUploadSelected(usize),
+    RemoteMkdir(String),
+    RemoteDelete { remote_path: String, is_dir: bool },
+    OpenSshTerminal { host: String, port: u16, username: String },
 }
 
 /// Read-only view context passed to UI components.
@@ -781,6 +841,100 @@ pub struct ToastItem {
     pub created_at: Instant,
 }
 
+/// Runtime state for the Network & Remote Connections Hub modal.
+#[derive(Debug, Clone)]
+pub struct NetworkHubState {
+    pub active_tab: NetworkHubTab,
+    pub protocol: RemoteProtocol,
+    pub drive_letter: Option<String>,
+    pub host: String,
+    pub port_text: String,
+    pub remote_path: String,
+    pub use_credentials: bool,
+    pub username: String,
+    pub password: String,
+    pub persistent: bool,
+    pub save_bookmark: bool,
+    pub bookmark_name: String,
+    pub available_letters: Vec<String>,
+    pub connecting: bool,
+    pub testing: bool,
+    pub test_result: Option<NetworkTestResult>,
+    pub status_error: Option<String>,
+    pub lan_scanning: bool,
+    pub lan_hosts: Vec<NetworkHost>,
+    pub selected_host: Option<String>,
+    pub host_shares: HashMap<String, Vec<NetworkShare>>,
+    pub shares_loading: Option<String>,
+}
+
+impl Default for NetworkHubState {
+    fn default() -> Self {
+        Self {
+            active_tab: NetworkHubTab::Connect,
+            protocol: RemoteProtocol::Smb,
+            drive_letter: None,
+            host: String::new(),
+            port_text: "445".to_string(),
+            remote_path: String::new(),
+            use_credentials: false,
+            username: String::new(),
+            password: String::new(),
+            persistent: true,
+            save_bookmark: true,
+            bookmark_name: String::new(),
+            available_letters: Vec::new(),
+            connecting: false,
+            testing: false,
+            test_result: None,
+            status_error: None,
+            lan_scanning: false,
+            lan_hosts: Vec::new(),
+            selected_host: None,
+            host_shares: HashMap::new(),
+            shares_loading: None,
+        }
+    }
+}
+
+/// Runtime state for the live FTP / SFTP Remote File Browser modal.
+#[derive(Debug, Clone)]
+pub struct RemoteBrowserState {
+    pub protocol: RemoteProtocol,
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+    pub current_dir: String,
+    pub path_input: String,
+    pub entries: Vec<RemoteEntry>,
+    pub selected: Option<String>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub new_folder_name: String,
+}
+
+impl Default for RemoteBrowserState {
+    fn default() -> Self {
+        Self {
+            protocol: RemoteProtocol::Ftp,
+            name: String::new(),
+            host: String::new(),
+            port: 21,
+            username: String::new(),
+            password: String::new(),
+            current_dir: "/".to_string(),
+            path_input: "/".to_string(),
+            entries: Vec::new(),
+            selected: None,
+            loading: false,
+            error: None,
+            new_folder_name: String::new(),
+        }
+    }
+}
+
 /// Shared UI runtime metadata stored in `egui` context memory so widget signatures remain stable.
 /// Uses `Arc` collections and monotonic generation counters for zero-clone per-frame rendering.
 #[derive(Debug)]
@@ -788,6 +942,13 @@ pub struct UiSharedState {
     pub focus_address_pane: Option<usize>,
     pub focus_filter_pane: Option<usize>,
     pub active_tag_filter: Option<TagColor>,
+    pub active_pane_path: PathBuf,
+    pub active_pane_virtual: Option<VirtualView>,
+    pub wsl_distros: Vec<WslDistro>,
+    pub drives_snapshot: Vec<crate::model::DriveInfo>,
+    pub known_folders_snapshot: Vec<(String, PathBuf)>,
+    pub network_hub: NetworkHubState,
+    pub remote_browser: RemoteBrowserState,
     pub scan_latency_ms: [Option<f32>; 2],
     pub tree_expanded: Arc<HashSet<PathBuf>>,
     pub tree_children: Arc<HashMap<PathBuf, Vec<PathBuf>>>,
@@ -840,6 +1001,13 @@ impl Default for UiSharedState {
             focus_address_pane: None,
             focus_filter_pane: None,
             active_tag_filter: None,
+            active_pane_path: PathBuf::new(),
+            active_pane_virtual: None,
+            wsl_distros: Vec::new(),
+            drives_snapshot: Vec::new(),
+            known_folders_snapshot: Vec::new(),
+            network_hub: NetworkHubState::default(),
+            remote_browser: RemoteBrowserState::default(),
             scan_latency_ms: [None, None],
             tree_expanded: Arc::new(HashSet::new()),
             tree_children: Arc::new(HashMap::new()),

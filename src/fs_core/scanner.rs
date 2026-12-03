@@ -316,6 +316,45 @@ pub fn scan_directory_with_options(
     options: ScanOptions,
     cancel: &AtomicBool,
 ) -> Result<Vec<FileEntry>, String> {
+    if cancel.load(AtomicOrdering::Relaxed) {
+        return Err("Scan cancelled".to_string());
+    }
+
+    // Handle UNC server roots (`\\server` or `\\192.168.1.10`) by enumerating SMB shares via NetShareEnum.
+    if let Some(server) = crate::model::unc_server_root(path) {
+        let shares = crate::platform::network::enumerate_server_shares(&server)?;
+        let mut entries: Vec<FileEntry> = shares
+            .into_iter()
+            .filter_map(|sh| {
+                let is_hidden = sh.is_admin_share || sh.name.starts_with('.');
+                if !options.show_hidden && is_hidden {
+                    return None;
+                }
+                let attrs = if is_hidden {
+                    FileAttributes::DIRECTORY | FileAttributes::HIDDEN
+                } else {
+                    FileAttributes::DIRECTORY
+                };
+                Some(FileEntry {
+                    name: sh.name,
+                    path: PathBuf::from(sh.unc_path),
+                    kind: EntryKind::Directory,
+                    size: 0,
+                    modified: None,
+                    created: None,
+                    extension: String::new(),
+                    attributes: attrs,
+                    git_status: None,
+                    tag: None,
+                })
+            })
+            .collect();
+        if let Some((col, dir, folders_first)) = options.sort {
+            sort_entries(&mut entries, col, dir, folders_first);
+        }
+        return Ok(entries);
+    }
+
     let mut entries = Vec::with_capacity(128);
 
     for_each_find_entry(path, cancel, |find_data, name_w| {
@@ -326,7 +365,14 @@ pub fn scan_directory_with_options(
         let is_hidden = attributes.contains(FileAttributes::HIDDEN) || starts_with_dot;
         let is_system = attributes.contains(FileAttributes::SYSTEM);
 
-        if (!options.show_hidden && is_hidden) || (!options.show_system && is_system) {
+        let visible = if is_system {
+            options.show_system
+        } else if is_hidden {
+            options.show_hidden
+        } else {
+            true
+        };
+        if !visible {
             return;
         }
 
@@ -430,7 +476,14 @@ pub fn scan_subdirs_only(
         let is_hidden = attributes.contains(FileAttributes::HIDDEN) || starts_with_dot;
         let is_system = attributes.contains(FileAttributes::SYSTEM);
 
-        if (!show_hidden && is_hidden) || (!show_system && is_system) {
+        let visible = if is_system {
+            show_system
+        } else if is_hidden {
+            show_hidden
+        } else {
+            true
+        };
+        if !visible {
             return;
         }
 

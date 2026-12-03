@@ -14,6 +14,7 @@ const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_millis(2500);
 const MAX_CACHE_ENTRIES: usize = 32;
 
 static GIT_STATUS_ENABLED: AtomicBool = AtomicBool::new(true);
+static SKIP_GIT_ON_NETWORK: AtomicBool = AtomicBool::new(true);
 
 type GitCacheEntry = (Instant, Option<(String, HashMap<PathBuf, GitFileStatus>)>);
 static GIT_CACHE: OnceLock<Mutex<HashMap<PathBuf, GitCacheEntry>>> = OnceLock::new();
@@ -43,6 +44,11 @@ pub fn set_git_status_enabled(enabled: bool) {
     if !enabled {
         invalidate_git_cache(None);
     }
+}
+
+/// Controls whether background Git status checks are skipped on UNC network paths.
+pub fn set_skip_git_on_network(skip: bool) {
+    SKIP_GIT_ON_NETWORK.store(skip, Ordering::Relaxed);
 }
 
 /// Returns whether background Git status inspection is currently enabled.
@@ -123,7 +129,13 @@ pub fn inspect_git_repo_with_options(
     dir: &Path,
     options: GitInspectOptions,
 ) -> Option<(String, HashMap<PathBuf, GitFileStatus>)> {
-    if !is_git_status_enabled() || !has_git_ancestor(dir) {
+    if !is_git_status_enabled() || crate::model::unc_server_root(dir).is_some() {
+        return None;
+    }
+    if SKIP_GIT_ON_NETWORK.load(Ordering::Relaxed) && crate::model::is_unc_path(dir) {
+        return None;
+    }
+    if !has_git_ancestor(dir) {
         return None;
     }
 

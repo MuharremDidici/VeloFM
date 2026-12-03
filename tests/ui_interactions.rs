@@ -2,14 +2,18 @@ use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use velofm::model::{
-    AggregateProperties, AppConfig, EntryKind, FileAttributes, FileEntry, Language, SortColumn,
-    SortDirection, TagColor, ThemeKind, UiDensity, UndoAction, ViewMode,
+    AggregateProperties, AppConfig, EntryKind, FileAttributes, FileEntry, Language,
+    SettingsSection, SortColumn, SortDirection, TagColor, ThemeKind, UiDensity, UiStyle,
+    UndoAction, ViewMode,
 };
 use velofm::ui::modals::{publish_undo_history, render_modals};
 use velofm::ui::pane::render_pane;
-use velofm::ui::theme::ThemePalette;
+use velofm::ui::theme::{apply_theme_from_config, ThemePalette};
 use velofm::ui::toolbar::render_toolbar;
-use velofm::ui::{ActiveModal, ClosedTabSnapshot, PaneState, TabState, UiAction, UiContextSnapshot};
+use velofm::ui::{
+    shared_state, ActiveModal, ClosedTabSnapshot, NetworkHubTab, PaneState, TabState, UiAction,
+    UiContextSnapshot, VirtualView,
+};
 
 fn make_snap<'a>(
     palette: &'a ThemePalette,
@@ -692,4 +696,146 @@ fn settings_studio_left_rail_stacks_vertically_without_overflow() {
         velofm::model::SettingsSection::General,
         "Clicking vertically down the left rail should switch away from General"
     );
+}
+
+#[test]
+fn all_twelve_themes_apply_and_this_pc_and_network_hub_render_cleanly() {
+    let ctx = egui::Context::default();
+    let mut cfg = AppConfig::default();
+    for theme in ThemeKind::ALL {
+        cfg.theme = theme;
+        let palette = apply_theme_from_config(&ctx, &cfg);
+        assert_ne!(palette.bg_primary, palette.text_primary);
+    }
+
+    let palette = ThemePalette::from_theme(ThemeKind::TokyoNight);
+    let tags = HashMap::new();
+    let snap = make_snap(&palette, &cfg, &tags);
+
+    let mut pane = make_test_pane(ViewMode::Details);
+    pane.current_tab_mut().virtual_view = Some(VirtualView::ThisPc);
+    let _ = run_pane_frame(&ctx, &mut pane, &palette, Vec::new(), 0.5);
+
+    for tab in [
+        NetworkHubTab::Connect,
+        NetworkHubTab::Saved,
+        NetworkHubTab::Discover,
+    ] {
+        shared_state(&ctx).lock().unwrap().network_hub.active_tab = tab;
+        let mut net_modal = Some(ActiveModal::NetworkHub);
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 820.0))),
+                time: Some(0.6),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = render_modals(ctx, &mut net_modal, &cfg, &snap);
+            },
+        );
+        assert!(matches!(net_modal, Some(ActiveModal::NetworkHub)));
+    }
+}
+
+#[test]
+fn all_ui_styles_render_modern_modals_and_panes_cleanly() {
+    let ctx = egui::Context::default();
+    let tags = HashMap::new();
+
+    for (idx, style) in UiStyle::ALL.into_iter().enumerate() {
+        let cfg = AppConfig {
+            ui_style: style,
+            theme: if idx % 2 == 0 {
+                ThemeKind::CatppuccinLatte
+            } else {
+                ThemeKind::TokyoNight
+            },
+            ..Default::default()
+        };
+        let palette = apply_theme_from_config(&ctx, &cfg);
+        assert_eq!(palette.style, style);
+
+        // Exercise main panes in Details, Grid, CompactList, and ThisPc dashboard
+        for mode in [ViewMode::Details, ViewMode::Grid, ViewMode::CompactList] {
+            let mut pane = make_test_pane(mode);
+            let _ = run_pane_frame(&ctx, &mut pane, &palette, Vec::new(), 1.0 + idx as f64 * 0.1);
+        }
+        let mut this_pc_pane = make_test_pane(ViewMode::Details);
+        this_pc_pane.current_tab_mut().virtual_view = Some(VirtualView::ThisPc);
+        let _ = run_pane_frame(
+            &ctx,
+            &mut this_pc_pane,
+            &palette,
+            Vec::new(),
+            1.5 + idx as f64 * 0.1,
+        );
+
+        let snap = make_snap(&palette, &cfg, &tags);
+
+        // Settings Studio on Appearance section
+        shared_state(&ctx).lock().unwrap().settings_section = SettingsSection::Appearance;
+        let mut settings_modal = Some(ActiveModal::Settings);
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 820.0))),
+                time: Some(2.0 + idx as f64 * 0.1),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = render_modals(ctx, &mut settings_modal, &cfg, &snap);
+            },
+        );
+        assert!(matches!(settings_modal, Some(ActiveModal::Settings)));
+
+        // Network Hub modal
+        shared_state(&ctx).lock().unwrap().network_hub.active_tab = NetworkHubTab::Connect;
+        let mut net_modal = Some(ActiveModal::NetworkHub);
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 820.0))),
+                time: Some(2.5 + idx as f64 * 0.1),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = render_modals(ctx, &mut net_modal, &cfg, &snap);
+            },
+        );
+        assert!(matches!(net_modal, Some(ActiveModal::NetworkHub)));
+
+        // Properties modal with attributes
+        let prop_entry = FileEntry {
+            name: "AlphaFolder".to_string(),
+            path: PathBuf::from("C:\\Users\\Gaming\\Downloads\\AlphaFolder"),
+            kind: EntryKind::Directory,
+            size: 0,
+            modified: None,
+            created: None,
+            extension: String::new(),
+            attributes: FileAttributes::READONLY | FileAttributes::ARCHIVE,
+            git_status: None,
+            tag: Some(TagColor::Blue),
+        };
+        let mut prop_modal = Some(ActiveModal::Properties {
+            entry: Box::new(prop_entry),
+            hashes: None,
+            computing_hashes: false,
+            dir_stats: None,
+            computing_dir_size: false,
+            symlink_target: None,
+            verify_hash_input: String::new(),
+            rename_input: "AlphaFolder".to_string(),
+            attributes_error: None,
+        });
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 820.0))),
+                time: Some(3.0 + idx as f64 * 0.1),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = render_modals(ctx, &mut prop_modal, &cfg, &snap);
+            },
+        );
+        assert!(matches!(prop_modal, Some(ActiveModal::Properties { .. })));
+    }
 }

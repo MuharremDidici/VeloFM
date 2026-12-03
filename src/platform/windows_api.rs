@@ -41,6 +41,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const DWMWA_USE_IMMUTABLE_DARK_MODE_V2: u32 = 20;
 const DWMWA_USE_IMMUTABLE_DARK_MODE_V1: u32 = 19;
+const DWMWA_BORDER_COLOR: u32 = 34;
+const DWMWA_CAPTION_COLOR: u32 = 35;
+const DWMWA_TEXT_COLOR: u32 = 36;
 const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
 
 const DRIVE_REMOVABLE: u32 = 2;
@@ -232,6 +235,31 @@ unsafe fn alloc_hglobal(size: usize, writer: impl FnOnce(*mut u8)) -> Result<HGL
 
 /// Sets Windows 11 DWM immersive dark mode on the top-level window titlebar.
 pub fn set_dark_titlebar(hwnd: isize, dark: bool) {
+    apply_window_chrome_impl(hwnd, dark, None);
+}
+
+/// Applies theme-synchronized Windows 11 DWM titlebar caption, text, and border colors
+/// alongside dark/light immersive mode. Gracefully no-ops on Windows 10 for unsupported attributes.
+pub fn apply_window_chrome(
+    hwnd: isize,
+    dark: bool,
+    caption_rgb: [u8; 3],
+    text_rgb: [u8; 3],
+    border_rgb: [u8; 3],
+) {
+    apply_window_chrome_impl(hwnd, dark, Some((caption_rgb, text_rgb, border_rgb)));
+}
+
+#[inline]
+fn rgb_to_colorref(rgb: [u8; 3]) -> u32 {
+    ((rgb[2] as u32) << 16) | ((rgb[1] as u32) << 8) | (rgb[0] as u32)
+}
+
+fn apply_window_chrome_impl(
+    hwnd: isize,
+    dark: bool,
+    colors: Option<([u8; 3], [u8; 3], [u8; 3])>,
+) {
     // SAFETY: GetActiveWindow and DwmSetWindowAttribute are safe when given a valid or zero HWND.
     unsafe {
         let target: HWND = if hwnd != 0 {
@@ -260,6 +288,29 @@ pub fn set_dark_titlebar(hwnd: isize, dark: bool) {
                 DWMWA_USE_IMMUTABLE_DARK_MODE_V1,
                 (&use_dark as *const i32).cast(),
                 size_of::<i32>() as u32,
+            );
+        }
+        if let Some((cap, txt, brd)) = colors {
+            let cap_ref = rgb_to_colorref(cap);
+            let txt_ref = rgb_to_colorref(txt);
+            let brd_ref = rgb_to_colorref(brd);
+            let _ = DwmSetWindowAttribute(
+                target,
+                DWMWA_CAPTION_COLOR,
+                (&cap_ref as *const u32).cast(),
+                size_of::<u32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                target,
+                DWMWA_TEXT_COLOR,
+                (&txt_ref as *const u32).cast(),
+                size_of::<u32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                target,
+                DWMWA_BORDER_COLOR,
+                (&brd_ref as *const u32).cast(),
+                size_of::<u32>() as u32,
             );
         }
     }
@@ -341,7 +392,7 @@ pub fn enumerate_drives_uncached() -> Vec<DriveInfo> {
     // SAFETY: `GetLogicalDrives` takes no pointers and returns a bitmask of drive letters.
     let mask = unsafe { GetLogicalDrives() };
     let mut slots: Vec<DriveInfo> = Vec::new();
-    let mut probe_targets: Vec<(usize, String)> = Vec::new();
+    let mut probe_targets: Vec<(usize, String, DriveKind)> = Vec::new();
 
     for bit in 0..26u8 {
         if (mask & (1u32 << bit)) == 0 {
@@ -371,11 +422,12 @@ pub fn enumerate_drives_uncached() -> Vec<DriveInfo> {
             file_system: String::new(),
             total_bytes: 0,
             free_bytes: 0,
+            remote_target: None,
         });
 
         // Skip `GetVolumeInformationW` / `GetDiskFreeSpaceExW` on optical drives to prevent stalls.
         if kind != DriveKind::CdRom {
-            probe_targets.push((slot_idx, root_str));
+            probe_targets.push((slot_idx, root_str, kind));
         }
     }
 
@@ -383,15 +435,29 @@ pub fn enumerate_drives_uncached() -> Vec<DriveInfo> {
         return slots;
     }
 
-    let (tx, rx) = crossbeam_channel::bounded::<(usize, String, String, u64, u64)>(probe_targets.len());
+    let (tx, rx) = crossbeam_channel::bounded::<(usize, String, String, u64, u64, Option<String>)>(
+        probe_targets.len(),
+    );
     let expected = probe_targets.len();
-    for (idx, root_str) in probe_targets {
+    for (idx, root_str, kind) in probe_targets {
         let tx_c = tx.clone();
         let _ = std::thread::Builder::new()
             .name(format!("velofm-drive-probe-{idx}"))
             .spawn(move || {
                 let (label, file_system, total_bytes, free_bytes) = probe_single_drive(&root_str);
-                let _ = tx_c.send((idx, label, file_system, total_bytes, free_bytes));
+                let remote_target = if kind == DriveKind::Network {
+                    crate::platform::network::get_network_drive_remote_name(&root_str)
+                } else {
+                    None
+                };
+                let _ = tx_c.send((
+                    idx,
+                    label,
+                    file_system,
+                    total_bytes,
+                    free_bytes,
+                    remote_target,
+                ));
             });
     }
     drop(tx);
@@ -404,12 +470,13 @@ pub fn enumerate_drives_uncached() -> Vec<DriveInfo> {
             break;
         }
         match rx.recv_timeout(rem) {
-            Ok((idx, label, file_system, total_bytes, free_bytes)) => {
+            Ok((idx, label, file_system, total_bytes, free_bytes, remote_target)) => {
                 if let Some(slot) = slots.get_mut(idx) {
                     slot.label = label;
                     slot.file_system = file_system;
                     slot.total_bytes = total_bytes;
                     slot.free_bytes = free_bytes;
+                    slot.remote_target = remote_target;
                 }
                 received += 1;
             }

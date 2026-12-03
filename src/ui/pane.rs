@@ -78,16 +78,28 @@ pub fn render_pane(
                 ui.set_min_height(ui.available_height());
                 ui.set_clip_rect(ui.max_rect());
 
-                // 1. Clean Top-Attached Tab Strip Header (`bg_secondary` strip, active pane 2px top accent)
+                // 1. Top Tab Strip Header (top-attached folder tabs OR detached Arc/Bento pill tabs)
+                let floating_tabs = p.floating_tabs();
                 let header_rect = ui.available_rect_before_wrap();
+                let header_rounding = if p.floating_islands() {
+                    CornerRadius {
+                        nw: p.card_radius(),
+                        ne: p.card_radius(),
+                        sw: 0,
+                        se: 0,
+                    }
+                } else {
+                    CornerRadius::ZERO
+                };
                 let tab_header_frame = Frame::new()
                     .fill(p.bg_secondary)
                     .stroke(Stroke::NONE)
+                    .corner_radius(header_rounding)
                     .inner_margin(Margin {
                         left: 6,
                         top: 4,
                         right: 6,
-                        bottom: 0,
+                        bottom: if floating_tabs { 4 } else { 0 },
                     });
 
                 let header_resp = tab_header_frame.show(ui, |ui| {
@@ -112,20 +124,29 @@ pub fn render_pane(
                                         let tab_path = pane.tabs[idx].path.clone();
 
                                         let tab_fill = if is_tab_active {
-                                            p.bg_primary
+                                            if floating_tabs {
+                                                p.bg_elevated
+                                            } else {
+                                                p.bg_primary
+                                            }
                                         } else {
                                             Color32::TRANSPARENT
                                         };
                                         let tab_stroke = if is_tab_active {
-                                            Stroke::new(1.0_f32, p.border)
+                                            p.control_stroke()
                                         } else {
                                             Stroke::NONE
                                         };
-                                        let tab_rounding = CornerRadius {
-                                            nw: 5,
-                                            ne: 5,
-                                            sw: 0,
-                                            se: 0,
+                                        let tab_rounding = if floating_tabs {
+                                            CornerRadius::same(p.pill_radius())
+                                        } else {
+                                            let r = p.btn_radius().min(7);
+                                            CornerRadius {
+                                                nw: r,
+                                                ne: r,
+                                                sw: 0,
+                                                se: 0,
+                                            }
                                         };
 
                                         let tab_frame = Frame::new()

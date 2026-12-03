@@ -1191,6 +1191,146 @@ pub fn paint_sidebar_toggle_icon(
     }
 }
 
+/// Paints a sleek "This PC" monitor + stand glyph.
+pub fn paint_this_pc_icon(painter: &Painter, rect: Rect, color: Color32) {
+    let r = rect.shrink((rect.width() * 0.10).max(1.0));
+    let st = Stroke::new((r.width() * 0.11).clamp(1.1, 1.6), color);
+    let screen = Rect::from_min_max(
+        r.min,
+        Pos2::new(r.right(), r.bottom() - r.height() * 0.24),
+    );
+    painter.rect_filled(screen, CornerRadius::same(2), with_alpha(color, 34));
+    painter.rect_stroke(screen, CornerRadius::same(2), st, egui::StrokeKind::Inside);
+    let cx = r.center().x;
+    painter.line_segment(
+        [
+            Pos2::new(cx, screen.bottom()),
+            Pos2::new(cx, r.bottom() - 1.0),
+        ],
+        st,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(cx - r.width() * 0.26, r.bottom() - 1.0),
+            Pos2::new(cx + r.width() * 0.26, r.bottom() - 1.0),
+        ],
+        st,
+    );
+}
+
+/// Paints a network globe / connected nodes glyph.
+pub fn paint_network_icon(painter: &Painter, rect: Rect, color: Color32) {
+    let r = rect.shrink((rect.width() * 0.10).max(1.0));
+    let st = Stroke::new((r.width() * 0.10).clamp(1.0, 1.5), color);
+    let c = r.center();
+    let rad = r.width().min(r.height()) * 0.44;
+    painter.circle_stroke(c, rad, st);
+    painter.line_segment([Pos2::new(c.x - rad, c.y), Pos2::new(c.x + rad, c.y)], st);
+    painter.line_segment([Pos2::new(c.x, c.y - rad), Pos2::new(c.x, c.y + rad)], st);
+    painter.circle_stroke(c, rad * 0.48, st);
+}
+
+/// Paints a stacked NAS / server rack icon with status LEDs.
+pub fn paint_server_icon(painter: &Painter, rect: Rect, color: Color32, p: &ThemePalette) {
+    let r = rect.shrink((rect.width() * 0.08).max(1.0));
+    let st = Stroke::new((r.width() * 0.09).clamp(1.0, 1.4), color);
+    let half_h = (r.height() - 2.0) * 0.5;
+    for i in 0..2 {
+        let top = r.top() + i as f32 * (half_h + 2.0);
+        let box_r = Rect::from_min_size(Pos2::new(r.left(), top), Vec2::new(r.width(), half_h));
+        painter.rect_filled(box_r, CornerRadius::same(2), with_alpha(color, 36));
+        painter.rect_stroke(box_r, CornerRadius::same(2), st, egui::StrokeKind::Inside);
+        painter.circle_filled(
+            Pos2::new(box_r.left() + box_r.width() * 0.22, box_r.center().y),
+            (half_h * 0.20).max(1.2),
+            p.success,
+        );
+        painter.line_segment(
+            [
+                Pos2::new(box_r.left() + box_r.width() * 0.42, box_r.center().y),
+                Pos2::new(box_r.right() - box_r.width() * 0.16, box_r.center().y),
+            ],
+            st,
+        );
+    }
+}
+
+/// Paints a stylized Linux / WSL distro emblem (`>_` inside a rounded terminal badge).
+pub fn paint_linux_icon(painter: &Painter, rect: Rect, color: Color32) {
+    let r = rect.shrink((rect.width() * 0.08).max(1.0));
+    let st = Stroke::new((r.width() * 0.10).clamp(1.0, 1.5), color);
+    painter.rect_filled(r, CornerRadius::same(3), with_alpha(color, 32));
+    painter.rect_stroke(r, CornerRadius::same(3), st, egui::StrokeKind::Inside);
+    let c = r.center();
+    let d = r.width() * 0.16;
+    painter.line_segment(
+        [Pos2::new(c.x - d * 1.4, c.y - d), Pos2::new(c.x - d * 0.3, c.y)],
+        st,
+    );
+    painter.line_segment(
+        [Pos2::new(c.x - d * 0.3, c.y), Pos2::new(c.x - d * 1.4, c.y + d)],
+        st,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(c.x + d * 0.2, c.y + d),
+            Pos2::new(c.x + d * 1.5, c.y + d),
+        ],
+        st,
+    );
+}
+
+/// Paints a disconnect / broken link glyph.
+pub fn paint_disconnect_icon(painter: &Painter, rect: Rect, color: Color32) {
+    let r = rect.shrink((rect.width() * 0.16).max(1.5));
+    let st = Stroke::new((r.width() * 0.13).clamp(1.1, 1.8), color);
+    painter.line_segment([r.left_top(), r.right_bottom()], st);
+    painter.line_segment([r.right_top(), r.left_bottom()], st);
+}
+
+/// Paints a crisp cloud outline badge for OneDrive cloud-only placeholder files.
+pub fn paint_cloud_icon(painter: &Painter, rect: Rect, color: Color32) {
+    let r = rect.shrink((rect.width() * 0.10).max(1.0));
+    let st = Stroke::new((r.width() * 0.10).clamp(1.0, 1.4), color);
+    let base_y = r.bottom() - r.height() * 0.22;
+    painter.circle_stroke(
+        Pos2::new(r.left() + r.width() * 0.32, base_y - r.height() * 0.16),
+        r.height() * 0.22,
+        st,
+    );
+    painter.circle_stroke(
+        Pos2::new(r.left() + r.width() * 0.56, base_y - r.height() * 0.26),
+        r.height() * 0.26,
+        st,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(r.left() + r.width() * 0.16, base_y),
+            Pos2::new(r.right() - r.width() * 0.14, base_y),
+        ],
+        st,
+    );
+}
+
+/// Paints a tiny corner shortcut arrow badge for symbolic links / junctions.
+pub fn paint_symlink_arrow(painter: &Painter, rect: Rect, p: &ThemePalette) {
+    let sz = (rect.width().min(rect.height()) * 0.42).clamp(6.0, 10.0);
+    let box_r = Rect::from_min_size(Pos2::new(rect.left(), rect.bottom() - sz), Vec2::splat(sz));
+    painter.rect_filled(box_r, CornerRadius::same(2), p.bg_elevated);
+    painter.rect_stroke(
+        box_r,
+        CornerRadius::same(2),
+        Stroke::new(0.8_f32, p.border_strong),
+        egui::StrokeKind::Inside,
+    );
+    let st = Stroke::new(1.1_f32, p.accent);
+    let a = Pos2::new(box_r.left() + 1.8, box_r.bottom() - 1.8);
+    let b = Pos2::new(box_r.right() - 1.8, box_r.top() + 1.8);
+    painter.line_segment([a, b], st);
+    painter.line_segment([b, Pos2::new(b.x - sz * 0.38, b.y)], st);
+    painter.line_segment([b, Pos2::new(b.x, b.y + sz * 0.38)], st);
+}
+
 /// Allocates a crisp interactive icon-only button with consistent hover/disabled styling.
 pub fn icon_button(
     ui: &mut egui::Ui,

@@ -400,6 +400,15 @@ pub fn render_status_bar(
         });
     });
 
+    let bar_rect = ui.max_rect();
+    ui.painter().line_segment(
+        [
+            Pos2::new(bar_rect.left() - 8.0, bar_rect.top() - 1.0),
+            Pos2::new(bar_rect.right() + 8.0, bar_rect.top() - 1.0),
+        ],
+        Stroke::new(1.0_f32, p.border_subtle),
+    );
+
     actions
 }
 
@@ -438,14 +447,15 @@ fn status_pill_button(
     } else {
         p.bg_elevated
     };
-    let stroke_col = if active { p.accent } else { p.border };
-    ui.painter().rect_filled(rect, CornerRadius::same(9), fill);
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(9),
-        Stroke::new(1.0_f32, stroke_col),
-        egui::StrokeKind::Inside,
-    );
+    let stroke = if active {
+        Stroke::new(1.2_f32, p.accent)
+    } else {
+        p.control_stroke()
+    };
+    let pill_r = CornerRadius::same(p.pill_radius());
+    ui.painter().rect_filled(rect, pill_r, fill);
+    ui.painter()
+        .rect_stroke(rect, pill_r, stroke, egui::StrokeKind::Inside);
 
     let icon_rect = if label.is_some() {
         Rect::from_min_size(

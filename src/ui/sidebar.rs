@@ -1,12 +1,18 @@
-use crate::model::{format_bytes, tr, tr_fmt, DriveInfo, DragDropPolicy, Language, TagColor, WorkspaceSnapshot};
+use crate::model::{
+    format_bytes, tr, tr_fmt, DragDropPolicy, DriveInfo, DriveKind, Language, TagColor,
+    WorkspaceSnapshot,
+};
 use crate::ui::icons::{
-    icon_button, paint_drive_icon, paint_folder_icon, paint_known_folder_icon, paint_nav_icon,
-    paint_sidebar_toggle_icon, paint_tag_dot, paint_trash_icon, paint_workspace_icon,
-    KnownFolderKind, NavIconKind,
+    icon_button, paint_drive_icon, paint_folder_icon, paint_known_folder_icon, paint_linux_icon,
+    paint_nav_icon, paint_network_icon, paint_server_icon, paint_sidebar_toggle_icon,
+    paint_tag_dot, paint_this_pc_icon, paint_trash_icon, paint_workspace_icon, KnownFolderKind,
+    NavIconKind,
 };
 use crate::ui::pane::resolve_drop_is_copy;
 use crate::ui::theme::ThemePalette;
-use crate::ui::{shared_state, DragPathsPayload, UiAction, UiContextSnapshot};
+use crate::ui::{
+    shared_state, DragPathsPayload, NetworkHubTab, UiAction, UiContextSnapshot, VirtualView,
+};
 use egui::{
     Align, Color32, CornerRadius, DragAndDrop, Layout, Pos2, Rect, Response, RichText,
     ScrollArea, Sense, Stroke, Vec2,
@@ -29,7 +35,16 @@ pub fn render_sidebar(
     let lang = snap.lang;
     let pane_id = snap.active_pane;
 
-    let (collapsed, active_tag_filter, expanded, children_map, loading_set) = {
+    let (
+        collapsed,
+        active_tag_filter,
+        expanded,
+        children_map,
+        loading_set,
+        active_path,
+        active_virtual,
+        wsl_distros,
+    ) = {
         let shared = shared_state(ui.ctx());
         let g = shared.lock().unwrap();
         (
@@ -38,6 +53,9 @@ pub fn render_sidebar(
             Arc::clone(&g.tree_expanded),
             Arc::clone(&g.tree_children),
             Arc::clone(&g.tree_loading),
+            g.active_pane_path.clone(),
+            g.active_pane_virtual,
+            g.wsl_distros.clone(),
         )
     };
 
@@ -151,11 +169,21 @@ pub fn render_sidebar(
         .id_salt("velofm_sidebar_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            // 1. Known Folders (with distinct icons, middle-click, context menu, and drop target)
+            // 0. This PC Overview row
+            let is_this_pc = active_virtual == Some(VirtualView::ThisPc);
+            let pc_resp = sidebar_this_pc_row(ui, tr(lang, "nav.this_pc"), is_this_pc, p);
+            if pc_resp.clicked() {
+                actions.push(UiAction::OpenThisPc(pane_id));
+            }
+            ui.add_space(4.0);
+
+            // 1. Known Folders (with distinct icons, active highlight, middle-click, context menu, and drop target)
             for (key, path) in known_folders {
                 let label = known_folder_label(lang, key);
                 let kind = KnownFolderKind::from_key(key);
-                let resp = sidebar_known_folder_row(ui, label, kind, p);
+                let is_active_row = active_virtual.is_none()
+                    && crate::fs_core::watcher::paths_equal_ci(&active_path, path);
+                let resp = sidebar_known_folder_row(ui, label, kind, is_active_row, p);
                 let is_pinned = pinned.iter().any(|pi| pi.path == *path);
                 attach_folder_interactions(
                     ui,
@@ -241,18 +269,147 @@ pub fn render_sidebar(
             // 3. Drives / This PC
             section_header(ui, tr(lang, "sidebar.drives"), p);
             for drive in drives {
-                let resp = drive_row(ui, drive, lang, p);
+                let is_active_drive = active_virtual.is_none()
+                    && crate::fs_core::watcher::paths_equal_ci(&active_path, &drive.path);
+                let resp = drive_row(ui, drive, lang, is_active_drive, p);
                 let is_pinned = pinned.iter().any(|pi| pi.path == drive.path);
-                attach_folder_interactions(
-                    ui,
-                    &resp,
-                    &drive.path,
-                    pane_id,
-                    is_pinned,
-                    true,
-                    snap,
-                    &mut actions,
-                );
+                if drive.kind == DriveKind::Network {
+                    if resp.clicked() {
+                        actions.push(UiAction::Navigate {
+                            pane_id,
+                            path: drive.path.clone(),
+                        });
+                    }
+                    if resp.middle_clicked() {
+                        actions.push(UiAction::OpenInNewTab {
+                            pane_id,
+                            path: drive.path.clone(),
+                        });
+                    }
+                    resp.context_menu(|ui| {
+                        if ui.button(tr(lang, "action.open")).clicked() {
+                            actions.push(UiAction::Navigate {
+                                pane_id,
+                                path: drive.path.clone(),
+                            });
+                            ui.close_menu();
+                        }
+                        if ui.button(tr(lang, "action.open_new_tab")).clicked() {
+                            actions.push(UiAction::OpenInNewTab {
+                                pane_id,
+                                path: drive.path.clone(),
+                            });
+                            ui.close_menu();
+                        }
+                        if let Some(ref unc) = drive.remote_target {
+                            if ui.button(tr(lang, "net.copy_unc")).clicked() {
+                                ui.ctx().copy_text(unc.clone());
+                                ui.close_menu();
+                            }
+                        }
+                        ui.separator();
+                        if ui
+                            .button(RichText::new(tr(lang, "net.disconnect")).color(p.error))
+                            .clicked()
+                        {
+                            actions.push(UiAction::DisconnectNetworkDrive {
+                                target: drive.letter.clone(),
+                                force: false,
+                            });
+                            ui.close_menu();
+                        }
+                    });
+                    handle_folder_drop_target(
+                        ui,
+                        &resp,
+                        &drive.path,
+                        pane_id,
+                        snap.config.drag_drop_policy,
+                        p,
+                        &mut actions,
+                    );
+                } else {
+                    attach_folder_interactions(
+                        ui,
+                        &resp,
+                        &drive.path,
+                        pane_id,
+                        is_pinned,
+                        true,
+                        snap,
+                        &mut actions,
+                    );
+                }
+            }
+
+            ui.add_space(8.0);
+
+            // 3b. Network & Remote Connections (Saved SMB/WebDAV/FTP/SFTP + WSL + LAN Discovery)
+            ui.horizontal(|ui| {
+                section_header(ui, tr(lang, "net.sidebar_section"), p);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if icon_button(
+                        ui,
+                        Vec2::splat(18.0),
+                        true,
+                        false,
+                        p,
+                        |painter, r, col| {
+                            paint_nav_icon(painter, r, NavIconKind::Plus, col);
+                        },
+                    )
+                    .on_hover_text(tr(lang, "net.hub_title"))
+                    .clicked()
+                    {
+                        actions.push(UiAction::OpenNetworkHub(NetworkHubTab::Connect));
+                    }
+                });
+            });
+            for loc in &snap.config.saved_network_locations {
+                let title = if loc.name.trim().is_empty() {
+                    loc.host.as_str()
+                } else {
+                    loc.name.as_str()
+                };
+                let resp = network_bookmark_row(ui, title, loc.protocol, p);
+                if resp.clicked() {
+                    actions.push(UiAction::ConnectNetworkLocation(loc.clone()));
+                }
+                resp.context_menu(|ui| {
+                    if ui.button(tr(lang, "net.connect_open")).clicked() {
+                        actions.push(UiAction::ConnectNetworkLocation(loc.clone()));
+                        ui.close_menu();
+                    }
+                    if ui
+                        .button(
+                            RichText::new(tr(lang, "sidebar.delete_workspace")).color(p.error),
+                        )
+                        .clicked()
+                    {
+                        actions.push(UiAction::RemoveSavedNetworkLocation(loc.id.clone()));
+                        ui.close_menu();
+                    }
+                });
+            }
+            for distro in &wsl_distros {
+                let is_active_wsl = active_virtual.is_none()
+                    && crate::fs_core::watcher::paths_equal_ci(&active_path, &distro.unc_path);
+                let resp = wsl_distro_row(ui, &distro.name, is_active_wsl, p);
+                if resp.clicked() {
+                    actions.push(UiAction::Navigate {
+                        pane_id,
+                        path: distro.unc_path.clone(),
+                    });
+                } else if resp.middle_clicked() {
+                    actions.push(UiAction::OpenInNewTab {
+                        pane_id,
+                        path: distro.unc_path.clone(),
+                    });
+                }
+            }
+            let lan_resp = lan_browse_row(ui, tr(lang, "net.browse_lan"), p);
+            if lan_resp.clicked() {
+                actions.push(UiAction::OpenNetworkHub(NetworkHubTab::Discover));
             }
 
             ui.add_space(8.0);
@@ -555,10 +712,49 @@ fn handle_folder_drop_target(
     }
 }
 
-fn sidebar_known_folder_row(
+fn paint_active_accent_bar(painter: &egui::Painter, rect: Rect, p: &ThemePalette) {
+    let bar = Rect::from_min_max(
+        Pos2::new(rect.left(), rect.top() + 3.0),
+        Pos2::new(rect.left() + 3.0, rect.bottom() - 3.0),
+    );
+    painter.rect_filled(bar, CornerRadius::same(2), p.accent);
+}
+
+fn sidebar_this_pc_row(
     ui: &mut egui::Ui,
     label: &str,
-    kind: KnownFolderKind,
+    active: bool,
+    p: &ThemePalette,
+) -> Response {
+    let desired = Vec2::new(ui.available_width(), 24.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    if active {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), p.bg_selected);
+        paint_active_accent_bar(ui.painter(), rect, p);
+    } else if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), p.bg_hover);
+    }
+    let icon_rect = Rect::from_min_size(
+        Pos2::new(rect.left() + 6.0, rect.center().y - 7.0),
+        Vec2::splat(14.0),
+    );
+    paint_this_pc_icon(ui.painter(), icon_rect, p.accent);
+    ui.painter().text(
+        Pos2::new(icon_rect.right() + 6.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(13.0),
+        if active { p.accent } else { p.text_primary },
+    );
+    resp
+}
+
+fn network_bookmark_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    protocol: crate::model::RemoteProtocol,
     p: &ThemePalette,
 ) -> Response {
     let desired = Vec2::new(ui.available_width(), 22.0);
@@ -568,7 +764,110 @@ fn sidebar_known_folder_row(
             .rect_filled(rect, CornerRadius::same(4), p.bg_hover);
     }
     let icon_rect = Rect::from_min_size(
-        Pos2::new(rect.left() + 4.0, rect.center().y - 7.0),
+        Pos2::new(rect.left() + 6.0, rect.center().y - 6.5),
+        Vec2::splat(13.0),
+    );
+    if matches!(
+        protocol,
+        crate::model::RemoteProtocol::Smb | crate::model::RemoteProtocol::WebDav
+    ) {
+        paint_server_icon(ui.painter(), icon_rect, p.info, p);
+    } else {
+        paint_network_icon(ui.painter(), icon_rect, p.accent);
+    }
+    ui.painter().text(
+        Pos2::new(icon_rect.right() + 6.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(12.5),
+        p.text_primary,
+    );
+    ui.painter().text(
+        Pos2::new(rect.right() - 6.0, rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        protocol.badge(),
+        egui::FontId::monospace(9.5),
+        p.accent,
+    );
+    resp
+}
+
+fn wsl_distro_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    active: bool,
+    p: &ThemePalette,
+) -> Response {
+    let desired = Vec2::new(ui.available_width(), 22.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    if active {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), p.bg_selected);
+        paint_active_accent_bar(ui.painter(), rect, p);
+    } else if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), p.bg_hover);
+    }
+    let icon_rect = Rect::from_min_size(
+        Pos2::new(rect.left() + 6.0, rect.center().y - 6.5),
+        Vec2::splat(13.0),
+    );
+    paint_linux_icon(ui.painter(), icon_rect, p.warning);
+    ui.painter().text(
+        Pos2::new(icon_rect.right() + 6.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(12.5),
+        p.text_primary,
+    );
+    resp
+}
+
+fn lan_browse_row(ui: &mut egui::Ui, label: &str, p: &ThemePalette) -> Response {
+    let desired = Vec2::new(ui.available_width(), 22.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), p.bg_hover);
+    }
+    let icon_rect = Rect::from_min_size(
+        Pos2::new(rect.left() + 6.0, rect.center().y - 6.5),
+        Vec2::splat(13.0),
+    );
+    paint_network_icon(ui.painter(), icon_rect, p.text_secondary);
+    ui.painter().text(
+        Pos2::new(icon_rect.right() + 6.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(12.0),
+        if resp.hovered() {
+            p.text_primary
+        } else {
+            p.text_secondary
+        },
+    );
+    resp
+}
+
+fn sidebar_known_folder_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    kind: KnownFolderKind,
+    active: bool,
+    p: &ThemePalette,
+) -> Response {
+    let desired = Vec2::new(ui.available_width(), 22.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    if active {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), p.bg_selected);
+        paint_active_accent_bar(ui.painter(), rect, p);
+    } else if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), p.bg_hover);
+    }
+    let icon_rect = Rect::from_min_size(
+        Pos2::new(rect.left() + 6.0, rect.center().y - 7.0),
         Vec2::splat(14.0),
     );
     let icon_col = match kind {
@@ -686,18 +985,33 @@ fn drive_row(
     ui: &mut egui::Ui,
     drive: &DriveInfo,
     lang: Language,
+    active: bool,
     p: &ThemePalette,
 ) -> Response {
     let has_capacity = drive.total_bytes > 0;
-    let desired = Vec2::new(ui.available_width(), if has_capacity { 46.0 } else { 28.0 });
+    let has_unc = drive.remote_target.is_some();
+    let h = if has_capacity && has_unc {
+        56.0
+    } else if has_capacity {
+        46.0
+    } else if has_unc {
+        38.0
+    } else {
+        28.0
+    };
+    let desired = Vec2::new(ui.available_width(), h);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
-    if resp.hovered() {
+    if active {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(5), p.bg_selected);
+        paint_active_accent_bar(ui.painter(), rect, p);
+    } else if resp.hovered() {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(5), p.bg_hover);
     }
 
     let icon_rect = Rect::from_min_size(
-        Pos2::new(rect.left() + 4.0, rect.top() + 5.0),
+        Pos2::new(rect.left() + 6.0, rect.top() + 5.0),
         Vec2::splat(16.0),
     );
     paint_drive_icon(ui.painter(), icon_rect, drive.kind, p);
@@ -711,11 +1025,23 @@ fn drive_row(
         p.text_primary,
     );
 
+    let mut y_cursor = rect.top() + 23.0;
+    if let Some(ref unc) = drive.remote_target {
+        ui.painter().text(
+            Pos2::new(icon_rect.right() + 6.0, y_cursor + 3.0),
+            egui::Align2::LEFT_CENTER,
+            unc,
+            egui::FontId::monospace(10.0),
+            p.info,
+        );
+        y_cursor += 12.0;
+    }
+
     if has_capacity {
         // 4px capacity bar with recessed track + 1px visible border
         let bar_rect = Rect::from_min_max(
-            Pos2::new(icon_rect.right() + 6.0, rect.top() + 23.0),
-            Pos2::new(rect.right() - 6.0, rect.top() + 27.0),
+            Pos2::new(icon_rect.right() + 6.0, y_cursor),
+            Pos2::new(rect.right() - 6.0, y_cursor + 4.0),
         );
         ui.painter()
             .rect_filled(bar_rect, CornerRadius::same(2), p.bg_recessed);
@@ -750,7 +1076,7 @@ fn drive_row(
             ],
         );
         ui.painter().text(
-            Pos2::new(icon_rect.right() + 6.0, rect.top() + 36.0),
+            Pos2::new(icon_rect.right() + 6.0, y_cursor + 13.0),
             egui::Align2::LEFT_CENTER,
             cap_text,
             egui::FontId::proportional(10.5),
