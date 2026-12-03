@@ -6,6 +6,8 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{copy_nonoverlapping, null, null_mut};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{
@@ -42,6 +44,54 @@ const DRIVE_FIXED: u32 = 3;
 const DRIVE_REMOTE: u32 = 4;
 const DRIVE_CDROM: u32 = 5;
 const DRIVE_RAMDISK: u32 = 6;
+const SEM_FAILCRITICALERRORS: u32 = 0x0001;
+const DRIVES_CACHE_TTL: Duration = Duration::from_secs(2);
+const DRIVE_PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
+const MEMORY_CACHE_TTL: Duration = Duration::from_millis(1200);
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn SetThreadErrorMode(dw_new_mode: u32, lp_old_mode: *mut u32) -> i32;
+}
+
+struct ThreadErrorModeGuard {
+    previous: u32,
+    active: bool,
+}
+
+impl ThreadErrorModeGuard {
+    fn fail_critical_errors() -> Self {
+        let mut previous = 0u32;
+        // SAFETY: Valid pointer to stack `u32`; restores previous mode on drop.
+        let ok = unsafe { SetThreadErrorMode(SEM_FAILCRITICALERRORS, &mut previous) };
+        Self {
+            previous,
+            active: ok != 0,
+        }
+    }
+}
+
+impl Drop for ThreadErrorModeGuard {
+    fn drop(&mut self) {
+        if self.active {
+            // SAFETY: Restores the thread error mode saved in `fail_critical_errors`.
+            unsafe {
+                let mut ignored = 0u32;
+                SetThreadErrorMode(self.previous, &mut ignored);
+            }
+        }
+    }
+}
+
+static DRIVES_CACHE: OnceLock<Mutex<Option<(Instant, Vec<DriveInfo>)>>> = OnceLock::new();
+
+struct MemoryCache {
+    sys: sysinfo::System,
+    last_refresh: Option<Instant>,
+    last_mb: Option<f64>,
+}
+
+static MEMORY_CACHE: OnceLock<Mutex<MemoryCache>> = OnceLock::new();
 
 #[link(name = "ole32")]
 extern "system" {
@@ -205,11 +255,83 @@ pub fn set_dark_titlebar(hwnd: isize, dark: bool) {
     }
 }
 
-/// Enumerates logical drives with labels, filesystem names, and capacity info.
-pub fn enumerate_drives() -> Vec<DriveInfo> {
+/// Invalidates the cached drive list so the next `enumerate_drives()` probes live volumes.
+pub fn invalidate_drives_cache() {
+    if let Some(cache) = DRIVES_CACHE.get() {
+        *cache.lock().unwrap() = None;
+    }
+}
+
+fn probe_single_drive(root_str: &str) -> (String, String, u64, u64) {
+    let _err_guard = ThreadErrorModeGuard::fail_critical_errors();
+    let root_wide = to_wide_null(root_str);
+
+    let mut volume_name = [0u16; 261];
+    let mut fs_name = [0u16; 64];
     // SAFETY: Win32 volume/drive query functions write into bounded stack buffers.
+    let vol_ok = unsafe {
+        GetVolumeInformationW(
+            root_wide.as_ptr(),
+            volume_name.as_mut_ptr(),
+            volume_name.len() as u32,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            fs_name.as_mut_ptr(),
+            fs_name.len() as u32,
+        )
+    };
+
+    let (label, file_system) = if vol_ok != 0 {
+        (from_wide_slice(&volume_name), from_wide_slice(&fs_name))
+    } else {
+        (String::new(), String::new())
+    };
+
+    let mut free_avail: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    let space_ok = unsafe {
+        GetDiskFreeSpaceExW(
+            root_wide.as_ptr(),
+            &mut free_avail,
+            &mut total_bytes,
+            null_mut(),
+        )
+    };
+    if space_ok == 0 {
+        free_avail = 0;
+        total_bytes = 0;
+    }
+
+    (label, file_system, total_bytes, free_avail)
+}
+
+/// Enumerates logical drives with labels, filesystem names, and capacity info.
+/// Uses a short 2s cache, skips blocking optical probes on `DRIVE_CDROM`, suppresses Win32
+/// critical error popups (`SEM_FAILCRITICALERRORS`), and probes drives in parallel with a timeout.
+pub fn enumerate_drives() -> Vec<DriveInfo> {
+    let cache = DRIVES_CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = cache.lock().unwrap();
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed() < DRIVES_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+
+    let drives = enumerate_drives_uncached();
+    *cache.lock().unwrap() = Some((Instant::now(), drives.clone()));
+    drives
+}
+
+/// Probes logical drives in parallel without reading from the short-lived drive cache.
+pub fn enumerate_drives_uncached() -> Vec<DriveInfo> {
+    let _err_guard = ThreadErrorModeGuard::fail_critical_errors();
+    // SAFETY: `GetLogicalDrives` takes no pointers and returns a bitmask of drive letters.
     let mask = unsafe { GetLogicalDrives() };
-    let mut drives = Vec::new();
+    let mut slots: Vec<DriveInfo> = Vec::new();
+    let mut probe_targets: Vec<(usize, String)> = Vec::new();
 
     for bit in 0..26u8 {
         if (mask & (1u32 << bit)) == 0 {
@@ -230,54 +352,62 @@ pub fn enumerate_drives() -> Vec<DriveInfo> {
             _ => DriveKind::Unknown,
         };
 
-        let mut volume_name = [0u16; 261];
-        let mut fs_name = [0u16; 64];
-        let vol_ok = unsafe {
-            GetVolumeInformationW(
-                root_wide.as_ptr(),
-                volume_name.as_mut_ptr(),
-                volume_name.len() as u32,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                fs_name.as_mut_ptr(),
-                fs_name.len() as u32,
-            )
-        };
-
-        let (label, file_system) = if vol_ok != 0 {
-            (from_wide_slice(&volume_name), from_wide_slice(&fs_name))
-        } else {
-            (String::new(), String::new())
-        };
-
-        let mut free_avail: u64 = 0;
-        let mut total_bytes: u64 = 0;
-        let space_ok = unsafe {
-            GetDiskFreeSpaceExW(
-                root_wide.as_ptr(),
-                &mut free_avail,
-                &mut total_bytes,
-                null_mut(),
-            )
-        };
-        if space_ok == 0 {
-            free_avail = 0;
-            total_bytes = 0;
-        }
-
-        drives.push(DriveInfo {
+        let slot_idx = slots.len();
+        slots.push(DriveInfo {
             letter,
-            path: PathBuf::from(root_str),
-            label,
+            path: PathBuf::from(&root_str),
+            label: String::new(),
             kind,
-            file_system,
-            total_bytes,
-            free_bytes: free_avail,
+            file_system: String::new(),
+            total_bytes: 0,
+            free_bytes: 0,
         });
+
+        // Skip `GetVolumeInformationW` / `GetDiskFreeSpaceExW` on optical drives to prevent stalls.
+        if kind != DriveKind::CdRom {
+            probe_targets.push((slot_idx, root_str));
+        }
     }
 
-    drives
+    if probe_targets.is_empty() {
+        return slots;
+    }
+
+    let (tx, rx) = crossbeam_channel::bounded::<(usize, String, String, u64, u64)>(probe_targets.len());
+    let expected = probe_targets.len();
+    for (idx, root_str) in probe_targets {
+        let tx_c = tx.clone();
+        let _ = std::thread::Builder::new()
+            .name(format!("velofm-drive-probe-{idx}"))
+            .spawn(move || {
+                let (label, file_system, total_bytes, free_bytes) = probe_single_drive(&root_str);
+                let _ = tx_c.send((idx, label, file_system, total_bytes, free_bytes));
+            });
+    }
+    drop(tx);
+
+    let deadline = Instant::now() + DRIVE_PROBE_TIMEOUT;
+    let mut received = 0usize;
+    while received < expected {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(rem) {
+            Ok((idx, label, file_system, total_bytes, free_bytes)) => {
+                if let Some(slot) = slots.get_mut(idx) {
+                    slot.label = label;
+                    slot.file_system = file_system;
+                    slot.total_bytes = total_bytes;
+                    slot.free_bytes = free_bytes;
+                }
+                received += 1;
+            }
+            Err(_) => break,
+        }
+    }
+
+    slots
 }
 
 fn resolve_known_folder(folder_id: &GUID) -> Option<PathBuf> {
@@ -746,17 +876,38 @@ pub fn open_external_terminal(cwd: &Path) -> Result<(), String> {
 }
 
 /// Returns the current VeloFM process resident memory in MiB using `sysinfo`.
+/// Cached with a >=1s TTL and reuses one `sysinfo::System` instance so per-frame UI calls are free.
 pub fn current_process_memory_mb() -> Option<f64> {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+
+    let cache = MEMORY_CACHE.get_or_init(|| {
+        Mutex::new(MemoryCache {
+            sys: System::new(),
+            last_refresh: None,
+            last_mb: None,
+        })
+    });
+
+    let mut guard = cache.lock().unwrap();
+    if let Some(last) = guard.last_refresh {
+        if last.elapsed() < MEMORY_CACHE_TTL {
+            return guard.last_mb;
+        }
+    }
+
     let pid = Pid::from_u32(std::process::id());
-    let mut sys = System::new();
-    sys.refresh_processes_specifics(
+    guard.sys.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[pid]),
         true,
         ProcessRefreshKind::nothing().with_memory(),
     );
-    sys.process(pid)
-        .map(|proc_info| proc_info.memory() as f64 / (1024.0 * 1024.0))
+    let mb = guard
+        .sys
+        .process(pid)
+        .map(|proc_info| proc_info.memory() as f64 / (1024.0 * 1024.0));
+    guard.last_refresh = Some(Instant::now());
+    guard.last_mb = mb;
+    mb
 }
 
 #[cfg(test)]

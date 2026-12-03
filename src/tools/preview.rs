@@ -4,6 +4,7 @@ use image::ImageReader;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use syntect::easy::HighlightLines;
 use syntect::highlighting::ThemeSet;
@@ -12,11 +13,31 @@ use syntect::util::LinesWithEndings;
 
 static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
 static THEME_SET: OnceLock<ThemeSet> = OnceLock::new();
+static WARM_STARTED: AtomicBool = AtomicBool::new(false);
 
 const MAX_PREVIEW_LINES: usize = 2000;
 const MAX_HEX_BYTES: usize = 4096;
 const MAX_IMAGE_DIM: u32 = 1280;
 const DEFAULT_MAX_BYTES: usize = 256 * 1024;
+const DEFAULT_SYNTAX_THEME: &str = "base16-ocean.dark";
+
+/// Configurable options for `load_preview_with_options`.
+#[derive(Debug, Clone)]
+pub struct PreviewOptions {
+    pub max_bytes: usize,
+    pub hex_fallback: bool,
+    pub syntax_theme: String,
+}
+
+impl Default for PreviewOptions {
+    fn default() -> Self {
+        Self {
+            max_bytes: DEFAULT_MAX_BYTES,
+            hex_fallback: true,
+            syntax_theme: DEFAULT_SYNTAX_THEME.to_string(),
+        }
+    }
+}
 
 fn syntax_set() -> &'static SyntaxSet {
     SYNTAX_SET.get_or_init(SyntaxSet::load_defaults_newlines)
@@ -24,6 +45,35 @@ fn syntax_set() -> &'static SyntaxSet {
 
 fn theme_set() -> &'static ThemeSet {
     THEME_SET.get_or_init(ThemeSet::load_defaults)
+}
+
+/// Starts warming `syntect` syntax and theme sets on a background thread without blocking
+/// startup or the UI thread. Safe to call multiple times.
+pub fn warm_syntax_assets() {
+    if WARM_STARTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    if is_syntax_assets_ready() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("velofm-syntect-warm".to_string())
+        .spawn(|| {
+            let _ = syntax_set();
+            let _ = theme_set();
+        });
+}
+
+/// Returns `true` if `syntect` syntax and theme assets are already initialized.
+pub fn is_syntax_assets_ready() -> bool {
+    SYNTAX_SET.get().is_some() && THEME_SET.get().is_some()
+}
+
+/// Lists built-in `syntect` theme names (initializes `THEME_SET` if not yet loaded).
+pub fn available_syntax_themes() -> Vec<String> {
+    let mut names: Vec<String> = theme_set().themes.keys().cloned().collect();
+    names.sort();
+    names
 }
 
 fn is_image_ext(ext: &str) -> bool {
@@ -198,7 +248,13 @@ fn format_hex_dump(bytes: &[u8], truncated: bool) -> PreviewContent {
     }
 }
 
-fn highlight_text(path: &Path, ext: &str, text: &str, truncated_bytes: bool) -> PreviewContent {
+fn highlight_text(
+    path: &Path,
+    ext: &str,
+    text: &str,
+    truncated_bytes: bool,
+    theme_name: &str,
+) -> PreviewContent {
     let ss = syntax_set();
     let ts = theme_set();
 
@@ -217,12 +273,13 @@ fn highlight_text(path: &Path, ext: &str, text: &str, truncated_bytes: bool) -> 
 
     let theme = ts
         .themes
-        .get("base16-ocean.dark")
+        .get(theme_name)
+        .or_else(|| ts.themes.get(DEFAULT_SYNTAX_THEME))
         .or_else(|| ts.themes.values().next())
         .expect("syntect ships default themes");
 
     let mut highlighter = HighlightLines::new(syntax, theme);
-    let mut lines = Vec::new();
+    let mut lines = Vec::with_capacity(64);
     let mut total_lines = 0usize;
     let mut line_truncated = false;
 
@@ -269,6 +326,19 @@ fn highlight_text(path: &Path, ext: &str, text: &str, truncated_bytes: bool) -> 
 
 /// Loads syntax-highlighted text, decoded image, archive TOC, directory summary, or hex preview.
 pub fn load_preview(path: &Path, max_bytes: usize) -> PreviewData {
+    let opts = PreviewOptions {
+        max_bytes: if max_bytes == 0 {
+            DEFAULT_MAX_BYTES
+        } else {
+            max_bytes
+        },
+        ..Default::default()
+    };
+    load_preview_with_options(path, &opts)
+}
+
+/// Loads preview content with configurable max byte limit, hex fallback toggle, and syntax theme.
+pub fn load_preview_with_options(path: &Path, options: &PreviewOptions) -> PreviewData {
     let meta = match fs::metadata(path) {
         Ok(m) => m,
         Err(e) => {
@@ -330,62 +400,63 @@ pub fn load_preview(path: &Path, max_bytes: usize) -> PreviewData {
         };
     }
 
-    let limit = if max_bytes == 0 {
+    let limit = if options.max_bytes == 0 {
         DEFAULT_MAX_BYTES
     } else {
-        max_bytes
+        options.max_bytes
     };
 
-    let mut file = match File::open(path) {
-        Ok(f) => f,
-        Err(e) => {
+    let content = {
+        let mut file = match File::open(path) {
+            Ok(f) => f,
+            Err(e) => {
+                return PreviewData {
+                    path: path.to_path_buf(),
+                    file_size,
+                    content: PreviewContent::Error(e.to_string()),
+                };
+            }
+        };
+
+        let mut buf = Vec::with_capacity((file_size as usize).min(limit + 1));
+        if let Err(e) = (&mut file).take((limit + 1) as u64).read_to_end(&mut buf) {
             return PreviewData {
                 path: path.to_path_buf(),
                 file_size,
                 content: PreviewContent::Error(e.to_string()),
             };
         }
+
+        let truncated = buf.len() > limit || file_size > limit as u64;
+        if buf.len() > limit {
+            buf.truncate(limit);
+        }
+
+        let sniff_len = buf.len().min(8192);
+        let has_nul = buf[..sniff_len].contains(&0);
+
+        if !has_nul {
+            if let Some(text) = decode_utf8_prefix(&buf, truncated) {
+                highlight_text(path, &ext, text, truncated, &options.syntax_theme)
+            } else if is_known_text_ext(&ext) {
+                let lossy = String::from_utf8_lossy(&buf);
+                highlight_text(path, &ext, &lossy, truncated, &options.syntax_theme)
+            } else if options.hex_fallback {
+                format_hex_dump(&buf, file_size > MAX_HEX_BYTES as u64)
+            } else {
+                PreviewContent::Empty
+            }
+        } else if options.hex_fallback {
+            format_hex_dump(&buf, file_size > MAX_HEX_BYTES as u64)
+        } else {
+            PreviewContent::Empty
+        }
     };
-
-    let mut buf = Vec::with_capacity((file_size as usize).min(limit + 1));
-    if let Err(e) = (&mut file).take((limit + 1) as u64).read_to_end(&mut buf) {
-        return PreviewData {
-            path: path.to_path_buf(),
-            file_size,
-            content: PreviewContent::Error(e.to_string()),
-        };
-    }
-
-    let truncated = buf.len() > limit || file_size > limit as u64;
-    if buf.len() > limit {
-        buf.truncate(limit);
-    }
-
-    let sniff_len = buf.len().min(8192);
-    let has_nul = buf[..sniff_len].contains(&0);
-
-    if !has_nul {
-        if let Some(text) = decode_utf8_prefix(&buf, truncated) {
-            return PreviewData {
-                path: path.to_path_buf(),
-                file_size,
-                content: highlight_text(path, &ext, text, truncated),
-            };
-        }
-        if is_known_text_ext(&ext) {
-            let lossy = String::from_utf8_lossy(&buf);
-            return PreviewData {
-                path: path.to_path_buf(),
-                file_size,
-                content: highlight_text(path, &ext, &lossy, truncated),
-            };
-        }
-    }
 
     PreviewData {
         path: path.to_path_buf(),
         file_size,
-        content: format_hex_dump(&buf, file_size > MAX_HEX_BYTES as u64),
+        content,
     }
 }
 

@@ -2,30 +2,53 @@ use crate::model::WorkerEvent;
 use crossbeam_channel::{unbounded, RecvTimeoutError, Sender};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const DEBOUNCE_WINDOW: Duration = Duration::from_millis(120);
+const DEFAULT_DEBOUNCE_MS: u64 = 120;
+const MAX_COALESCE_WINDOW: Duration = Duration::from_millis(600);
+const DEFAULT_SELF_WRITE_COOLDOWN: Duration = Duration::from_millis(350);
 
 enum WatcherSignal {
     FsEvent(Event),
     Shutdown,
 }
 
-/// Watches active pane directories for external filesystem changes via `notify` with ~120ms debounce.
+struct PendingChange {
+    path: PathBuf,
+    first_seen: Instant,
+    deadline: Instant,
+}
+
+/// Watches active pane directories for external filesystem changes via `notify` with
+/// configurable debounce, event coalescing, and self-write cooldown suppression.
 pub struct DirectoryWatcher {
     watcher: RecommendedWatcher,
     watched_panes: Arc<Mutex<HashMap<usize, PathBuf>>>,
+    suppressed_dirs: Arc<Mutex<Vec<(PathBuf, Instant)>>>,
+    debounce_ms: Arc<AtomicU64>,
     signal_tx: Sender<WatcherSignal>,
     debounce_thread: Option<JoinHandle<()>>,
 }
 
 impl DirectoryWatcher {
     pub fn new(tx: Sender<WorkerEvent>, ctx: egui::Context) -> Result<Self, String> {
+        Self::with_debounce_ms(tx, ctx, DEFAULT_DEBOUNCE_MS)
+    }
+
+    pub fn with_debounce_ms(
+        tx: Sender<WorkerEvent>,
+        ctx: egui::Context,
+        debounce_ms: u64,
+    ) -> Result<Self, String> {
         let watched_panes: Arc<Mutex<HashMap<usize, PathBuf>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let suppressed_dirs: Arc<Mutex<Vec<(PathBuf, Instant)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let debounce_ms = Arc::new(AtomicU64::new(debounce_ms.clamp(30, 5000)));
         let (signal_tx, signal_rx) = unbounded::<WatcherSignal>();
 
         let event_tx = signal_tx.clone();
@@ -39,10 +62,13 @@ impl DirectoryWatcher {
         .map_err(|e| format!("Failed to initialize filesystem watcher: {e}"))?;
 
         let panes_ref = Arc::clone(&watched_panes);
+        let suppressed_ref = Arc::clone(&suppressed_dirs);
+        let debounce_ref = Arc::clone(&debounce_ms);
+
         let debounce_thread = thread::Builder::new()
             .name("velofm-watcher-debounce".to_string())
             .spawn(move || {
-                let mut pending: HashMap<usize, (PathBuf, Instant)> = HashMap::new();
+                let mut pending: HashMap<usize, PendingChange> = HashMap::new();
 
                 loop {
                     let next_signal = if pending.is_empty() {
@@ -55,7 +81,7 @@ impl DirectoryWatcher {
                         let now = Instant::now();
                         let next_deadline = pending
                             .values()
-                            .map(|(_, deadline)| *deadline)
+                            .map(|entry| entry.deadline)
                             .min()
                             .unwrap_or(now);
                         let timeout = next_deadline.saturating_duration_since(now);
@@ -70,24 +96,47 @@ impl DirectoryWatcher {
                         match sig {
                             WatcherSignal::Shutdown => break,
                             WatcherSignal::FsEvent(ev) => {
+                                let now = Instant::now();
+                                let debounce_window =
+                                    Duration::from_millis(debounce_ref.load(Ordering::Relaxed));
+
                                 let panes = panes_ref.lock().unwrap();
-                                let deadline = Instant::now() + DEBOUNCE_WINDOW;
+                                let mut suppressed = suppressed_ref.lock().unwrap();
+                                suppressed.retain(|(_, until)| *until > now);
+
                                 for (&pane_id, watched_dir) in panes.iter() {
+                                    if suppressed
+                                        .iter()
+                                        .any(|(dir, _)| paths_equal_ci(dir, watched_dir))
+                                    {
+                                        continue;
+                                    }
                                     if event_touches_dir(&ev, watched_dir) {
                                         pending
-                                            .insert(pane_id, (watched_dir.clone(), deadline));
+                                            .entry(pane_id)
+                                            .and_modify(|entry| {
+                                                let max_deadline =
+                                                    entry.first_seen + MAX_COALESCE_WINDOW;
+                                                entry.deadline =
+                                                    (now + debounce_window).min(max_deadline);
+                                            })
+                                            .or_insert_with(|| PendingChange {
+                                                path: watched_dir.clone(),
+                                                first_seen: now,
+                                                deadline: now + debounce_window,
+                                            });
                                     }
                                 }
                             }
                         }
                     }
 
-                    // Flush any pane whose debounce window has elapsed.
+                    // Flush any pane whose debounce/coalesce window has elapsed.
                     let now = Instant::now();
                     let ready_ids: Vec<usize> = pending
                         .iter()
-                        .filter_map(|(&pane_id, (_, deadline))| {
-                            if now >= *deadline {
+                        .filter_map(|(&pane_id, entry)| {
+                            if now >= entry.deadline {
                                 Some(pane_id)
                             } else {
                                 None
@@ -95,18 +144,34 @@ impl DirectoryWatcher {
                         })
                         .collect();
 
+                    let mut emitted_any = false;
                     for pane_id in ready_ids {
-                        if let Some((path, _)) = pending.remove(&pane_id) {
+                        if let Some(entry) = pending.remove(&pane_id) {
                             let still_watching = panes_ref
                                 .lock()
                                 .unwrap()
                                 .get(&pane_id)
-                                .is_some_and(|p| paths_equal_ci(p, &path));
-                            if still_watching {
-                                let _ = tx.send(WorkerEvent::DirChanged { pane_id, path });
-                                ctx.request_repaint();
+                                .is_some_and(|p| paths_equal_ci(p, &entry.path));
+                            let is_suppressed = {
+                                let mut suppressed = suppressed_ref.lock().unwrap();
+                                suppressed.retain(|(_, until)| *until > now);
+                                suppressed
+                                    .iter()
+                                    .any(|(dir, _)| paths_equal_ci(dir, &entry.path))
+                            };
+                            if still_watching && !is_suppressed {
+                                let _ = tx.send(WorkerEvent::DirChanged {
+                                    pane_id,
+                                    path: entry.path,
+                                });
+                                emitted_any = true;
                             }
                         }
+                    }
+
+                    // Only request UI repaint when actual relevant FS changes passed debounce.
+                    if emitted_any {
+                        ctx.request_repaint();
                     }
                 }
             })
@@ -115,9 +180,40 @@ impl DirectoryWatcher {
         Ok(Self {
             watcher,
             watched_panes,
+            suppressed_dirs,
+            debounce_ms,
             signal_tx,
             debounce_thread: Some(debounce_thread),
         })
+    }
+
+    /// Updates the debounce window (in milliseconds, clamped to `[30, 5000]`).
+    pub fn set_debounce_ms(&self, ms: u64) {
+        self.debounce_ms.store(ms.clamp(30, 5000), Ordering::Relaxed);
+    }
+
+    /// Suppresses watcher `DirChanged` notifications for `dir` for a brief cooldown window
+    /// after VeloFM performs its own filesystem mutation (prevents redundant double rescans).
+    pub fn suppress_dir(&self, dir: &Path) {
+        self.suppress_dir_for(dir, DEFAULT_SELF_WRITE_COOLDOWN);
+    }
+
+    /// Suppresses watcher `DirChanged` notifications for `dir` for `duration`.
+    pub fn suppress_dir_for(&self, dir: &Path, duration: Duration) {
+        let now = Instant::now();
+        let until = now + duration;
+        let mut suppressed = self.suppressed_dirs.lock().unwrap();
+        suppressed.retain(|(_, exp)| *exp > now);
+        if let Some((_, existing_until)) = suppressed
+            .iter_mut()
+            .find(|(existing_dir, _)| paths_equal_ci(existing_dir, dir))
+        {
+            if until > *existing_until {
+                *existing_until = until;
+            }
+        } else {
+            suppressed.push((dir.to_path_buf(), until));
+        }
     }
 
     pub fn watch(&mut self, pane_id: usize, path: &Path) -> Result<(), String> {
@@ -195,10 +291,42 @@ fn event_touches_dir(ev: &Event, watched_dir: &Path) -> bool {
     })
 }
 
-fn paths_equal_ci(a: &Path, b: &Path) -> bool {
-    let sa = a.to_string_lossy().trim_end_matches(['\\', '/']).to_string();
-    let sb = b.to_string_lossy().trim_end_matches(['\\', '/']).to_string();
-    sa.eq_ignore_ascii_case(&sb)
+fn component_eq_ci(a: Component<'_>, b: Component<'_>) -> bool {
+    match (a.as_os_str().to_str(), b.as_os_str().to_str()) {
+        (Some(sa), Some(sb)) => {
+            if sa.is_ascii() && sb.is_ascii() {
+                sa.eq_ignore_ascii_case(sb)
+            } else {
+                let mut ca = sa.chars().flat_map(char::to_lowercase);
+                let mut cb = sb.chars().flat_map(char::to_lowercase);
+                loop {
+                    match (ca.next(), cb.next()) {
+                        (Some(xa), Some(xb)) if xa == xb => continue,
+                        (None, None) => return true,
+                        _ => return false,
+                    }
+                }
+            }
+        }
+        _ => a.as_os_str().eq_ignore_ascii_case(b.as_os_str()),
+    }
+}
+
+/// Zero-allocation case-insensitive path comparison across components.
+pub fn paths_equal_ci(a: &Path, b: &Path) -> bool {
+    let mut ca = a.components();
+    let mut cb = b.components();
+    loop {
+        match (ca.next(), cb.next()) {
+            (Some(xa), Some(xb)) => {
+                if !component_eq_ci(xa, xb) {
+                    return false;
+                }
+            }
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -261,5 +389,17 @@ mod tests {
             attrs: Default::default(),
         };
         assert!(event_touches_dir(&normal_ev, &dir));
+    }
+
+    #[test]
+    fn paths_equal_ci_handles_case_and_trailing_slash() {
+        assert!(paths_equal_ci(
+            Path::new(r"C:\Work\VeloFM\"),
+            Path::new(r"c:/work/velofm")
+        ));
+        assert!(!paths_equal_ci(
+            Path::new(r"C:\Work\VeloFM"),
+            Path::new(r"C:\Work\Other")
+        ));
     }
 }

@@ -83,6 +83,15 @@ impl TextMatcher {
             return Ok(Self::Regex(re));
         }
 
+        if !case_sensitive {
+            if let Ok(re) = RegexBuilder::new(&regex::escape(trimmed))
+                .case_insensitive(true)
+                .build()
+            {
+                return Ok(Self::Regex(re));
+            }
+        }
+
         let needle = if case_sensitive {
             trimmed.to_string()
         } else {
@@ -164,8 +173,9 @@ fn matches_extension(path: &Path, normalized_exts: &[String]) -> bool {
     let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
         return false;
     };
-    let lower = ext.to_ascii_lowercase();
-    normalized_exts.iter().any(|allowed| allowed == &lower)
+    normalized_exts
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(ext))
 }
 
 #[allow(clippy::too_many_arguments)]

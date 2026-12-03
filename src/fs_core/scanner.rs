@@ -1,11 +1,83 @@
 use crate::model::{EntryKind, FileAttributes, FileEntry, SortColumn, SortDirection};
 use chrono::{DateTime, Utc};
 use std::cmp::Ordering;
-use std::os::windows::fs::MetadataExt;
-use std::path::Path;
+use std::ffi::{c_void, OsStr, OsString};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+use std::ptr::null;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use windows_sys::Win32::Foundation::{
+    GetLastError, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+    FILE_ATTRIBUTE_DIRECTORY, FIND_FIRST_EX_LARGE_FETCH, WIN32_FIND_DATAW,
+};
+
+const IO_REPARSE_TAG_CLOUD_MASK: u32 = 0xFFFF_0000;
+const IO_REPARSE_TAG_CLOUD: u32 = 0x9000_0000;
+
+/// Options controlling directory scanning, attribute filtering, and optional sorting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanOptions {
+    pub show_hidden: bool,
+    pub show_system: bool,
+    pub sort: Option<(SortColumn, SortDirection, bool)>,
+}
+
+impl Default for ScanOptions {
+    fn default() -> Self {
+        Self {
+            show_hidden: false,
+            show_system: false,
+            sort: Some((SortColumn::Name, SortDirection::Ascending, true)),
+        }
+    }
+}
+
+#[inline]
+fn trim_leading_zero_bytes(bytes: &[u8]) -> &[u8] {
+    let mut i = 0;
+    while i < bytes.len() && bytes[i] == b'0' {
+        i += 1;
+    }
+    &bytes[i..]
+}
+
+/// Zero-allocation case-insensitive string comparison with ASCII fast-path.
+pub fn cmp_ignore_case(a: &str, b: &str) -> Ordering {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut i = 0usize;
+    let mut j = 0usize;
+
+    while i < ab.len() && j < bb.len() {
+        let ca = ab[i];
+        let cb = bb[j];
+        if ca.is_ascii() && cb.is_ascii() {
+            let ord = ca.to_ascii_lowercase().cmp(&cb.to_ascii_lowercase());
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            i += 1;
+            j += 1;
+        } else {
+            let ch_a = a[i..].chars().next().unwrap();
+            let ch_b = b[j..].chars().next().unwrap();
+            let ord = ch_a.to_lowercase().cmp(ch_b.to_lowercase());
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            i += ch_a.len_utf8();
+            j += ch_b.len_utf8();
+        }
+    }
+
+    ab.len().cmp(&bb.len())
+}
 
 /// Windows natural numeric string comparison (`file2` < `file10`), case-insensitive.
+/// Uses an ASCII byte fast-path to avoid `char::to_lowercase()` iterators in the common case.
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
@@ -27,10 +99,10 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
                 j += 1;
             }
 
-            let num_a = &a[start_a..i];
-            let num_b = &b[start_b..j];
-            let trim_a = num_a.trim_start_matches('0');
-            let trim_b = num_b.trim_start_matches('0');
+            let num_a = &ab[start_a..i];
+            let num_b = &bb[start_b..j];
+            let trim_a = trim_leading_zero_bytes(num_a);
+            let trim_b = trim_leading_zero_bytes(num_b);
 
             let mag_cmp = trim_a.len().cmp(&trim_b.len()).then_with(|| trim_a.cmp(trim_b));
             if mag_cmp != Ordering::Equal {
@@ -40,6 +112,19 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
             let len_cmp = num_a.len().cmp(&num_b.len());
             if len_cmp != Ordering::Equal {
                 return len_cmp;
+            }
+            continue;
+        }
+
+        if ca.is_ascii() && cb.is_ascii() {
+            i += 1;
+            j += 1;
+            let ord = ca.to_ascii_lowercase().cmp(&cb.to_ascii_lowercase());
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            if first_case_diff.is_none() && ca != cb {
+                first_case_diff = Some(ca.cmp(&cb));
             }
             continue;
         }
@@ -88,8 +173,8 @@ pub fn sort_entries(
                 .is_dir()
                 .cmp(&b.is_dir())
                 .reverse()
-                .then_with(|| natural_cmp(&a.extension, &b.extension)),
-            SortColumn::Extension => natural_cmp(&a.extension, &b.extension),
+                .then_with(|| cmp_ignore_case(&a.extension, &b.extension)),
+            SortColumn::Extension => cmp_ignore_case(&a.extension, &b.extension),
         };
 
         let directed = match direction {
@@ -101,67 +186,195 @@ pub fn sort_entries(
     });
 }
 
-/// Scans a single directory non-recursively into `FileEntry` records.
+struct FindHandle(HANDLE);
+
+impl Drop for FindHandle {
+    fn drop(&mut self) {
+        if self.0 != INVALID_HANDLE_VALUE && !self.0.is_null() {
+            // SAFETY: Valid search handle returned by `FindFirstFileExW`.
+            unsafe {
+                FindClose(self.0);
+            }
+        }
+    }
+}
+
+#[inline]
+fn filetime_to_utc(low: u32, high: u32) -> Option<DateTime<Utc>> {
+    let ticks = ((high as u64) << 32) | (low as u64);
+    const EPOCH_DIFF_TICKS: u64 = 116_444_736_000_000_000;
+    if ticks < EPOCH_DIFF_TICKS {
+        return None;
+    }
+    let unix_ticks = ticks - EPOCH_DIFF_TICKS;
+    let secs = (unix_ticks / 10_000_000) as i64;
+    let nanos = ((unix_ticks % 10_000_000) * 100) as u32;
+    DateTime::from_timestamp(secs, nanos)
+}
+
+fn build_search_pattern_w(dir: &Path) -> Vec<u16> {
+    let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+    if !matches!(wide.last().copied(), Some(0x005C | 0x002F)) {
+        wide.push(b'\\' as u16);
+    }
+    wide.push(b'*' as u16);
+    wide.push(0);
+    wide
+}
+
+#[inline]
+fn is_dot_or_dotdot(name_w: &[u16]) -> bool {
+    matches!(name_w, [0x002E] | [0x002E, 0x002E])
+}
+
+fn for_each_find_entry(
+    path: &Path,
+    cancel: &AtomicBool,
+    mut visit: impl FnMut(&WIN32_FIND_DATAW, &[u16]),
+) -> Result<(), String> {
+    if cancel.load(AtomicOrdering::Relaxed) {
+        return Err("Scan cancelled".to_string());
+    }
+
+    let pattern_w = build_search_pattern_w(path);
+    let mut find_data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    // SAFETY: `pattern_w` is null-terminated UTF-16 and `find_data` is writable stack storage.
+    let handle = unsafe {
+        FindFirstFileExW(
+            pattern_w.as_ptr(),
+            FindExInfoBasic,
+            (&mut find_data as *mut WIN32_FIND_DATAW).cast::<c_void>(),
+            FindExSearchNameMatch,
+            null(),
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    };
+
+    if handle == INVALID_HANDLE_VALUE {
+        let code = unsafe { GetLastError() };
+        if code == ERROR_FILE_NOT_FOUND && path.is_dir() {
+            return Ok(());
+        }
+        let err = std::io::Error::from_raw_os_error(code as i32);
+        return Err(format!("Failed to read directory {}: {err}", path.display()));
+    }
+    let _guard = FindHandle(handle);
+
+    loop {
+        if cancel.load(AtomicOrdering::Relaxed) {
+            return Err("Scan cancelled".to_string());
+        }
+
+        let name_len = find_data
+            .cFileName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(find_data.cFileName.len());
+        let name_w = &find_data.cFileName[..name_len];
+
+        if !is_dot_or_dotdot(name_w) {
+            visit(&find_data, name_w);
+        }
+
+        // SAFETY: `handle` is open and `find_data` is valid stack storage.
+        let ok = unsafe { FindNextFileW(handle, &mut find_data) };
+        if ok == 0 {
+            let code = unsafe { GetLastError() };
+            if code == ERROR_NO_MORE_FILES {
+                break;
+            }
+            let err = std::io::Error::from_raw_os_error(code as i32);
+            return Err(format!("Failed to read directory {}: {err}", path.display()));
+        }
+    }
+
+    Ok(())
+}
+
+/// Scans a single directory non-recursively into `FileEntry` records using default options
+/// (sorted by Name ascending, folders first, separating hidden/system via `show_hidden`).
 pub fn scan_directory(
     path: &Path,
     show_hidden: bool,
     cancel: &AtomicBool,
 ) -> Result<Vec<FileEntry>, String> {
-    if cancel.load(AtomicOrdering::Relaxed) {
-        return Err("Scan cancelled".to_string());
-    }
+    scan_directory_with_options(
+        path,
+        ScanOptions {
+            show_hidden,
+            show_system: show_hidden,
+            sort: Some((SortColumn::Name, SortDirection::Ascending, true)),
+        },
+        cancel,
+    )
+}
 
-    let read_dir = std::fs::read_dir(path)
-        .map_err(|e| format!("Failed to read directory {}: {e}", path.display()))?;
-
+/// Scans a single directory non-recursively with explicit hidden/system visibility and optional sorting.
+/// Passing `sort: None` avoids duplicate sorting when the caller sorts immediately afterwards.
+pub fn scan_directory_with_options(
+    path: &Path,
+    options: ScanOptions,
+    cancel: &AtomicBool,
+) -> Result<Vec<FileEntry>, String> {
     let mut entries = Vec::with_capacity(128);
 
-    for item in read_dir {
-        if cancel.load(AtomicOrdering::Relaxed) {
-            return Err("Scan cancelled".to_string());
-        }
-
-        let Ok(dir_entry) = item else {
-            continue;
-        };
-
-        let name = dir_entry.file_name().to_string_lossy().into_owned();
-        let entry_path = dir_entry.path();
-
-        let file_type = dir_entry.file_type().ok();
-        let meta = match dir_entry.metadata() {
-            Ok(m) => m,
-            Err(_) => match std::fs::symlink_metadata(&entry_path) {
-                Ok(m) => m,
-                Err(_) => continue,
-            },
-        };
-
-        let raw_attrs = meta.file_attributes();
+    for_each_find_entry(path, cancel, |find_data, name_w| {
+        let raw_attrs = find_data.dwFileAttributes;
         let attributes = FileAttributes::from_bits_truncate(raw_attrs);
+        let starts_with_dot = name_w.first().copied() == Some(b'.' as u16);
 
-        let is_hidden_or_sys = attributes.contains(FileAttributes::HIDDEN)
-            || attributes.contains(FileAttributes::SYSTEM)
-            || name.starts_with('.');
+        let is_hidden = attributes.contains(FileAttributes::HIDDEN) || starts_with_dot;
+        let is_system = attributes.contains(FileAttributes::SYSTEM);
 
-        if !show_hidden && is_hidden_or_sys {
-            continue;
+        if (!options.show_hidden && is_hidden) || (!options.show_system && is_system) {
+            return;
         }
 
-        let is_symlink = file_type.is_some_and(|ft| ft.is_symlink())
-            || attributes.contains(FileAttributes::REPARSE_POINT);
-        let is_dir = file_type.map_or_else(|| meta.is_dir(), |ft| ft.is_dir());
+        let os_name = OsString::from_wide(name_w);
+        let name = os_name.to_string_lossy().into_owned();
+        let entry_path = path.join(OsStr::new(&os_name));
 
-        let kind = match (is_dir, is_symlink) {
+        let is_dir = (raw_attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        let is_reparse = attributes.contains(FileAttributes::REPARSE_POINT);
+
+        let kind = match (is_dir, is_reparse) {
             (true, false) => EntryKind::Directory,
             (true, true) => EntryKind::SymlinkDir,
             (false, true) => EntryKind::SymlinkFile,
             (false, false) => EntryKind::File,
         };
 
-        let size = if kind.is_dir() { 0 } else { meta.len() };
-        let modified = meta.modified().ok().map(DateTime::<Utc>::from);
-        let created = meta.created().ok().map(DateTime::<Utc>::from);
+        let is_cloud_reparse = is_reparse
+            && ((find_data.dwReserved0 & IO_REPARSE_TAG_CLOUD_MASK) == IO_REPARSE_TAG_CLOUD
+                || attributes.is_cloud_only());
+
+        let mut size = if kind.is_dir() {
+            0
+        } else {
+            ((find_data.nFileSizeHigh as u64) << 32) | (find_data.nFileSizeLow as u64)
+        };
+        let mut modified = filetime_to_utc(
+            find_data.ftLastWriteTime.dwLowDateTime,
+            find_data.ftLastWriteTime.dwHighDateTime,
+        );
+        let mut created = filetime_to_utc(
+            find_data.ftCreationTime.dwLowDateTime,
+            find_data.ftCreationTime.dwHighDateTime,
+        );
+
+        // Only resolve target metadata for non-cloud file symlinks (rare); regular files and
+        // directories already have full metadata in `WIN32_FIND_DATAW` with zero extra syscalls.
+        if is_reparse && !is_dir && !is_cloud_reparse && size == 0 {
+            if let Ok(meta) = std::fs::metadata(&entry_path) {
+                size = meta.len();
+                if let Ok(m) = meta.modified() {
+                    modified = Some(DateTime::<Utc>::from(m));
+                }
+                if let Ok(c) = meta.created() {
+                    created = Some(DateTime::<Utc>::from(c));
+                }
+            }
+        }
 
         let extension = if kind.is_dir() {
             String::new()
@@ -185,20 +398,50 @@ pub fn scan_directory(
             git_status: None,
             tag: None,
         });
-    }
+    })?;
 
     if cancel.load(AtomicOrdering::Relaxed) {
         return Err("Scan cancelled".to_string());
     }
 
-    sort_entries(
-        &mut entries,
-        SortColumn::Name,
-        SortDirection::Ascending,
-        true,
-    );
+    if let Some((col, dir, folders_first)) = options.sort {
+        sort_entries(&mut entries, col, dir, folders_first);
+    }
 
     Ok(entries)
+}
+
+/// Fast directory-only scan returning naturally-sorted child directory paths (used by folder tree).
+pub fn scan_subdirs_only(
+    path: &Path,
+    show_hidden: bool,
+    show_system: bool,
+    cancel: &AtomicBool,
+) -> Result<Vec<PathBuf>, String> {
+    let mut dirs: Vec<(String, PathBuf)> = Vec::with_capacity(32);
+
+    for_each_find_entry(path, cancel, |find_data, name_w| {
+        let raw_attrs = find_data.dwFileAttributes;
+        if (raw_attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+            return;
+        }
+        let attributes = FileAttributes::from_bits_truncate(raw_attrs);
+        let starts_with_dot = name_w.first().copied() == Some(b'.' as u16);
+        let is_hidden = attributes.contains(FileAttributes::HIDDEN) || starts_with_dot;
+        let is_system = attributes.contains(FileAttributes::SYSTEM);
+
+        if (!show_hidden && is_hidden) || (!show_system && is_system) {
+            return;
+        }
+
+        let os_name = OsString::from_wide(name_w);
+        let name = os_name.to_string_lossy().into_owned();
+        let entry_path = path.join(OsStr::new(&os_name));
+        dirs.push((name, entry_path));
+    })?;
+
+    dirs.sort_by(|a, b| natural_cmp(&a.0, &b.0));
+    Ok(dirs.into_iter().map(|(_, p)| p).collect())
 }
 
 #[cfg(test)]
@@ -284,6 +527,41 @@ mod tests {
         let cancel = AtomicBool::new(true);
         let res = scan_directory(&dir, true, &cancel);
         assert!(res.is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_separates_hidden_and_system_and_subdirs_only() {
+        let dir = make_temp_dir("hidden_sys");
+        let sub = dir.join("sub_folder");
+        fs::create_dir_all(&sub).unwrap();
+        let hidden_file = dir.join("hidden.txt");
+        let sys_file = dir.join("sys.txt");
+        fs::write(&hidden_file, b"h").unwrap();
+        fs::write(&sys_file, b"s").unwrap();
+        update_file_attributes(&hidden_file, FileAttributes::HIDDEN, FileAttributes::empty())
+            .expect("set hidden");
+        update_file_attributes(&sys_file, FileAttributes::SYSTEM, FileAttributes::empty())
+            .expect("set system");
+
+        let cancel = AtomicBool::new(false);
+        let hidden_only = scan_directory_with_options(
+            &dir,
+            ScanOptions {
+                show_hidden: true,
+                show_system: false,
+                sort: None,
+            },
+            &cancel,
+        )
+        .unwrap();
+        assert!(hidden_only.iter().any(|e| e.name == "hidden.txt"));
+        assert!(!hidden_only.iter().any(|e| e.name == "sys.txt"));
+
+        let subdirs = scan_subdirs_only(&dir, false, false, &cancel).unwrap();
+        assert_eq!(subdirs, vec![sub]);
+        assert_eq!(cmp_ignore_case("RS", "rs"), Ordering::Equal);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1,8 +1,10 @@
 use crate::model::{DiskNode, TreemapRect};
 use rayon::prelude::*;
+use std::collections::VecDeque;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Recursively aggregates disk usage into a hierarchical `DiskNode` tree.
 /// Symlinks and Windows NTFS junctions are never traversed to prevent cycles.
@@ -261,8 +263,67 @@ fn push_clamped_rect(
     });
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct TreemapCacheKey {
+    path: PathBuf,
+    size: u64,
+    file_count: usize,
+    child_count: usize,
+    width_px: i32,
+    height_px: i32,
+}
+
+const MAX_TREEMAP_CACHE: usize = 16;
+static TREEMAP_CACHE: OnceLock<Mutex<VecDeque<(TreemapCacheKey, Arc<Vec<TreemapRect>>)>>> =
+    OnceLock::new();
+
+/// Clears the global squarified treemap layout cache.
+pub fn invalidate_treemap_cache() {
+    if let Some(cache) = TREEMAP_CACHE.get() {
+        cache.lock().unwrap().clear();
+    }
+}
+
+/// Cache-friendly squarified treemap layout lookup returning an `Arc<Vec<TreemapRect>>` so
+/// per-frame UI rendering avoids re-sorting children and cloning `name`/`path` strings.
+pub fn compute_squarified_treemap_cached(
+    node: &DiskNode,
+    width: f32,
+    height: f32,
+) -> Arc<Vec<TreemapRect>> {
+    if width <= 0.0 || height <= 0.0 || node.children.is_empty() {
+        return Arc::new(Vec::new());
+    }
+    let key = TreemapCacheKey {
+        path: node.path.clone(),
+        size: node.size,
+        file_count: node.file_count,
+        child_count: node.children.len(),
+        width_px: width.round() as i32,
+        height_px: height.round() as i32,
+    };
+    let cache = TREEMAP_CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_TREEMAP_CACHE)));
+    {
+        let mut guard = cache.lock().unwrap();
+        if let Some(pos) = guard.iter().position(|(k, _)| k == &key) {
+            let entry = guard.remove(pos).unwrap();
+            let arc = Arc::clone(&entry.1);
+            guard.push_back(entry);
+            return arc;
+        }
+    }
+
+    let computed = Arc::new(compute_squarified_treemap(node, width, height));
+    let mut guard = cache.lock().unwrap();
+    if guard.len() >= MAX_TREEMAP_CACHE {
+        guard.pop_front();
+    }
+    guard.push_back((key, Arc::clone(&computed)));
+    computed
+}
+
 /// Computes a Bruls-Huizing-van Wijk squarified treemap layout for `node.children`
-/// inside `[0, width] x [0, height]`.
+/// inside `[0, width] x [0, height]`. Avoids re-sorting when children are already ordered.
 pub fn compute_squarified_treemap(node: &DiskNode, width: f32, height: f32) -> Vec<TreemapRect> {
     if width <= 0.0 || height <= 0.0 || node.children.is_empty() {
         return Vec::new();
@@ -272,7 +333,12 @@ pub fn compute_squarified_treemap(node: &DiskNode, width: f32, height: f32) -> V
     if non_empty.is_empty() {
         return Vec::new();
     }
-    non_empty.sort_unstable_by(|a, b| b.size.cmp(&a.size).then_with(|| a.name.cmp(&b.name)));
+    let already_sorted = non_empty.windows(2).all(|w| {
+        w[0].size > w[1].size || (w[0].size == w[1].size && w[0].name <= w[1].name)
+    });
+    if !already_sorted {
+        non_empty.sort_unstable_by(|a, b| b.size.cmp(&a.size).then_with(|| a.name.cmp(&b.name)));
+    }
 
     let total_size: u128 = non_empty.iter().map(|c| c.size as u128).sum();
     if total_size == 0 {
@@ -283,25 +349,18 @@ pub fn compute_squarified_treemap(node: &DiskNode, width: f32, height: f32) -> V
     let max_h = height as f64;
     let total_area = max_w * max_h;
 
-    let items: Vec<(&DiskNode, f64)> = non_empty
-        .into_iter()
-        .map(|child| {
-            let area = (child.size as f64 / total_size as f64) * total_area;
-            (child, area)
-        })
-        .collect();
-
     let mut bounds = RectF64 {
         x: 0.0,
         y: 0.0,
         w: max_w,
         h: max_h,
     };
-    let mut out = Vec::with_capacity(items.len());
-    let mut row: Vec<(&DiskNode, f64)> = Vec::new();
-    let mut row_areas: Vec<f64> = Vec::new();
+    let mut out = Vec::with_capacity(non_empty.len());
+    let mut row: Vec<(&DiskNode, f64)> = Vec::with_capacity(16);
+    let mut row_areas: Vec<f64> = Vec::with_capacity(16);
 
-    for (child, area) in items {
+    for child in non_empty {
+        let area = (child.size as f64 / total_size as f64) * total_area;
         if row.is_empty() {
             row.push((child, area));
             row_areas.push(area);
@@ -423,5 +482,9 @@ mod tests {
 
         let expected_area = (width * height) as f64;
         assert!((total_rect_area - expected_area).abs() < 5.0);
+
+        let cached_a = compute_squarified_treemap_cached(&node, width, height);
+        let cached_b = compute_squarified_treemap_cached(&node, width, height);
+        assert!(Arc::ptr_eq(&cached_a, &cached_b));
     }
 }

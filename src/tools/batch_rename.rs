@@ -4,7 +4,10 @@ use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static COUNTER_TEMPLATE_RE: OnceLock<Regex> = OnceLock::new();
 
 const RESERVED_WINDOWS_NAMES: [&str; 22] = [
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
@@ -140,7 +143,9 @@ fn apply_template(
     rendered = rendered.replace("{full}", current_name);
     rendered = rendered.replace("{date}", date_str);
 
-    if let Ok(counter_re) = Regex::new(r"\{counter(?::0?(\d+))?\}") {
+    if template.contains("{counter") {
+        let counter_re = COUNTER_TEMPLATE_RE
+            .get_or_init(|| Regex::new(r"\{counter(?::0?(\d+))?\}").expect("valid counter regex"));
         rendered = counter_re
             .replace_all(&rendered, |caps: &regex::Captures| {
                 let width = caps
@@ -230,19 +235,26 @@ fn normalize_capture_refs(replace: &str) -> String {
     out
 }
 
-/// Computes live before/after rename previews with collision and invalid-name checks.
-pub fn preview_batch_rename(
+/// Computes live before/after rename previews with in-memory intra-batch collision and
+/// invalid-name checks (zero filesystem `.exists()` syscalls — safe on every UI keystroke).
+pub fn preview_batch_rename_fast(
     entries: &[FileEntry],
     rules: &[BatchRenameRule],
 ) -> Vec<BatchRenamePreview> {
-    let mut compiled_regexes: Vec<Option<Result<Regex, String>>> = Vec::with_capacity(rules.len());
+    let mut compiled_regexes: Vec<Option<(Result<Regex, String>, String)>> =
+        Vec::with_capacity(rules.len());
     for rule in rules {
         if !rule.find.is_empty() && rule.use_regex {
-            compiled_regexes.push(Some(Regex::new(&rule.find).map_err(|e| e.to_string())));
+            compiled_regexes.push(Some((
+                Regex::new(&rule.find).map_err(|e| e.to_string()),
+                normalize_capture_refs(&rule.replace),
+            )));
         } else {
             compiled_regexes.push(None);
         }
     }
+
+    let today_str = Utc::now().format("%Y-%m-%d").to_string();
 
     let mut previews: Vec<BatchRenamePreview> = entries
         .iter()
@@ -253,28 +265,26 @@ pub fn preview_batch_rename(
             let is_dir = entry.is_dir();
             let date_str = entry
                 .modified
-                .unwrap_or_else(Utc::now)
-                .format("%Y-%m-%d")
-                .to_string();
+                .map(|dt| dt.format("%Y-%m-%d").to_string());
+            let date_ref = date_str.as_deref().unwrap_or(&today_str);
 
             for (rule_idx, rule) in rules.iter().enumerate() {
                 if !rule.template.trim().is_empty() {
                     let step = rule.counter_step.max(1);
                     let counter_val = rule.counter_start.saturating_add(idx.saturating_mul(step));
                     current_name =
-                        apply_template(&rule.template, &current_name, is_dir, &date_str, counter_val);
+                        apply_template(&rule.template, &current_name, is_dir, date_ref, counter_val);
                 }
 
                 if !rule.find.is_empty() {
                     if rule.use_regex {
                         match &compiled_regexes[rule_idx] {
-                            Some(Ok(re)) => {
-                                let normalized_replace = normalize_capture_refs(&rule.replace);
+                            Some((Ok(re), normalized_replace)) => {
                                 current_name = re
                                     .replace_all(&current_name, normalized_replace.as_str())
                                     .into_owned();
                             }
-                            Some(Err(_)) => {
+                            Some((Err(_), _)) => {
                                 regex_invalid = true;
                             }
                             None => {}
@@ -319,29 +329,48 @@ pub fn preview_batch_rename(
 
     // Intra-batch target path frequency (case-insensitive on Windows).
     let mut target_counts: HashMap<String, usize> = HashMap::with_capacity(previews.len());
-    let mut changed_origins: HashSet<String> = HashSet::with_capacity(previews.len());
-
     for p in &previews {
         *target_counts
             .entry(normalize_path_key(&p.new_path))
             .or_insert(0) += 1;
+    }
+
+    for p in &mut previews {
+        let target_key = normalize_path_key(&p.new_path);
+        p.has_collision = target_counts.get(&target_key).copied().unwrap_or(0) > 1;
+    }
+
+    previews
+}
+
+/// Checks external filesystem `.exists()` collisions for changed targets (run off UI thread).
+pub fn check_external_collisions(previews: &mut [BatchRenamePreview]) {
+    let mut changed_origins: HashSet<String> = HashSet::with_capacity(previews.len());
+    for p in previews.iter() {
         if p.changed {
             changed_origins.insert(normalize_path_key(&p.original_path));
         }
     }
 
-    for p in &mut previews {
+    for p in previews.iter_mut() {
+        if !p.changed || p.has_collision {
+            continue;
+        }
         let target_key = normalize_path_key(&p.new_path);
         let orig_key = normalize_path_key(&p.original_path);
-        let intra_collision = target_counts.get(&target_key).copied().unwrap_or(0) > 1;
-        let external_collision = p.changed
-            && target_key != orig_key
-            && p.new_path.exists()
-            && !changed_origins.contains(&target_key);
-
-        p.has_collision = intra_collision || external_collision;
+        if target_key != orig_key && !changed_origins.contains(&target_key) && p.new_path.exists() {
+            p.has_collision = true;
+        }
     }
+}
 
+/// Computes live before/after rename previews with both intra-batch and external disk collision checks.
+pub fn preview_batch_rename(
+    entries: &[FileEntry],
+    rules: &[BatchRenameRule],
+) -> Vec<BatchRenamePreview> {
+    let mut previews = preview_batch_rename_fast(entries, rules);
+    check_external_collisions(&mut previews);
     previews
 }
 

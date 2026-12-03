@@ -1,3 +1,4 @@
+use crate::model::{load_config, Language};
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
@@ -261,15 +262,31 @@ pub fn create_start_menu_shortcut(exe_path: &Path) -> Result<PathBuf, String> {
     Ok(lnk)
 }
 
-/// Registers "VeloFM ile Aç" in Windows Explorer context menus (`HKCU`).
+/// Returns the localized Windows Explorer context menu label for VeloFM.
+pub fn context_menu_label(lang: Language) -> &'static str {
+    match lang {
+        Language::En => "Open in VeloFM",
+        Language::Tr => "VeloFM ile Aç",
+    }
+}
+
+/// Registers the localized VeloFM entry in Windows Explorer context menus (`HKCU`).
+/// Safe to invoke from background worker threads.
 pub fn install_context_menu(exe_path: &Path) -> Result<(), String> {
+    install_context_menu_for_lang(exe_path, load_config().language)
+}
+
+/// Registers the Explorer context menu entry using an explicit UI `Language`.
+/// Safe to invoke from background worker threads.
+pub fn install_context_menu_for_lang(exe_path: &Path, lang: Language) -> Result<(), String> {
+    let label = context_menu_label(lang);
     let icon_val = format!("{},0", exe_path.display());
     for (base, placeholder) in [
         (CTX_DIR_SUBKEY, "%1"),
         (CTX_BG_SUBKEY, "%V"),
         (CTX_DRIVE_SUBKEY, "%1"),
     ] {
-        reg_write_sz(base, None, "VeloFM ile Aç")?;
+        reg_write_sz(base, None, label)?;
         reg_write_sz(base, Some("Icon"), &icon_val)?;
         let cmd_sub = format!(r"{base}\command");
         reg_write_sz(&cmd_sub, None, &format_shell_command(exe_path, placeholder))?;
@@ -287,9 +304,16 @@ pub fn uninstall_context_menu() -> Result<(), String> {
     Ok(())
 }
 
-/// Installs VeloFM binary, Start Menu shortcut, context menu, and sets VeloFM as
+/// Installs VeloFM binary, Start Menu shortcut, localized context menu, and sets VeloFM as
 /// the per-user (`HKCU`) default Windows File Manager (`Win+E`, folders, drives).
+/// Safe to invoke from background worker threads.
 pub fn install_default_file_manager() -> Result<DefaultHandlerStatus, String> {
+    install_default_file_manager_for_lang(load_config().language)
+}
+
+/// Installs VeloFM as default Windows File Manager with an explicit context-menu `Language`.
+/// Safe to invoke from background worker threads.
+pub fn install_default_file_manager_for_lang(lang: Language) -> Result<DefaultHandlerStatus, String> {
     let exe = install_binary()?;
     let _ = create_start_menu_shortcut(&exe);
 
@@ -305,8 +329,8 @@ pub fn install_default_file_manager() -> Result<DefaultHandlerStatus, String> {
     reg_write_sz(DIRECTORY_CMD_SUBKEY, None, &format_shell_command(&exe, "%1"))?;
     reg_write_sz(DIRECTORY_CMD_SUBKEY, Some("DelegateExecute"), "")?;
 
-    // 4. Right-click context menu ("VeloFM ile Aç")
-    install_context_menu(&exe)?;
+    // 4. Right-click context menu (localized)
+    install_context_menu_for_lang(&exe, lang)?;
 
     notify_shell_assoc_changed();
     Ok(query_status())
@@ -378,5 +402,11 @@ mod tests {
         assert!(exe.ends_with(Path::new("VeloFM").join("velofm.exe")));
         let lnk = start_menu_shortcut_path();
         assert!(lnk.ends_with("VeloFM.lnk"));
+    }
+
+    #[test]
+    fn context_menu_label_is_localized() {
+        assert_eq!(context_menu_label(Language::En), "Open in VeloFM");
+        assert_eq!(context_menu_label(Language::Tr), "VeloFM ile Aç");
     }
 }
