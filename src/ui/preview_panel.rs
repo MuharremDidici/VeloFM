@@ -1022,7 +1022,7 @@ fn render_dir_summary(
                 .spacing([16.0, 6.0])
                 .show(ui, |ui| {
                     ui.label(
-                        RichText::new(tr(lang, "status.items")).color(palette.text_secondary),
+                        RichText::new(tr(lang, "preview.items")).color(palette.text_secondary),
                     );
                     ui.label(
                         RichText::new(item_count.to_string())

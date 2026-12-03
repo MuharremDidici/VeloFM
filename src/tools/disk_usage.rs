@@ -274,8 +274,8 @@ struct TreemapCacheKey {
 }
 
 const MAX_TREEMAP_CACHE: usize = 16;
-static TREEMAP_CACHE: OnceLock<Mutex<VecDeque<(TreemapCacheKey, Arc<Vec<TreemapRect>>)>>> =
-    OnceLock::new();
+type TreemapCacheEntry = (TreemapCacheKey, Arc<Vec<TreemapRect>>);
+static TREEMAP_CACHE: OnceLock<Mutex<VecDeque<TreemapCacheEntry>>> = OnceLock::new();
 
 /// Clears the global squarified treemap layout cache.
 pub fn invalidate_treemap_cache() {

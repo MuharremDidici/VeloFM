@@ -2015,7 +2015,7 @@ fn render_archive_panel(
                     };
                     if !pinned.is_empty() || !known.is_empty() {
                         ui.separator();
-                        for (lbl, p) in pinned.into_iter().chain(known.into_iter()).take(10) {
+                        for (lbl, p) in pinned.into_iter().chain(known).take(10) {
                             if ui.button(format!("{lbl} ({})", p.display())).clicked() {
                                 tools.archive_extract_dest = p;
                                 ui.close_menu();

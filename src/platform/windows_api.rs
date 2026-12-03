@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{
-    GetLastError, GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND, POINT,
+    CloseHandle, GetLastError, GlobalFree, ERROR_ALREADY_EXISTS, HANDLE, HGLOBAL, HINSTANCE, HWND,
+    POINT,
 };
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Storage::FileSystem::{
@@ -33,7 +34,10 @@ use windows_sys::Win32::UI::Shell::{
     SHGetKnownFolderPath, ShellExecuteW, DROPFILES, HDROP, SEE_MASK_INVOKEIDLIST,
     SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SW_SHOWNORMAL};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, GetForegroundWindow, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    SW_SHOW, SW_SHOWNORMAL,
+};
 
 const DWMWA_USE_IMMUTABLE_DARK_MODE_V2: u32 = 20;
 const DWMWA_USE_IMMUTABLE_DARK_MODE_V1: u32 = 19;
@@ -52,6 +56,11 @@ const MEMORY_CACHE_TTL: Duration = Duration::from_millis(1200);
 #[link(name = "kernel32")]
 extern "system" {
     fn SetThreadErrorMode(dw_new_mode: u32, lp_old_mode: *mut u32) -> i32;
+    fn CreateMutexW(
+        lp_mutex_attributes: *const c_void,
+        b_initial_owner: i32,
+        lp_name: *const u16,
+    ) -> HANDLE;
 }
 
 struct ThreadErrorModeGuard {
@@ -83,7 +92,8 @@ impl Drop for ThreadErrorModeGuard {
     }
 }
 
-static DRIVES_CACHE: OnceLock<Mutex<Option<(Instant, Vec<DriveInfo>)>>> = OnceLock::new();
+type DrivesCacheState = Option<(Instant, Vec<DriveInfo>)>;
+static DRIVES_CACHE: OnceLock<Mutex<DrivesCacheState>> = OnceLock::new();
 
 struct MemoryCache {
     sys: sysinfo::System,
@@ -910,6 +920,71 @@ pub fn current_process_memory_mb() -> Option<f64> {
     mb
 }
 
+/// Process-lifetime guard holding the single-instance named mutex handle.
+pub struct SingleInstanceGuard {
+    handle: HANDLE,
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: `self.handle` was returned by `CreateMutexW` and is closed once on drop.
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+/// Acquires the per-user single-instance named mutex (`Local\VeloFM_SingleInstance`).
+/// If another instance already holds it, restores and focuses the existing `"VeloFM"` window
+/// and returns `None` so the caller can exit cleanly.
+pub fn try_acquire_single_instance_or_focus() -> Option<SingleInstanceGuard> {
+    try_acquire_named_instance_or_focus("Local\\VeloFM_SingleInstance", Some("VeloFM"))
+}
+
+fn try_acquire_named_instance_or_focus(
+    mutex_name: &str,
+    focus_window_title: Option<&str>,
+) -> Option<SingleInstanceGuard> {
+    let wide_name = to_wide_null(mutex_name);
+    // SAFETY: `wide_name` is null-terminated UTF-16; null security attributes use process defaults.
+    let handle = unsafe { CreateMutexW(null(), 0, wide_name.as_ptr()) };
+    if handle.is_null() {
+        // Never block startup if the OS refuses to create a named mutex.
+        return Some(SingleInstanceGuard { handle: null_mut() });
+    }
+    // SAFETY: Immediately inspects `GetLastError` after `CreateMutexW`.
+    let last_err = unsafe { GetLastError() };
+    if last_err == ERROR_ALREADY_EXISTS {
+        // SAFETY: Closes duplicate mutex handle before focusing the existing instance window.
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        if let Some(title) = focus_window_title {
+            focus_existing_window_by_title(title);
+        }
+        return None;
+    }
+    Some(SingleInstanceGuard { handle })
+}
+
+fn focus_existing_window_by_title(window_title: &str) {
+    let title = to_wide_null(window_title);
+    // SAFETY: `title` is null-terminated UTF-16; Win32 window calls tolerate null/stale HWNDs.
+    unsafe {
+        let hwnd = FindWindowW(null(), title.as_ptr());
+        if !hwnd.is_null() {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                ShowWindow(hwnd, SW_SHOW);
+            }
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -976,5 +1051,17 @@ mod tests {
         let out = run_powershell_command(&dir, "Write-Output 'velofm-ok'").expect("ps run");
         assert_eq!(out.trim(), "velofm-ok");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_instance_mutex_blocks_second_acquire_until_dropped() {
+        let name = format!("Local\\VeloFM_Test_SingleInstance_{}", std::process::id());
+        let first = try_acquire_named_instance_or_focus(&name, None);
+        assert!(first.is_some(), "first mutex acquisition should succeed");
+        let second = try_acquire_named_instance_or_focus(&name, None);
+        assert!(second.is_none(), "second acquisition while first is alive should fail");
+        drop(first);
+        let third = try_acquire_named_instance_or_focus(&name, None);
+        assert!(third.is_some(), "acquisition after drop should succeed");
     }
 }

@@ -316,8 +316,8 @@ pub struct PowerToolState {
 pub enum ActiveModal {
     QuickLook(PathBuf),
     Properties {
-        entry: FileEntry,
-        hashes: Option<FileHashes>,
+        entry: Box<FileEntry>,
+        hashes: Option<Box<FileHashes>>,
         computing_hashes: bool,
         dir_stats: Option<(u64, usize, usize)>,
         computing_dir_size: bool,

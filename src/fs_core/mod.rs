@@ -527,17 +527,28 @@ fn dispatch_scan_dir(
     });
 }
 
-fn dispatch_extract_archive(
+struct ExtractArchiveDispatch {
     job_id: u64,
     archive_path: PathBuf,
     dest_dir: PathBuf,
     selected: Option<Vec<String>>,
     conflict_policy: ConflictPolicy,
+}
+
+fn dispatch_extract_archive(
+    req: ExtractArchiveDispatch,
     job_cancels: &Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
     watcher: &Arc<Mutex<Option<watcher::DirectoryWatcher>>>,
     ev_tx: &Sender<WorkerEvent>,
     ctx: &egui::Context,
 ) {
+    let ExtractArchiveDispatch {
+        job_id,
+        archive_path,
+        dest_dir,
+        selected,
+        conflict_policy,
+    } = req;
     let cancel = register_job(job_cancels, job_id);
     let cancels_ref = Arc::clone(job_cancels);
     let watcher_ref = Arc::clone(watcher);
@@ -1291,11 +1302,13 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                         selected,
                     } => {
                         dispatch_extract_archive(
-                            job_id,
-                            archive_path,
-                            dest_dir,
-                            selected,
-                            ConflictPolicy::Ask,
+                            ExtractArchiveDispatch {
+                                job_id,
+                                archive_path,
+                                dest_dir,
+                                selected,
+                                conflict_policy: ConflictPolicy::Ask,
+                            },
                             &job_cancels,
                             &watcher,
                             &ev_tx,
@@ -1310,11 +1323,13 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                         conflict_policy,
                     } => {
                         dispatch_extract_archive(
-                            job_id,
-                            archive_path,
-                            dest_dir,
-                            selected,
-                            conflict_policy,
+                            ExtractArchiveDispatch {
+                                job_id,
+                                archive_path,
+                                dest_dir,
+                                selected,
+                                conflict_policy,
+                            },
                             &job_cancels,
                             &watcher,
                             &ev_tx,

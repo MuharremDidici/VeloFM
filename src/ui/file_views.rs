@@ -2,7 +2,9 @@ use crate::model::{
     format_bytes, tr, tr_fmt, ActiveTool, ClickMode, DateFormat, DragDropPolicy, FileAttributes,
     FileEntry, Language, SortColumn, SortDirection, TagColor, ViewMode,
 };
-use crate::ui::icons::{paint_entry_icon, paint_folder_icon, paint_git_pill, paint_tag_dot};
+use crate::ui::icons::{
+    paint_cut_badge, paint_entry_icon_ex, paint_folder_icon, paint_git_pill, paint_tag_dot,
+};
 use crate::ui::{
     shared_state, DragPathsPayload, InlineRenameState, TabState, UiAction, UiContextSnapshot,
 };
@@ -505,18 +507,7 @@ fn paint_cut_overlay(painter: &egui::Painter, rect: Rect, p: &crate::ui::theme::
         CornerRadius::same(4),
         Color32::from_rgba_unmultiplied(p.bg_primary.r(), p.bg_primary.g(), p.bg_primary.b(), 128),
     );
-    let badge_r = Rect::from_min_size(
-        Pos2::new(rect.right() - 12.0, rect.bottom() - 12.0),
-        Vec2::splat(12.0),
-    );
-    painter.rect_filled(badge_r, CornerRadius::same(3), p.bg_elevated);
-    painter.text(
-        badge_r.center(),
-        Align2::CENTER_CENTER,
-        "✂",
-        FontId::proportional(9.5),
-        p.text_secondary,
-    );
+    paint_cut_badge(painter, rect, p);
 }
 
 fn render_details_table(
@@ -737,10 +728,14 @@ fn render_details_table(
                     let icon_sz = (row_h - 8.0).clamp(14.0, 22.0);
                     let (icon_rect, _) =
                         ui.allocate_exact_size(Vec2::splat(icon_sz), Sense::hover());
-                    paint_entry_icon(ui.painter(), icon_rect, entry, p);
-                    if is_cut {
-                        paint_cut_overlay(ui.painter(), icon_rect, p);
-                    }
+                    paint_entry_icon_ex(
+                        ui.painter(),
+                        icon_rect,
+                        entry,
+                        p,
+                        is_cut,
+                        snap.config.show_folder_icons_color,
+                    );
 
                     if is_renaming {
                         if let Some(ref mut ren) = inline_rename {
@@ -1152,20 +1147,28 @@ fn render_grid_view(
                                     thumb_box.center(),
                                     Vec2::splat(thumb_box.height().min(44.0)),
                                 );
-                                paint_entry_icon(ui.painter(), icon_rect, entry, p);
-                                if is_cut {
-                                    paint_cut_overlay(ui.painter(), icon_rect, p);
-                                }
+                                paint_entry_icon_ex(
+                                    ui.painter(),
+                                    icon_rect,
+                                    entry,
+                                    p,
+                                    is_cut,
+                                    snap.config.show_folder_icons_color,
+                                );
                             }
                         } else {
                             let icon_rect = Rect::from_center_size(
                                 thumb_box.center(),
                                 Vec2::splat(thumb_box.height().min(44.0)),
                             );
-                            paint_entry_icon(ui.painter(), icon_rect, entry, p);
-                            if is_cut {
-                                paint_cut_overlay(ui.painter(), icon_rect, p);
-                            }
+                            paint_entry_icon_ex(
+                                ui.painter(),
+                                icon_rect,
+                                entry,
+                                p,
+                                is_cut,
+                                snap.config.show_folder_icons_color,
+                            );
                         }
 
                         // Git badge & tag dot overlays
@@ -1459,10 +1462,14 @@ fn render_compact_list(
                             Pos2::new(rect.left() + 4.0, rect.center().y - icon_sz * 0.5),
                             Vec2::splat(icon_sz),
                         );
-                        paint_entry_icon(ui.painter(), icon_rect, entry, p);
-                        if is_cut {
-                            paint_cut_overlay(ui.painter(), icon_rect, p);
-                        }
+                        paint_entry_icon_ex(
+                            ui.painter(),
+                            icon_rect,
+                            entry,
+                            p,
+                            is_cut,
+                            snap.config.show_folder_icons_color,
+                        );
 
                         if is_renaming {
                             if let Some(ref mut ren) = inline_rename {

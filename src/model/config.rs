@@ -1293,10 +1293,12 @@ window_height = 900.0
 
     #[test]
     fn reset_section_preserves_user_data_and_other_sections() {
-        let mut cfg = AppConfig::default();
-        cfg.theme = ThemeKind::Nord;
-        cfg.font_scale = 1.25;
-        cfg.show_hidden = true;
+        let mut cfg = AppConfig {
+            theme: ThemeKind::Nord,
+            font_scale: 1.25,
+            show_hidden: true,
+            ..Default::default()
+        };
         cfg.pinned.push(PinnedItem {
             label: "Docs".into(),
             path: PathBuf::from("C:\\Docs"),

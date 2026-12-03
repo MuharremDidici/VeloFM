@@ -204,6 +204,7 @@ fn en(key: &'static str) -> &'static str {
         "preview.binary" => "Binary Hex Preview",
         "preview.archive" => "Archive Contents",
         "preview.dir" => "Directory Summary",
+        "preview.items" => "Items",
         "preview.lines" => "lines",
 
         // Command Palette
@@ -754,6 +755,7 @@ fn tr_str(key: &'static str) -> &'static str {
         "preview.binary" => "İkili Hex Önizleme",
         "preview.archive" => "Arşiv İçeriği",
         "preview.dir" => "Klasör Özeti",
+        "preview.items" => "Öğeler",
         "preview.lines" => "satır",
 
         // Command Palette
@@ -1134,6 +1136,7 @@ mod tests {
     fn turkish_and_english_return_non_empty() {
         let keys = [
             "app.title",
+            "preview.items",
             "action.new_folder",
             "action.paste_into_folder",
             "tab.duplicate",

@@ -1,7 +1,7 @@
 use crate::model::{format_bytes, tr, ActiveTool, DriveInfo, TransferState};
 use crate::ui::icons::{
-    paint_copy_icon, paint_cut_icon, paint_diff_icon, paint_pin_icon, paint_terminal_icon,
-    paint_transfer_icon,
+    paint_copy_icon, paint_cut_icon, paint_diff_icon, paint_nav_icon, paint_pin_icon,
+    paint_terminal_icon, paint_transfer_icon, NavIconKind,
 };
 use crate::ui::theme::ThemePalette;
 use crate::ui::{shared_state, PaneState, UiAction, UiContextSnapshot};
@@ -142,10 +142,16 @@ pub fn render_status_bar(
             } else {
                 "F5".to_string()
             };
-            if ui
-                .small_button(copy_lbl)
-                .on_hover_text(format!("{} (F5)", tr(lang, "action.copy_to_other")))
-                .clicked()
+            if status_pill_button(
+                ui,
+                Some(&copy_lbl),
+                false,
+                p.text_secondary,
+                p,
+                paint_copy_icon,
+            )
+            .on_hover_text(format!("{} (F5)", tr(lang, "action.copy_to_other")))
+            .clicked()
             {
                 actions.push(UiAction::CopyToOtherPane);
             }
@@ -154,10 +160,16 @@ pub fn render_status_bar(
             } else {
                 "Shift+F6".to_string()
             };
-            if ui
-                .small_button(move_lbl)
-                .on_hover_text(format!("{} (Shift+F6)", tr(lang, "action.move_to_other")))
-                .clicked()
+            if status_pill_button(
+                ui,
+                Some(&move_lbl),
+                false,
+                p.text_secondary,
+                p,
+                |painter, rect, col| paint_nav_icon(painter, rect, NavIconKind::Forward, col),
+            )
+            .on_hover_text(format!("{} (Shift+F6)", tr(lang, "action.move_to_other")))
+            .clicked()
             {
                 actions.push(UiAction::MoveToOtherPane);
             }

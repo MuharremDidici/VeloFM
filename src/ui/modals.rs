@@ -199,7 +199,7 @@ pub fn render_modals(
             render_properties_modal(
                 ctx,
                 entry,
-                hashes.as_ref(),
+                hashes.as_deref(),
                 *computing_hashes,
                 *dir_stats,
                 *computing_dir_size,
@@ -1842,7 +1842,9 @@ fn render_settings_modal(
         .min_size(Vec2::new(620.0, 420.0))
         .frame(modal_frame(ctx, palette))
         .show(ctx, |ui| {
-            let content_height = (ui.available_height() - 44.0).max(260.0);
+            let content_height = (win_size.y - 104.0)
+                .min((ui.available_height() - 44.0).max(260.0))
+                .max(260.0);
             ui.horizontal(|ui| {
                 // Left Category Rail (~195px)
                 egui::Frame::new()
@@ -1851,128 +1853,161 @@ fn render_settings_modal(
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
-                        ui.set_width(175.0);
-                        ui.set_min_height(content_height);
+                        let inner_rail_h = (content_height - 20.0).max(220.0);
+                        ui.vertical(|ui| {
+                            ui.set_width(176.0);
+                            ui.set_min_height(inner_rail_h);
+                            ui.spacing_mut().item_spacing.y = 3.0;
 
-                        ui.horizontal(|ui| {
-                            let search_w = if search_query.is_empty() { 170.0 } else { 142.0 };
-                            ui.add(
-                                egui::TextEdit::singleline(&mut search_query)
-                                    .desired_width(search_w)
-                                    .hint_text(tr(lang, "settings.search_placeholder")),
-                            );
-                            if !search_query.is_empty() && ui.small_button("×").clicked() {
-                                search_query.clear();
-                            }
+                            ScrollArea::vertical()
+                                .id_salt("velofm_settings_rail_scroll")
+                                .max_height(inner_rail_h)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.set_width(176.0);
+                                    ui.horizontal(|ui| {
+                                        let search_w =
+                                            if search_query.is_empty() { 172.0 } else { 144.0 };
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut search_query)
+                                                .desired_width(search_w)
+                                                .hint_text(tr(lang, "settings.search_placeholder")),
+                                        );
+                                        if !search_query.is_empty() && ui.small_button("×").clicked()
+                                        {
+                                            search_query.clear();
+                                        }
+                                    });
+                                    ui.add_space(6.0);
+
+                                    for sec in SettingsSection::ALL {
+                                        let is_active = active_section == sec
+                                            && search_query.trim().is_empty();
+                                        let matches_search = search_query.trim().is_empty()
+                                            || section_matches_query(lang, sec, &search_query);
+                                        let label = tr(lang, sec.i18n_key());
+
+                                        let row_bg = if is_active {
+                                            palette.bg_selected
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        };
+                                        let text_col = if !matches_search {
+                                            palette.text_muted
+                                        } else if is_active {
+                                            palette.text_primary
+                                        } else {
+                                            palette.text_secondary
+                                        };
+
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            Vec2::new(172.0, 26.0),
+                                            egui::Sense::click(),
+                                        );
+                                        if resp.hovered() && !is_active {
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                CornerRadius::same(5),
+                                                palette.bg_hover,
+                                            );
+                                        } else if is_active {
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                CornerRadius::same(5),
+                                                row_bg,
+                                            );
+                                            let bar = egui::Rect::from_min_size(
+                                                rect.min + egui::vec2(2.0, 4.0),
+                                                Vec2::new(3.0, rect.height() - 8.0),
+                                            );
+                                            ui.painter().rect_filled(
+                                                bar,
+                                                CornerRadius::same(2),
+                                                palette.accent,
+                                            );
+                                        }
+                                        ui.painter().text(
+                                            rect.left_center() + egui::vec2(12.0, 0.0),
+                                            egui::Align2::LEFT_CENTER,
+                                            label,
+                                            egui::TextStyle::Body.resolve(ui.style()),
+                                            text_col,
+                                        );
+                                        if resp.clicked() {
+                                            active_section = sec;
+                                            search_query.clear();
+                                            if sec == SettingsSection::System
+                                                && sys_status.is_none()
+                                                && !sys_loading
+                                            {
+                                                sys_loading = true;
+                                                actions
+                                                    .push(UiAction::QuerySystemIntegrationStatus);
+                                            }
+                                        }
+                                    }
+
+                                    ui.add_space(6.0);
+                                    ui.separator();
+                                    ui.add_space(4.0);
+
+                                    if is_resettable_section(active_section)
+                                        && ui
+                                            .add_sized(
+                                                [172.0, 26.0],
+                                                egui::Button::new(tr(
+                                                    lang,
+                                                    "settings.reset_section",
+                                                )),
+                                            )
+                                            .clicked()
+                                    {
+                                        actions.push(UiAction::ResetConfigSection(active_section));
+                                    }
+                                    if ui
+                                        .add_sized(
+                                            [172.0, 26.0],
+                                            egui::Button::new(tr(lang, "settings.export")),
+                                        )
+                                        .clicked()
+                                    {
+                                        actions.push(UiAction::ExportConfig(None));
+                                    }
+                                    if ui
+                                        .add_sized(
+                                            [172.0, 26.0],
+                                            egui::Button::new(tr(lang, "settings.import")),
+                                        )
+                                        .clicked()
+                                    {
+                                        actions.push(UiAction::ImportConfig(None));
+                                    }
+                                    ui.add_space(2.0);
+                                    if ui
+                                        .add_sized(
+                                            [172.0, 26.0],
+                                            egui::Button::new(
+                                                RichText::new(tr(lang, "settings.reset_all"))
+                                                    .color(palette.error),
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        actions.push(UiAction::OpenModal(
+                                            ActiveModal::ConfirmResetSettings,
+                                        ));
+                                    }
+                                });
                         });
-                        ui.add_space(8.0);
-
-                        for sec in SettingsSection::ALL {
-                            let is_active = active_section == sec && search_query.trim().is_empty();
-                            let matches_search = search_query.trim().is_empty()
-                                || section_matches_query(lang, sec, &search_query);
-                            let label = tr(lang, sec.i18n_key());
-
-                            let row_bg = if is_active {
-                                palette.bg_selected
-                            } else {
-                                Color32::TRANSPARENT
-                            };
-                            let text_col = if !matches_search {
-                                palette.text_muted
-                            } else if is_active {
-                                palette.text_primary
-                            } else {
-                                palette.text_secondary
-                            };
-
-                            let (rect, resp) = ui.allocate_exact_size(
-                                Vec2::new(172.0, 28.0),
-                                egui::Sense::click(),
-                            );
-                            if resp.hovered() && !is_active {
-                                ui.painter()
-                                    .rect_filled(rect, CornerRadius::same(5), palette.bg_hover);
-                            } else if is_active {
-                                ui.painter()
-                                    .rect_filled(rect, CornerRadius::same(5), row_bg);
-                                let bar = egui::Rect::from_min_size(
-                                    rect.min + egui::vec2(2.0, 4.0),
-                                    Vec2::new(3.0, rect.height() - 8.0),
-                                );
-                                ui.painter()
-                                    .rect_filled(bar, CornerRadius::same(2), palette.accent);
-                            }
-                            ui.painter().text(
-                                rect.left_center() + egui::vec2(12.0, 0.0),
-                                egui::Align2::LEFT_CENTER,
-                                label,
-                                egui::TextStyle::Body.resolve(ui.style()),
-                                text_col,
-                            );
-                            if resp.clicked() {
-                                active_section = sec;
-                                search_query.clear();
-                                if sec == SettingsSection::System && sys_status.is_none() && !sys_loading
-                                {
-                                    sys_loading = true;
-                                    actions.push(UiAction::QuerySystemIntegrationStatus);
-                                }
-                            }
-                        }
-
-                        ui.add_space(10.0);
-                        ui.separator();
-                        ui.add_space(6.0);
-
-                        if is_resettable_section(active_section)
-                            && ui
-                                .add_sized(
-                                    [172.0, 26.0],
-                                    egui::Button::new(tr(lang, "settings.reset_section")),
-                                )
-                                .clicked()
-                        {
-                            actions.push(UiAction::ResetConfigSection(active_section));
-                        }
-                        if ui
-                            .add_sized(
-                                [172.0, 26.0],
-                                egui::Button::new(tr(lang, "settings.export")),
-                            )
-                            .clicked()
-                        {
-                            actions.push(UiAction::ExportConfig(None));
-                        }
-                        if ui
-                            .add_sized(
-                                [172.0, 26.0],
-                                egui::Button::new(tr(lang, "settings.import")),
-                            )
-                            .clicked()
-                        {
-                            actions.push(UiAction::ImportConfig(None));
-                        }
-                        ui.add_space(2.0);
-                        if ui
-                            .add_sized(
-                                [172.0, 26.0],
-                                egui::Button::new(
-                                    RichText::new(tr(lang, "settings.reset_all"))
-                                        .color(palette.error),
-                                ),
-                            )
-                            .clicked()
-                        {
-                            actions.push(UiAction::OpenModal(ActiveModal::ConfirmResetSettings));
-                        }
                     });
 
                 ui.add_space(8.0);
 
                 // Right Scrollable Content Area
                 ui.vertical(|ui| {
-                    ui.set_min_width((ui.available_width()).max(320.0));
+                    let right_w = ui.available_width().max(320.0);
+                    ui.set_width(right_w);
+                    ui.set_min_height(content_height);
                     ScrollArea::vertical()
                         .id_salt("velofm_settings_content_scroll")
                         .max_height(content_height)

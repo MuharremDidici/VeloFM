@@ -143,6 +143,16 @@ fn main() -> eframe::Result<()> {
     velofm::tools::preview::warm_syntax_assets();
 
     let cfg = load_config();
+    // Skip single-instance enforcement when `--screenshot` is passed so automated QA runs never block.
+    let _single_instance_guard = if cfg.single_instance && cli.screenshot.is_none() {
+        match velofm::platform::windows_api::try_acquire_single_instance_or_focus() {
+            Some(guard) => Some(guard),
+            None => return Ok(()),
+        }
+    } else {
+        None
+    };
+
     let icon = Arc::new(generate_app_icon());
     let (init_w, init_h) = if cfg.remember_window_size {
         (cfg.window_width, cfg.window_height)

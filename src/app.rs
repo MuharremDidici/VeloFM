@@ -1064,7 +1064,7 @@ impl VeloApp {
                 }) = &mut self.modal
                 {
                     if entry.path == hashes.path {
-                        *slot = Some(hashes);
+                        *slot = Some(Box::new(hashes));
                         *computing_hashes = false;
                     }
                 }
@@ -1992,7 +1992,7 @@ impl VeloApp {
                         };
                         let rename_input = entry.name.clone();
                         self.modal = Some(ActiveModal::Properties {
-                            entry,
+                            entry: Box::new(entry),
                             hashes: None,
                             computing_hashes: false,
                             dir_stats: None,
@@ -3510,10 +3510,12 @@ impl VeloApp {
             }
 
             // Dual-pane focus switch without egui focus traversal stealing Tab
-            if !m.ctrl && can_file_pane_nav && (i.consume_key(m, Key::Tab) || (i.key_pressed(Key::F6) && !m.shift)) {
-                if self.config.dual_pane {
-                    actions.push(UiAction::FocusPane(1 - pane_id));
-                }
+            if !m.ctrl
+                && can_file_pane_nav
+                && (i.consume_key(m, Key::Tab) || (i.key_pressed(Key::F6) && !m.shift))
+                && self.config.dual_pane
+            {
+                actions.push(UiAction::FocusPane(1 - pane_id));
             }
 
             // Navigation
@@ -3877,11 +3879,9 @@ impl VeloApp {
                                 }
                                 close_menu = true;
                             }
-                            if paths.len() == 1 {
-                                if ui.button(tr(lang, "action.rename")).clicked() {
-                                    actions.push(UiAction::RequestRename(paths[0].clone()));
-                                    close_menu = true;
-                                }
+                            if paths.len() == 1 && ui.button(tr(lang, "action.rename")).clicked() {
+                                actions.push(UiAction::RequestRename(paths[0].clone()));
+                                close_menu = true;
                             }
                             ui.separator();
                             if ui.button(tr(lang, "action.copy")).clicked() {
@@ -4017,7 +4017,7 @@ impl VeloApp {
         if !toasts_local.is_empty() {
             let shared = shared_state(ctx);
             let mut g = shared.lock().unwrap();
-            toasts_local.extend(g.toasts.drain(..));
+            toasts_local.append(&mut g.toasts);
             g.toasts = toasts_local;
         }
         if let Some(rem) = min_rem {

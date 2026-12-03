@@ -981,9 +981,7 @@ pub fn render_toolbar(
                             } else if resp.hovered() {
                                 ui.painter().rect_filled(rect, CornerRadius::same(4), p.bg_hover);
                             }
-                            let icon_col = if selected {
-                                p.text_primary
-                            } else if resp.hovered() {
+                            let icon_col = if selected || resp.hovered() {
                                 p.text_primary
                             } else {
                                 p.text_secondary

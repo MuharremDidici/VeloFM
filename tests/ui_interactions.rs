@@ -616,3 +616,80 @@ fn details_view_marquee_drag_selects_items() {
         "Details view rubber-band marquee should select intersected rows"
     );
 }
+
+#[test]
+fn settings_studio_left_rail_stacks_vertically_without_overflow() {
+    let palette = ThemePalette::from_theme(ThemeKind::ObsidianDark);
+    let ctx = egui::Context::default();
+    let cfg = AppConfig::default();
+    let tags = HashMap::new();
+    let snap = make_snap(&palette, &cfg, &tags);
+    let mut settings_modal = Some(ActiveModal::Settings);
+
+    for step in 1..=3 {
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0))),
+                time: Some(step as f64 * 0.1),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = render_modals(ctx, &mut settings_modal, &cfg, &snap);
+            },
+        );
+    }
+
+    let modal_rect = ctx
+        .memory(|m| m.area_rect(egui::Id::new("velofm_modal_settings")))
+        .expect("settings modal should have a computed area rect");
+    assert!(
+        modal_rect.width() <= 850.0,
+        "Settings modal width {} should stay bounded around ~800px (not stretch horizontally)",
+        modal_rect.width()
+    );
+    assert!(
+        modal_rect.height() <= 680.0,
+        "Settings modal outer height {} should stay bounded cleanly inside the viewport",
+        modal_rect.height()
+    );
+
+    // Probe vertically down inside the left rail (x ~ left + 90) to verify category buttons stack vertically.
+    let mut t = 0.4;
+    for y_off in (100..=260).step_by(20) {
+        let click_pos = Pos2::new(modal_rect.left() + 90.0, modal_rect.top() + y_off as f32);
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0))),
+                    time: Some(t),
+                    events: vec![
+                        Event::PointerMoved(click_pos),
+                        Event::PointerButton {
+                            pos: click_pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = render_modals(ctx, &mut settings_modal, &cfg, &snap);
+                },
+            );
+            t += 0.05;
+        }
+        if velofm::ui::shared_state(&ctx).lock().unwrap().settings_section
+            != velofm::model::SettingsSection::General
+        {
+            break;
+        }
+    }
+
+    let active_sec = velofm::ui::shared_state(&ctx).lock().unwrap().settings_section;
+    assert_ne!(
+        active_sec,
+        velofm::model::SettingsSection::General,
+        "Clicking vertically down the left rail should switch away from General"
+    );
+}

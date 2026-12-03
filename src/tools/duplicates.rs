@@ -195,7 +195,9 @@ pub fn find_duplicates_with_meta(
     let multi_root = unique_roots.len() > 1;
 
     // Stage 1: Collect files >= min_size, capture `modified`, and group by exact byte length.
-    let mut by_size: HashMap<u64, Vec<(PathBuf, Option<DateTime<Utc>>)>> = HashMap::new();
+    type SizeCandidate = (PathBuf, Option<DateTime<Utc>>);
+    type FullHashResult = (u64, String, PathBuf, Option<DateTime<Utc>>);
+    let mut by_size: HashMap<u64, Vec<SizeCandidate>> = HashMap::new();
     let mut seen_paths: HashSet<PathBuf> = HashSet::new();
     let mut scanned_files = 0usize;
 
@@ -292,8 +294,7 @@ pub fn find_duplicates_with_meta(
     }
 
     let mut by_full: HashMap<(u64, String), Vec<DuplicateFileInfo>> = HashMap::new();
-    let mut by_partial: HashMap<(u64, [u8; 32]), Vec<(PathBuf, Option<DateTime<Utc>>)>> =
-        HashMap::new();
+    let mut by_partial: HashMap<(u64, [u8; 32]), Vec<SizeCandidate>> = HashMap::new();
 
     for item in stage2_results.into_iter().flatten() {
         match item {
@@ -334,8 +335,7 @@ pub fn find_duplicates_with_meta(
         let stage3_done = AtomicUsize::new(0);
         on_progress(3, 0, stage3_total);
 
-        let full_results: Vec<Option<(u64, String, PathBuf, Option<DateTime<Utc>>)>> =
-            stage3_candidates
+        let full_results: Vec<Option<FullHashResult>> = stage3_candidates
                 .into_par_iter()
                 .map(|(size, path, modified)| {
                     if cancel.load(Ordering::Relaxed) {
