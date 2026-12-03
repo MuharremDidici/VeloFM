@@ -9,10 +9,14 @@ use egui::{
 };
 use std::path::{Path, PathBuf};
 
-fn l10n(lang: Language, en: &'static str, tr_text: &'static str) -> &'static str {
-    match lang {
-        Language::En => en,
-        Language::Tr => tr_text,
+fn contrast_fg(bg: Color32) -> Color32 {
+    let lum = 0.2126 * (bg.r() as f32 / 255.0)
+        + 0.7152 * (bg.g() as f32 / 255.0)
+        + 0.0722 * (bg.b() as f32 / 255.0);
+    if lum > 0.45 {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
     }
 }
 
@@ -39,6 +43,19 @@ impl Default for ImageViewState {
     }
 }
 
+#[derive(Clone, Copy)]
+struct MarkdownModeState {
+    rendered: bool,
+    last_config_rendered: bool,
+}
+
+fn clear_preview_tex_cache(ctx: &egui::Context) {
+    let tex_cache_id = Id::new("velofm_preview_tex_cache");
+    ctx.data_mut(|d| {
+        d.remove::<CachedPreviewTexture>(tex_cache_id);
+    });
+}
+
 /// Renders the dockable right-hand preview pane.
 pub fn render_preview_panel(
     ui: &mut egui::Ui,
@@ -48,6 +65,10 @@ pub fn render_preview_panel(
     let mut actions = Vec::new();
     let palette = snap.palette;
     let lang = snap.lang;
+
+    if preview.is_none_or(|d| !matches!(d.content, PreviewContent::Image { .. })) {
+        clear_preview_tex_cache(ui.ctx());
+    }
 
     ui.vertical(|ui| {
         // Panel Title Bar
@@ -100,6 +121,10 @@ pub fn render_quick_look_modal(
     let mut actions = Vec::new();
     let palette = snap.palette;
     let lang = snap.lang;
+
+    if preview.is_none_or(|d| !matches!(d.content, PreviewContent::Image { .. })) {
+        clear_preview_tex_cache(ctx);
+    }
 
     // Close on Escape or Space; navigate on Left/Right (when no text widget has focus)
     let wants_kb = ctx.wants_keyboard_input();
@@ -193,6 +218,7 @@ fn render_preview_body(
 ) {
     let palette = snap.palette;
     let lang = snap.lang;
+    let is_dir = matches!(data.content, PreviewContent::DirectorySummary { .. });
 
     let file_name = data
         .path
@@ -214,15 +240,19 @@ fn render_preview_body(
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::same(8))
         .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(&file_name)
-                        .strong()
-                        .size(snap.density.font_size() + 1.0)
-                        .color(palette.text_primary),
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&file_name)
+                            .strong()
+                            .size(snap.density.font_size() + 1.0)
+                            .color(palette.text_primary),
+                    )
+                    .truncate(),
                 );
-                if !ext.is_empty() {
-                    badge_pill(ui, &ext.to_ascii_uppercase(), palette.accent, palette.bg_primary);
+                if !ext.is_empty() && !is_dir {
+                    let upper = ext.to_ascii_uppercase();
+                    badge_pill(ui, &upper, palette.accent, contrast_fg(palette.accent));
                 }
                 if data.file_size > 0 {
                     ui.label(
@@ -234,46 +264,69 @@ fn render_preview_body(
             });
 
             let path_str = data.path.display().to_string();
-            ui.label(
-                RichText::new(&path_str)
-                    .small()
-                    .monospace()
-                    .color(palette.text_muted),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&path_str)
+                        .small()
+                        .monospace()
+                        .color(palette.text_muted),
+                )
+                .truncate(),
             )
             .on_hover_text(&path_str);
 
             ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
+            // Tidy single-row header action buttons with descriptive tooltips
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
                 if is_quick_look {
                     if ui
-                        .small_button(l10n(lang, "◀ Prev", "◀ Önceki"))
+                        .small_button("◀")
+                        .on_hover_text(tr(lang, "nav.back"))
                         .clicked()
                     {
                         actions.push(UiAction::QuickLookPrev);
                     }
                     if ui
-                        .small_button(l10n(lang, "Next ▶", "Sonraki ▶"))
+                        .small_button("▶")
+                        .on_hover_text(tr(lang, "nav.forward"))
                         .clicked()
                     {
                         actions.push(UiAction::QuickLookNext);
                     }
                 }
-                if ui.small_button(tr(lang, "action.open")).clicked() {
+                if ui
+                    .small_button(tr(lang, "action.open"))
+                    .on_hover_text(format!("{} (Enter)", tr(lang, "action.open")))
+                    .clicked()
+                {
                     actions.push(UiAction::OpenEntry {
                         pane_id: snap.active_pane,
                         path: data.path.clone(),
                     });
                 }
-                if ui.small_button(tr(lang, "action.copy_path")).clicked() {
+                if ui
+                    .small_button(tr(lang, "action.copy_path"))
+                    .on_hover_text(format!("{} (Ctrl+Shift+C)", tr(lang, "action.copy_path")))
+                    .clicked()
+                {
                     ui.ctx().copy_text(path_str);
                     actions.push(UiAction::CopyPathText(vec![data.path.clone()]));
                 }
-                if ui.small_button(tr(lang, "props.compute_hashes")).clicked() {
+                if !is_dir
+                    && ui
+                        .small_button("#")
+                        .on_hover_text(tr(lang, "props.compute_hashes"))
+                        .clicked()
+                {
                     actions.push(UiAction::ShowProperties(data.path.clone()));
                     actions.push(UiAction::ComputeHashes(data.path.clone()));
                 }
                 if !is_quick_look
-                    && ui.small_button(tr(lang, "action.properties")).clicked()
+                    && ui
+                        .small_button(tr(lang, "action.properties"))
+                        .on_hover_text(format!("{} (Alt+Enter)", tr(lang, "action.properties")))
+                        .clicked()
                 {
                     actions.push(UiAction::ShowProperties(data.path.clone()));
                 }
@@ -360,17 +413,31 @@ fn render_syntax_or_markdown(
 ) {
     let palette = snap.palette;
     let lang = snap.lang;
-    let md_mode_id = Id::new("velofm_preview_md_rendered");
-    let mut md_rendered = if is_markdown {
-        ui.ctx()
-            .data(|d| d.get_temp::<bool>(md_mode_id))
-            .unwrap_or(true)
+    let md_mode_id = Id::new("velofm_preview_md_rendered_state");
+    let cfg_md = snap.config.preview_markdown_rendered;
+    let mut md_state = if is_markdown {
+        let mut st = ui
+            .ctx()
+            .data(|d| d.get_temp::<MarkdownModeState>(md_mode_id))
+            .unwrap_or(MarkdownModeState {
+                rendered: cfg_md,
+                last_config_rendered: cfg_md,
+            });
+        if st.last_config_rendered != cfg_md {
+            st.rendered = cfg_md;
+            st.last_config_rendered = cfg_md;
+            ui.ctx().data_mut(|d| d.insert_temp(md_mode_id, st));
+        }
+        st
     } else {
-        false
+        MarkdownModeState {
+            rendered: false,
+            last_config_rendered: cfg_md,
+        }
     };
 
     ui.horizontal(|ui| {
-        badge_pill(ui, language, palette.info, palette.bg_primary);
+        badge_pill(ui, language, palette.info, contrast_fg(palette.info));
         ui.label(
             RichText::new(format!(
                 "{} / {} {}",
@@ -382,24 +449,34 @@ fn render_syntax_or_markdown(
             .color(palette.text_secondary),
         );
         if truncated {
+            let trunc_lbl = match lang {
+                Language::En => "Truncated",
+                Language::Tr => "Kırpıldı",
+            };
             badge_pill(
                 ui,
-                l10n(lang, "Truncated", "Kırpıldı"),
+                trunc_lbl,
                 palette.warning,
-                palette.bg_primary,
+                contrast_fg(palette.warning),
             );
         }
         if is_markdown {
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                let label = if md_rendered {
-                    l10n(lang, "Source", "Kaynak")
+                let label = if md_state.rendered {
+                    match lang {
+                        Language::En => "Source",
+                        Language::Tr => "Kaynak",
+                    }
                 } else {
-                    l10n(lang, "Rendered", "Biçimli")
+                    match lang {
+                        Language::En => "Rendered",
+                        Language::Tr => "Biçimli",
+                    }
                 };
                 if ui.small_button(label).clicked() {
-                    md_rendered = !md_rendered;
+                    md_state.rendered = !md_state.rendered;
                     ui.ctx()
-                        .data_mut(|d| d.insert_temp(md_mode_id, md_rendered));
+                        .data_mut(|d| d.insert_temp(md_mode_id, md_state));
                 }
             });
         }
@@ -413,7 +490,7 @@ fn render_syntax_or_markdown(
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::same(6))
         .show(ui, |ui| {
-            if is_markdown && md_rendered {
+            if is_markdown && md_state.rendered {
                 render_markdown_lines(ui, lines, snap);
             } else {
                 render_code_lines(ui, path, lines, snap);
@@ -553,8 +630,10 @@ fn render_markdown_lines(ui: &mut Ui, lines: &[PreviewStyledLine], snap: &UiCont
                     ui.separator();
                 } else if let Some(quote) = trimmed.strip_prefix("> ") {
                     ui.horizontal(|ui| {
-                        let (bar_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(3.0, base_size + 4.0), egui::Sense::hover());
+                        let (bar_rect, _) = ui.allocate_exact_size(
+                            Vec2::new(3.0, base_size + 4.0),
+                            egui::Sense::hover(),
+                        );
                         ui.painter().rect_filled(bar_rect, 1.0, palette.accent);
                         ui.label(
                             RichText::new(quote)
@@ -606,21 +685,23 @@ fn render_image_preview(
     let palette = snap.palette;
     let lang = snap.lang;
 
-    if width == 0 || height == 0 || rgba.len() != width * height * 4 {
-        ui.label(
-            RichText::new(l10n(lang, "Invalid image buffer", "Geçersiz görsel verisi"))
-                .color(palette.error),
-        );
-        return;
-    }
-
     let tex_cache_id = Id::new("velofm_preview_tex_cache");
-    let texture = ui.ctx().data_mut(|d| {
-        let existing = d.get_temp::<CachedPreviewTexture>(tex_cache_id);
-        if let Some(cached) = existing {
-            if cached.path == path && cached.width == width && cached.height == height {
-                return cached.handle;
-            }
+    let cached_hit = ui.ctx().data(|d| {
+        d.get_temp::<CachedPreviewTexture>(tex_cache_id)
+            .filter(|c| c.path == path && c.width == width && c.height == height)
+            .map(|c| c.handle)
+    });
+
+    let texture = if let Some(handle) = cached_hit {
+        handle
+    } else {
+        if width == 0 || height == 0 || rgba.len() != width * height * 4 {
+            let err_txt = match lang {
+                Language::En => "Invalid image buffer",
+                Language::Tr => "Geçersiz görsel verisi",
+            };
+            ui.label(RichText::new(err_txt).color(palette.error));
+            return;
         }
         let img = ColorImage::from_rgba_unmultiplied([width, height], rgba);
         let handle = ui.ctx().load_texture(
@@ -628,17 +709,19 @@ fn render_image_preview(
             img,
             TextureOptions::LINEAR,
         );
-        d.insert_temp(
-            tex_cache_id,
-            CachedPreviewTexture {
-                path: path.to_path_buf(),
-                width,
-                height,
-                handle: handle.clone(),
-            },
-        );
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                tex_cache_id,
+                CachedPreviewTexture {
+                    path: path.to_path_buf(),
+                    width,
+                    height,
+                    handle: handle.clone(),
+                },
+            );
+        });
         handle
-    });
+    };
 
     let view_state_id = Id::new("velofm_preview_img_zoom");
     let mut state = ui
@@ -665,7 +748,10 @@ fn render_image_preview(
                 state.fit_to_panel = false;
                 state.zoom = (state.zoom / 1.25).clamp(0.1, 8.0);
             }
-            let fit_label = l10n(lang, "Fit", "Sığdır");
+            let fit_label = match lang {
+                Language::En => "Fit",
+                Language::Tr => "Sığdır",
+            };
             if ui.selectable_label(state.fit_to_panel, fit_label).clicked() {
                 state.fit_to_panel = true;
             }
@@ -722,18 +808,27 @@ fn render_hex_preview(
     let mono_font = FontId::new(mono_size, FontFamily::Monospace);
 
     ui.horizontal(|ui| {
-        badge_pill(ui, tr(lang, "preview.binary"), palette.warning, palette.bg_primary);
+        badge_pill(
+            ui,
+            tr(lang, "preview.binary"),
+            palette.warning,
+            contrast_fg(palette.warning),
+        );
         ui.label(
             RichText::new(format!("{} {}", rows.len(), tr(lang, "preview.lines")))
                 .small()
                 .color(palette.text_secondary),
         );
         if truncated {
+            let trunc_lbl = match lang {
+                Language::En => "Truncated",
+                Language::Tr => "Kırpıldı",
+            };
             badge_pill(
                 ui,
-                l10n(lang, "Truncated", "Kırpıldı"),
+                trunc_lbl,
                 palette.warning,
-                palette.bg_primary,
+                contrast_fg(palette.warning),
             );
         }
     });
@@ -799,7 +894,12 @@ fn render_archive_preview(
     let total_uncompressed: u64 = entries.iter().map(|e| e.uncompressed_size).sum();
 
     ui.horizontal_wrapped(|ui| {
-        badge_pill(ui, tr(lang, "preview.archive"), palette.info, palette.bg_primary);
+        badge_pill(
+            ui,
+            tr(lang, "preview.archive"),
+            palette.info,
+            contrast_fg(palette.info),
+        );
         ui.label(
             RichText::new(format!(
                 "{} {} • {}",
@@ -811,7 +911,8 @@ fn render_archive_preview(
             .color(palette.text_secondary),
         );
         if ui
-            .small_button(l10n(lang, "Inspect / Extract", "İncele / Çıkar"))
+            .small_button(tr(lang, "tool.archive"))
+            .on_hover_text(tr(lang, "archive.extract_all"))
             .clicked()
         {
             actions.push(UiAction::OpenArchive(path.to_path_buf()));
@@ -835,24 +936,36 @@ fn render_archive_preview(
                         .show(ui, |ui| {
                             ui.label(RichText::new(tr(lang, "col.name")).strong().small());
                             ui.label(RichText::new(tr(lang, "col.size")).strong().small());
-                            ui.label(
-                                RichText::new(l10n(lang, "Ratio", "Oran"))
-                                    .strong()
-                                    .small(),
-                            );
+                            let ratio_lbl = match lang {
+                                Language::En => "Ratio",
+                                Language::Tr => "Oran",
+                            };
+                            ui.label(RichText::new(ratio_lbl).strong().small());
                             ui.end_row();
 
                             for entry in entries.iter().take(500) {
-                                let prefix = if entry.is_dir { "[DIR] " } else { "" };
-                                ui.label(
-                                    RichText::new(format!("{prefix}{}", entry.name))
-                                        .small()
-                                        .color(if entry.is_dir {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    if entry.is_dir {
+                                        let (icon_r, _) = ui.allocate_exact_size(
+                                            Vec2::splat(13.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        crate::ui::icons::paint_folder_icon(
+                                            ui.painter(),
+                                            icon_r,
+                                            palette.accent,
+                                            palette.border,
+                                        );
+                                    }
+                                    ui.label(
+                                        RichText::new(&entry.name).small().color(if entry.is_dir {
                                             palette.accent
                                         } else {
                                             palette.text_primary
                                         }),
-                                );
+                                    );
+                                });
                                 ui.label(
                                     RichText::new(if entry.is_dir {
                                         "--".to_string()
@@ -908,20 +1021,32 @@ fn render_dir_summary(
                 .num_columns(2)
                 .spacing([16.0, 6.0])
                 .show(ui, |ui| {
-                    ui.label(RichText::new(l10n(lang, "Total Items", "Toplam Öğe")).color(palette.text_secondary));
-                    ui.label(RichText::new(item_count.to_string()).strong().color(palette.text_primary));
+                    ui.label(
+                        RichText::new(tr(lang, "status.items")).color(palette.text_secondary),
+                    );
+                    ui.label(
+                        RichText::new(item_count.to_string())
+                            .strong()
+                            .color(palette.text_primary),
+                    );
                     ui.end_row();
 
-                    ui.label(RichText::new(l10n(lang, "Folders", "Klasörler")).color(palette.text_secondary));
+                    ui.label(
+                        RichText::new(tr(lang, "kind.folder")).color(palette.text_secondary),
+                    );
                     ui.label(RichText::new(dir_count.to_string()).color(palette.info));
                     ui.end_row();
 
-                    ui.label(RichText::new(l10n(lang, "Files", "Dosyalar")).color(palette.text_secondary));
+                    ui.label(RichText::new(tr(lang, "kind.file")).color(palette.text_secondary));
                     ui.label(RichText::new(file_count.to_string()).color(palette.text_primary));
                     ui.end_row();
 
                     ui.label(RichText::new(tr(lang, "props.size")).color(palette.text_secondary));
-                    ui.label(RichText::new(format_bytes(total_bytes)).strong().color(palette.success));
+                    ui.label(
+                        RichText::new(format_bytes(total_bytes))
+                            .strong()
+                            .color(palette.success),
+                    );
                     ui.end_row();
                 });
         });

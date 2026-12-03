@@ -1,4 +1,4 @@
-use crate::model::{tr, Language};
+use crate::model::{tr, TerminalApp};
 use crate::ui::{TerminalDrawerState, UiAction, UiContextSnapshot};
 use egui::{
     Align, Color32, CornerRadius, FontId, Id, Key, Layout, Rect, RichText, ScrollArea, Stroke,
@@ -6,14 +6,19 @@ use egui::{
 };
 use std::path::Path;
 
-fn l10n(lang: Language, en: &'static str, tr_text: &'static str) -> &'static str {
-    match lang {
-        Language::En => en,
-        Language::Tr => tr_text,
+/// Returns black or white foreground text ensuring >= 4.5:1 contrast against `bg`.
+fn contrast_fg(bg: Color32) -> Color32 {
+    let lum = 0.2126 * (bg.r() as f32 / 255.0)
+        + 0.7152 * (bg.g() as f32 / 255.0)
+        + 0.0722 * (bg.b() as f32 / 255.0);
+    if lum > 0.45 {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
     }
 }
 
-/// Truncates a long path string from the left so the trailing directory segments remain readable.
+/// Truncates a long path string from the left so trailing directory segments remain readable.
 fn elide_left(text: &str, max_chars: usize) -> String {
     let count = text.chars().count();
     if count <= max_chars || max_chars < 4 {
@@ -34,6 +39,18 @@ fn elide_right(text: &str, max_chars: usize) -> String {
     format!("{head}…")
 }
 
+/// Formats the configured external terminal hint label from `AppConfig`.
+fn external_terminal_hint(snap: &UiContextSnapshot<'_>) -> String {
+    let base = tr(snap.lang, snap.config.external_terminal.i18n_key());
+    if snap.config.external_terminal == TerminalApp::Custom {
+        let custom = snap.config.custom_terminal_command.trim();
+        if !custom.is_empty() {
+            return format!("{base} ({custom})");
+        }
+    }
+    base.to_string()
+}
+
 /// Renders the collapsible Quick PowerShell bottom drawer in a non-overlapping 3-band layout:
 /// 1) Single-line header bar (fixed 28 px, right controls never pushed off-screen)
 /// 2) Scrollable console log viewport (stretches to fill middle space)
@@ -47,19 +64,19 @@ pub fn render_terminal_drawer(
     let mut actions = Vec::new();
     let palette = snap.palette;
     let lang = snap.lang;
-    let mono_size = snap.density.mono_font_size().max(13.0);
-    let is_dark = snap.theme.is_dark();
+    let mono_size = (snap.density.mono_font_size() * snap.config.font_scale).max(12.0);
 
-    let console_bg = if is_dark {
-        Color32::from_rgb(10, 13, 18)
-    } else {
-        Color32::from_rgb(244, 246, 250)
-    };
-    let chip_bg = if is_dark {
-        Color32::from_rgb(24, 29, 38)
-    } else {
-        palette.bg_elevated
-    };
+    // Sync state.height with configured terminal_default_height when config changes or on first show.
+    let cfg_height_id = Id::new("velofm_terminal_cfg_height");
+    let target_cfg_h = snap.config.terminal_default_height.clamp(120.0, 720.0);
+    let last_cfg_h = ui.ctx().data(|d| d.get_temp::<f32>(cfg_height_id));
+    if last_cfg_h != Some(target_cfg_h) {
+        state.height = target_cfg_h;
+        ui.ctx().data_mut(|d| d.insert_temp(cfg_height_id, target_cfg_h));
+    }
+
+    let console_bg = palette.bg_primary;
+    let chip_bg = palette.bg_elevated;
 
     let cursor_id = Id::new("velofm_terminal_history_cursor");
     let mut hist_cursor = ui.ctx().data(|d| d.get_temp::<Option<usize>>(cursor_id)).flatten();
@@ -87,6 +104,8 @@ pub fn render_terminal_drawer(
 
     // Reserve full band bounds upfront so child UIs never alter outer panel sizing.
     ui.advance_cursor_after_rect(full_rect);
+
+    let ext_term_hint = external_terminal_hint(snap);
 
     // =========================================================================
     // Band 1: Single-line Header Bar
@@ -131,6 +150,9 @@ pub fn render_terminal_drawer(
                 .clicked()
             {
                 state.expanded = !state.expanded;
+                if !state.expanded {
+                    state.height = target_cfg_h;
+                }
             }
 
             if ui
@@ -164,7 +186,7 @@ pub fn render_terminal_drawer(
                     .stroke(Stroke::new(1.0_f32, palette.border))
                     .corner_radius(CornerRadius::same(4)),
                 )
-                .on_hover_text(l10n(lang, "Copy terminal output", "Terminal çıktısını kopyala"))
+                .on_hover_text(tr(lang, "terminal.copy"))
                 .clicked()
             {
                 let combined = state
@@ -193,10 +215,9 @@ pub fn render_terminal_drawer(
                     .stroke(Stroke::new(1.0_f32, palette.border))
                     .corner_radius(CornerRadius::same(4)),
                 )
-                .on_hover_text(l10n(
-                    lang,
-                    "Open folder in Windows Terminal / PowerShell window",
-                    "Klasörü Windows Terminal / PowerShell penceresinde aç",
+                .on_hover_text(format!(
+                    "{}: {ext_term_hint}",
+                    tr(lang, "settings.external_terminal")
                 ))
                 .clicked()
             {
@@ -243,10 +264,7 @@ pub fn render_terminal_drawer(
                                 .stroke(Stroke::new(1.0_f32, palette.border))
                                 .corner_radius(CornerRadius::same(4)),
                             )
-                            .on_hover_text(format!(
-                                "{full_cwd}\n({})",
-                                l10n(lang, "Click to copy path", "Yolu kopyalamak için tıklayın")
-                            ));
+                            .on_hover_text(format!("{full_cwd}\n{}", tr(lang, "action.copy_path")));
                         if cwd_resp.clicked() {
                             ui.ctx().copy_text(full_cwd);
                         }
@@ -305,20 +323,16 @@ pub fn render_terminal_drawer(
                             if state.log.is_empty() {
                                 ui.add_space(4.0);
                                 ui.label(
-                                    RichText::new(l10n(
-                                        lang,
-                                        "Ready. Run PowerShell commands in the active folder.",
-                                        "Hazır. Aktif klasörde PowerShell komutları çalıştırabilirsiniz.",
-                                    ))
-                                    .monospace()
-                                    .size(mono_size)
-                                    .color(palette.text_secondary),
+                                    RichText::new(tr(lang, "terminal.placeholder"))
+                                        .monospace()
+                                        .size(mono_size)
+                                        .color(palette.text_secondary),
                                 );
                                 ui.add_space(4.0);
                                 ui.label(
                                     RichText::new(format!(
                                         "{}: {}",
-                                        l10n(lang, "Working directory", "Çalışma dizini"),
+                                        tr(lang, "props.location"),
                                         cwd.display()
                                     ))
                                     .small()
@@ -326,10 +340,11 @@ pub fn render_terminal_drawer(
                                     .color(palette.text_muted),
                                 );
                                 ui.label(
-                                    RichText::new(l10n(
-                                        lang,
-                                        "Tips: `cd <dir>` syncs the pane • ↑/↓ history • Ctrl+L clear • Esc close",
-                                        "İpucu: `cd <klasör>` paneli gezdirir • ↑/↓ geçmiş • Ctrl+L temizle • Esc kapat",
+                                    RichText::new(format!(
+                                        "{}: {ext_term_hint}  •  ↑/↓  •  Ctrl+L: {}  •  Esc: {}",
+                                        tr(lang, "settings.external_terminal"),
+                                        tr(lang, "terminal.clear"),
+                                        tr(lang, "modal.close"),
                                     ))
                                     .small()
                                     .monospace()
@@ -527,6 +542,11 @@ pub fn render_terminal_drawer(
     );
 
     let mut run_clicked = false;
+    let run_fg = if state.running {
+        palette.text_muted
+    } else {
+        contrast_fg(palette.accent)
+    };
     ui.allocate_new_ui(
         UiBuilder::new()
             .max_rect(btn_rect)
@@ -537,11 +557,7 @@ pub fn render_terminal_drawer(
                 RichText::new(format!("▶ {}", tr(lang, "terminal.run")))
                     .small()
                     .strong()
-                    .color(if state.running {
-                        palette.text_muted
-                    } else {
-                        Color32::WHITE
-                    }),
+                    .color(run_fg),
             )
             .fill(if state.running {
                 chip_bg
