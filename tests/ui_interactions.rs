@@ -1,11 +1,37 @@
 use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use velofm::model::{EntryKind, FileAttributes, FileEntry, Language, ThemeKind, UiDensity, ViewMode};
+use velofm::model::{
+    AggregateProperties, AppConfig, EntryKind, FileAttributes, FileEntry, Language, SortColumn,
+    SortDirection, TagColor, ThemeKind, UiDensity, UndoAction, ViewMode,
+};
+use velofm::ui::modals::{publish_undo_history, render_modals};
 use velofm::ui::pane::render_pane;
 use velofm::ui::theme::ThemePalette;
 use velofm::ui::toolbar::render_toolbar;
-use velofm::ui::{PaneState, UiAction, UiContextSnapshot};
+use velofm::ui::{ActiveModal, ClosedTabSnapshot, PaneState, TabState, UiAction, UiContextSnapshot};
+
+fn make_snap<'a>(
+    palette: &'a ThemePalette,
+    config: &'a AppConfig,
+    tags: &'a HashMap<PathBuf, TagColor>,
+) -> UiContextSnapshot<'a> {
+    UiContextSnapshot {
+        lang: Language::Tr,
+        theme: ThemeKind::ObsidianDark,
+        density: UiDensity::Default,
+        palette,
+        dual_pane: false,
+        show_preview: false,
+        show_hidden: false,
+        show_extensions: true,
+        active_pane: 0,
+        transfers: &[],
+        preview: None,
+        tags,
+        config,
+    }
+}
 
 fn make_test_pane(view_mode: ViewMode) -> PaneState {
     let root = PathBuf::from("C:\\Users\\Gaming\\Downloads");
@@ -37,7 +63,7 @@ fn make_test_pane(view_mode: ViewMode) -> PaneState {
         },
     ];
     let tab = pane.current_tab_mut();
-    tab.entries = entries;
+    tab.set_entries(entries);
     tab.filtered_indices = vec![0, 1];
     pane
 }
@@ -51,20 +77,8 @@ fn run_pane_frame(
 ) -> Vec<UiAction> {
     let mut emitted = Vec::new();
     let tags = HashMap::new();
-    let snap = UiContextSnapshot {
-        lang: Language::Tr,
-        theme: ThemeKind::ObsidianDark,
-        density: UiDensity::Default,
-        palette,
-        dual_pane: false,
-        show_preview: false,
-        show_hidden: false,
-        show_extensions: true,
-        active_pane: 0,
-        transfers: &[],
-        preview: None,
-        tags: &tags,
-    };
+    let cfg = AppConfig::default();
+    let snap = make_snap(palette, &cfg, &tags);
     let raw = RawInput {
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, 700.0))),
         time: Some(time),
@@ -166,20 +180,8 @@ fn tab_close_button_and_breadcrumb_click_are_not_occluded() {
     let ctx = egui::Context::default();
     let mut pane = make_test_pane(ViewMode::Details);
     let tags = HashMap::new();
-    let snap = UiContextSnapshot {
-        lang: Language::Tr,
-        theme: ThemeKind::ObsidianDark,
-        density: UiDensity::Default,
-        palette: &palette,
-        dual_pane: false,
-        show_preview: false,
-        show_hidden: false,
-        show_extensions: true,
-        active_pane: 0,
-        transfers: &[],
-        preview: None,
-        tags: &tags,
-    };
+    let cfg = AppConfig::default();
+    let snap = make_snap(&palette, &cfg, &tags);
 
     // Layout pass for toolbar
     let raw = RawInput {
@@ -233,28 +235,11 @@ fn tab_close_button_and_breadcrumb_click_are_not_occluded() {
 
 #[test]
 fn confirm_delete_modal_accepts_enter_key() {
-    use velofm::model::AppConfig;
-    use velofm::ui::modals::render_modals;
-    use velofm::ui::ActiveModal;
-
     let palette = ThemePalette::from_theme(ThemeKind::ObsidianDark);
     let ctx = egui::Context::default();
-    let cfg = AppConfig::default();
     let tags = HashMap::new();
-    let snap = UiContextSnapshot {
-        lang: Language::Tr,
-        theme: ThemeKind::ObsidianDark,
-        density: UiDensity::Default,
-        palette: &palette,
-        dual_pane: false,
-        show_preview: false,
-        show_hidden: false,
-        show_extensions: true,
-        active_pane: 0,
-        transfers: &[],
-        preview: None,
-        tags: &tags,
-    };
+    let cfg = AppConfig::default();
+    let snap = make_snap(&palette, &cfg, &tags);
     let target = PathBuf::from("C:\\Users\\Gaming\\test_perm.txt");
     let mut modal = Some(ActiveModal::ConfirmDelete {
         paths: vec![target.clone()],
@@ -312,20 +297,8 @@ fn terminal_drawer_never_overflows_at_min_or_narrow_sizes() {
         r"C:\Users\Gaming\Documents\GitHub\very-long-project-folder-name\sub\nested",
     );
     let tags = HashMap::new();
-    let snap = UiContextSnapshot {
-        lang: Language::Tr,
-        theme: ThemeKind::ObsidianDark,
-        density: UiDensity::Default,
-        palette: &palette,
-        dual_pane: false,
-        show_preview: false,
-        show_hidden: false,
-        show_extensions: true,
-        active_pane: 0,
-        transfers: &[],
-        preview: None,
-        tags: &tags,
-    };
+    let cfg = AppConfig::default();
+    let snap = make_snap(&palette, &cfg, &tags);
 
     for (vw, vh, min_h, def_h) in [(860.0_f32, 600.0_f32, 200.0_f32, 200.0_f32), (1400.0, 800.0, 200.0, 280.0)] {
         let ctx = egui::Context::default();
@@ -432,20 +405,8 @@ fn terminal_drawer_submits_on_enter_and_supports_history() {
     let ctx = egui::Context::default();
     let cwd = PathBuf::from(r"C:\Users\Gaming\Downloads");
     let tags = HashMap::new();
-    let snap = UiContextSnapshot {
-        lang: Language::Tr,
-        theme: ThemeKind::ObsidianDark,
-        density: UiDensity::Default,
-        palette: &palette,
-        dual_pane: false,
-        show_preview: false,
-        show_hidden: false,
-        show_extensions: true,
-        active_pane: 0,
-        transfers: &[],
-        preview: None,
-        tags: &tags,
-    };
+    let cfg = AppConfig::default();
+    let snap = make_snap(&palette, &cfg, &tags);
 
     let mut state = TerminalDrawerState {
         open: true,
@@ -510,4 +471,148 @@ fn terminal_drawer_submits_on_enter_and_supports_history() {
         &mut state,
     );
     assert_eq!(state.input, "git status");
+}
+
+#[test]
+fn closed_tab_snapshot_and_new_modals_render_cleanly() {
+    let mut tab = TabState::new(9, PathBuf::from("C:\\Projects"), ViewMode::Grid);
+    tab.sort_column = SortColumn::Modified;
+    tab.sort_direction = SortDirection::Descending;
+    tab.back_history.push(PathBuf::from("C:\\"));
+    tab.forward_history.push(PathBuf::from("C:\\Projects\\src"));
+    tab.filter_text = "rs".to_string();
+
+    let closed: ClosedTabSnapshot = tab.to_closed_snapshot(1, 2);
+    let restored = TabState::from_closed_snapshot(10, &closed);
+    assert_eq!(restored.path, PathBuf::from("C:\\Projects"));
+    assert_eq!(restored.view_mode, ViewMode::Grid);
+    assert_eq!(restored.sort_column, SortColumn::Modified);
+    assert_eq!(restored.sort_direction, SortDirection::Descending);
+    assert_eq!(restored.back_history, vec![PathBuf::from("C:\\")]);
+    assert_eq!(
+        restored.forward_history,
+        vec![PathBuf::from("C:\\Projects\\src")]
+    );
+    assert_eq!(restored.filter_text, "rs");
+
+    // Verify PropertiesMulti, UndoHistory, and Settings Studio render cleanly
+    let palette = ThemePalette::from_theme(ThemeKind::ObsidianDark);
+    let ctx = egui::Context::default();
+    let cfg = AppConfig::default();
+    let tags = HashMap::new();
+    let snap = make_snap(&palette, &cfg, &tags);
+
+    let mut modal = Some(ActiveModal::PropertiesMulti(AggregateProperties {
+        paths: vec![PathBuf::from("C:\\a.txt"), PathBuf::from("C:\\b.txt")],
+        total_count: 2,
+        file_count: 2,
+        dir_count: 0,
+        total_bytes: 4096,
+        computing_size: false,
+    }));
+    let _ = ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0))),
+            time: Some(0.1),
+            ..Default::default()
+        },
+        |ctx| {
+            let _ = render_modals(ctx, &mut modal, &cfg, &snap);
+        },
+    );
+
+    publish_undo_history(
+        &ctx,
+        &[UndoAction::Copy {
+            created_paths: vec![PathBuf::from("C:\\copy.txt")],
+        }],
+        &[UndoAction::CreateFolder {
+            path: PathBuf::from("C:\\NewDir"),
+        }],
+    );
+    let mut undo_modal = Some(ActiveModal::UndoHistory);
+    let _ = ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0))),
+            time: Some(0.2),
+            ..Default::default()
+        },
+        |ctx| {
+            let _ = render_modals(ctx, &mut undo_modal, &cfg, &snap);
+        },
+    );
+
+    let mut settings_modal = Some(ActiveModal::Settings);
+    let _ = ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0))),
+            time: Some(0.3),
+            ..Default::default()
+        },
+        |ctx| {
+            let _ = render_modals(ctx, &mut settings_modal, &cfg, &snap);
+        },
+    );
+}
+
+#[test]
+fn details_view_marquee_drag_selects_items() {
+    let palette = ThemePalette::from_theme(ThemeKind::ObsidianDark);
+    let ctx = egui::Context::default();
+    let mut pane = make_test_pane(ViewMode::Details);
+    let _ = run_pane_frame(&ctx, &mut pane, &palette, vec![], 0.1);
+
+    // Start drag in empty area below the two rows and drag up across both rows
+    let start = Pos2::new(350.0, 260.0);
+    let mid = Pos2::new(260.0, 140.0);
+    let end = Pos2::new(150.0, 75.0);
+    let _ = run_pane_frame(
+        &ctx,
+        &mut pane,
+        &palette,
+        vec![
+            Event::PointerMoved(start),
+            Event::PointerButton {
+                pos: start,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        0.2,
+    );
+    let _ = run_pane_frame(
+        &ctx,
+        &mut pane,
+        &palette,
+        vec![Event::PointerMoved(mid)],
+        0.22,
+    );
+    let _ = run_pane_frame(
+        &ctx,
+        &mut pane,
+        &palette,
+        vec![Event::PointerMoved(end)],
+        0.25,
+    );
+    let _ = run_pane_frame(
+        &ctx,
+        &mut pane,
+        &palette,
+        vec![
+            Event::PointerMoved(end),
+            Event::PointerButton {
+                pos: end,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        0.3,
+    );
+
+    assert!(
+        !pane.current_tab().selected.is_empty(),
+        "Details view rubber-band marquee should select intersected rows"
+    );
 }

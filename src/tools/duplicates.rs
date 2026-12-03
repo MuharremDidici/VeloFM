@@ -1,4 +1,4 @@
-use crate::model::DuplicateGroup;
+use crate::model::{DuplicateEntry, DuplicateGroup};
 use chrono::{DateTime, Utc};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -153,7 +153,14 @@ pub fn find_duplicates(
         .map(|g| DuplicateGroup {
             blake3_hex: g.blake3_hex,
             file_size: g.file_size,
-            paths: g.files.into_iter().map(|f| f.path).collect(),
+            entries: g
+                .files
+                .into_iter()
+                .map(|f| DuplicateEntry {
+                    path: f.path,
+                    modified: f.modified,
+                })
+                .collect(),
         })
         .collect())
 }
@@ -436,10 +443,10 @@ mod tests {
 
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].file_size, 16 * 1024);
-        assert_eq!(groups[0].paths.len(), 2);
+        assert_eq!(groups[0].entries.len(), 2);
+        assert!(groups[0].entries.iter().all(|e| e.modified.is_some()));
         let names: Vec<String> = groups[0]
-            .paths
-            .iter()
+            .paths()
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, vec!["dup_1.bin", "dup_2.bin"]);

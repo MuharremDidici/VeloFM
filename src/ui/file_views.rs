@@ -582,6 +582,7 @@ fn render_details_table(
         .id_salt(("velofm_details_table", pane_id, tab.id))
         .striped(true)
         .resizable(true)
+        .drag_to_scroll(false)
         .cell_layout(Layout::left_to_right(Align::Center))
         .sense(Sense::click_and_drag())
         .column(Column::remainder().at_least(110.0)); // Name
@@ -1056,6 +1057,7 @@ fn render_grid_view(
 
     let scroll_resp = ScrollArea::vertical()
         .id_salt(("velofm_grid_scroll", pane_id, tab.id))
+        .drag_to_scroll(false)
         .auto_shrink([false, false])
         .show_rows(ui, row_stride, num_rows, |ui, row_range| {
             let mut cache = cache_arc.lock().unwrap();
@@ -1395,6 +1397,7 @@ fn render_compact_list(
 
     let scroll_resp = ScrollArea::vertical()
         .id_salt(("velofm_compact_scroll", pane_id, tab.id))
+        .drag_to_scroll(false)
         .auto_shrink([false, false])
         .show_rows(ui, row_stride, num_rows, |ui, row_range| {
             for row_idx in row_range {

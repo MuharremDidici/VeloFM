@@ -106,7 +106,7 @@ impl ThemePalette {
                 bg_recessed: Color32::from_rgb(0x22, 0x27, 0x30),
                 bg_hover: Color32::from_rgb(0x43, 0x4C, 0x5E),
                 bg_selected: Color32::from_rgb(0x4C, 0x56, 0x6A),
-                border: Color32::from_rgb(0x43, 0x4C, 0x5E),
+                border: Color32::from_rgb(0x4A, 0x54, 0x68),
                 border_strong: Color32::from_rgb(0x61, 0x6B, 0x80),
                 border_subtle: Color32::from_rgb(0x36, 0x3D, 0x4C),
                 text_primary: Color32::from_rgb(0xEC, 0xEF, 0xF4),

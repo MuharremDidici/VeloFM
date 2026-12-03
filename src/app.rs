@@ -1,25 +1,39 @@
-use crate::fs_core::scanner::natural_cmp;
-use crate::fs_core::{spawn_worker_runtime, WorkerHandle};
+use crate::fs_core::scanner::{cmp_ignore_case, natural_cmp};
+use crate::fs_core::{
+    set_default_conflict_policy, set_git_status_enabled, set_show_system_files,
+    set_watcher_debounce_ms, set_watcher_enabled, set_worker_language, spawn_duplicate_items,
+    spawn_worker_runtime, WorkerHandle,
+};
 use crate::model::{
-    load_config, save_config, tr, ActiveTool, AppConfig, CliOptions, ConflictAction, DriveInfo,
-    FileEntry, PreviewData, SortColumn, SortDirection, TabSnapshot, TagColor, TransferJob,
-    TransferKind, TransferState, UndoAction, WorkerEvent, WorkerRequest, WorkspaceSnapshot,
+    config_dir, load_config, save_config, tr, tr_fmt, ActiveTool, AggregateProperties, AppConfig,
+    AutoFolderSizeMode, BackspaceAction, CliOptions, FileEntry, Language, PaneSnapshot,
+    PreviewContent, PreviewData, SortColumn, SortDirection, StartupMode, TagColor, TerminalApp,
+    TransferJob, TransferKind, TransferState, UndoAction, ViewMode, WorkerEvent, WorkerRequest,
+    WorkspaceSnapshot,
 };
 use crate::platform::windows_api;
 use crate::tools::{batch_rename, search};
-use crate::ui::theme::{apply_theme, install_system_fonts, ThemePalette};
+use crate::ui::theme::{
+    apply_theme_from_config, canvas_frame, install_system_fonts, panel_frame, sidebar_frame,
+    status_bar_frame, toolbar_frame, ThemePalette,
+};
 use crate::ui::{
     command_palette, modals, pane, power_panels, preview_panel, shared_state, sidebar, status_bar,
     terminal_drawer, toolbar, ActiveModal, InlineCreateState, InlineRenameState, PaneState,
-    PowerToolState, TabState, TerminalDrawerState, UiAction, UiContextSnapshot,
+    PowerToolState, TabState, TerminalDrawerState, ToastItem, ToastKind, UiAction,
+    UiContextSnapshot,
 };
 use crossbeam_channel::{unbounded, Receiver, Sender};
-use egui::{Key, ViewportCommand};
+use egui::{Key, Pos2, Rect, Sense, UiBuilder, Vec2, ViewportCommand};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+const MAX_TRANSFERS_HISTORY: usize = 50;
+const MAX_RECENT_PATHS: usize = 40;
+const MAX_BACK_HISTORY: usize = 100;
+const MAX_SIBLING_CACHE: usize = 64;
 
 /// Root `eframe::App` state for VeloFM.
 pub struct VeloApp {
@@ -29,7 +43,7 @@ pub struct VeloApp {
     pub left_pane: PaneState,
     pub right_pane: PaneState,
     pub active_pane: usize,
-    pub drives: Vec<DriveInfo>,
+    pub drives: Vec<DriveInfoAlias>,
     pub known_folders: Vec<(String, PathBuf)>,
     pub transfers: Vec<TransferJob>,
     pub undo_stack: Vec<UndoAction>,
@@ -42,11 +56,17 @@ pub struct VeloApp {
     // Runtime tracking
     next_id: u64,
     latest_preview_req: u64,
+    last_batch_collision_req: u64,
+    last_prop_multi_req: u64,
     scan_started: [Option<Instant>; 2],
-    closed_tabs: Vec<PathBuf>,
+    last_scan_dispatched: [Option<Instant>; 2],
     dwm_applied_once: bool,
-    tree_tx: Sender<(PathBuf, Vec<PathBuf>)>,
-    tree_rx: Receiver<(PathBuf, Vec<PathBuf>)>,
+    dual_pane_ratio: f32,
+    config_dirty_since: Option<Instant>,
+    last_viewport_size: Option<(f32, f32)>,
+    async_ev_tx: Sender<WorkerEvent>,
+    async_ev_rx: Receiver<WorkerEvent>,
+    kbd_context_menu: Option<(usize, Pos2, Vec<PathBuf>)>,
     // Automated screenshot QA state
     screenshot_path: Option<PathBuf>,
     screenshot_frames_left: u8,
@@ -54,9 +74,12 @@ pub struct VeloApp {
     pending_select_file: Option<PathBuf>,
 }
 
+type DriveInfoAlias = crate::model::DriveInfo;
+
 impl VeloApp {
     pub fn new(cc: &eframe::CreationContext<'_>, cli: CliOptions) -> Self {
         configure_fonts(&cc.egui_ctx);
+        crate::tools::preview::warm_syntax_assets();
 
         let mut config = load_config();
         if let Some(lang) = cli.lang {
@@ -71,30 +94,97 @@ impl VeloApp {
         if cli.preview {
             config.show_preview = true;
         }
+        let cli_view_mode = parse_cli_view_mode();
+        if let Some(vm) = cli_view_mode {
+            config.default_view_mode = vm;
+        }
 
-        let palette = apply_theme(&cc.egui_ctx, config.theme, config.density);
+        sync_worker_config(&config);
+
+        let palette = apply_theme_from_config(&cc.egui_ctx, &config);
         let workers = spawn_worker_runtime(cc.egui_ctx.clone());
-        let (tree_tx, tree_rx) = unbounded();
+        let (async_ev_tx, async_ev_rx) = unbounded();
 
-        let raw_start_dir = cli
-            .dir
+        let fallback_dir = dirs::home_dir()
             .filter(|p| p.exists())
-            .or_else(dirs::home_dir)
             .unwrap_or_else(|| PathBuf::from("C:\\"));
-        let start_dir = normalize_win_path(&raw_start_dir);
+        let start_dir = if let Some(dir) = cli.dir.filter(|p| p.exists()) {
+            normalize_win_path(&dir)
+        } else {
+            match config.startup_mode {
+                StartupMode::CustomPath
+                    if !config.startup_path.as_os_str().is_empty()
+                        && config.startup_path.exists() =>
+                {
+                    config.startup_path.clone()
+                }
+                _ => fallback_dir.clone(),
+            }
+        };
 
-        let left_pane = PaneState::new(0, start_dir.clone(), config.default_view_mode);
-        let right_pane = PaneState::new(1, start_dir.clone(), config.default_view_mode);
+        let default_vm = cli_view_mode.unwrap_or(config.default_view_mode);
+        let mut left_pane = PaneState::new(0, start_dir.clone(), default_vm);
+        let mut right_pane = PaneState::new(1, start_dir.clone(), default_vm);
+        let mut active_pane = 0usize;
+
+        for pane in [&mut left_pane, &mut right_pane] {
+            let t = pane.current_tab_mut();
+            t.sort_column = config.default_sort_col;
+            t.sort_direction = config.default_sort_dir;
+        }
+
+        let mut next_id = 10u64;
+        let alloc_startup_id = |counter: &mut u64| -> u64 {
+            let id = *counter;
+            *counter += 1;
+            id
+        };
+
+        let has_cli_dir = std::env::args().any(|a| a == "--dir");
+        if !has_cli_dir {
+            let restore_snap = match config.startup_mode {
+                StartupMode::LastSession if config.restore_tabs_on_startup => {
+                    config.last_session.clone()
+                }
+                StartupMode::Workspace => config
+                    .workspaces
+                    .iter()
+                    .find(|w| w.name == config.startup_workspace)
+                    .cloned(),
+                _ => None,
+            };
+            if let Some(ws) = restore_snap {
+                if !cli.dual_pane {
+                    config.dual_pane = ws.dual_pane;
+                }
+                if !cli.preview {
+                    config.show_preview = ws.show_preview;
+                }
+                active_pane = ws.active_pane.min(1);
+                restore_pane_from_snapshot(&mut left_pane, &ws.left_pane, &mut next_id);
+                restore_pane_from_snapshot(&mut right_pane, &ws.right_pane, &mut next_id);
+                if let Some(vm) = cli_view_mode {
+                    left_pane.current_tab_mut().view_mode = vm;
+                    right_pane.current_tab_mut().view_mode = vm;
+                }
+            }
+        }
+        let _ = alloc_startup_id(&mut next_id);
+
+        let active_dir = if active_pane == 0 {
+            left_pane.current_tab().path.clone()
+        } else {
+            right_pane.current_tab().path.clone()
+        };
 
         let mut tools = PowerToolState {
             dup_min_size_kb: 1,
-            dup_roots: vec![start_dir.clone()],
-            archive_extract_dest: start_dir.clone(),
+            dup_roots: vec![active_dir.clone()],
+            archive_extract_dest: active_dir.clone(),
             diff_recursive: true,
             ..Default::default()
         };
         let mut modal = None;
-        let mut next_id = 10u64;
         if cli.open_recycle_bin {
             modal = Some(ActiveModal::RecycleBin {
                 items: Vec::new(),
@@ -114,7 +204,7 @@ impl VeloApp {
                     tools.treemap_job_id = Some(job_id);
                     let _ = workers.tx.send(WorkerRequest::ScanDiskUsage {
                         job_id,
-                        root: start_dir.clone(),
+                        root: active_dir.clone(),
                     });
                 }
                 ActiveTool::DirDiff => {
@@ -130,35 +220,45 @@ impl VeloApp {
                         verify_hash: tools.diff_verify_hash,
                     });
                 }
+                ActiveTool::Search => {
+                    tools.active_tool = Some(ActiveTool::Search);
+                    tools.search_query = Some(crate::model::SearchQuery {
+                        root: active_dir.clone(),
+                        name_pattern: String::new(),
+                        content_pattern: None,
+                        use_regex: false,
+                        case_sensitive: false,
+                        respect_gitignore: true,
+                        max_results: 1000,
+                    });
+                }
                 other => tools.active_tool = Some(other),
             }
         }
 
-        // Kick off initial async directory scan and drive enumeration.
+        // Kick off initial async drive enumeration & directory scans.
         let _ = workers.tx.send(WorkerRequest::RefreshDrives);
-        let _ = workers.tx.send(WorkerRequest::ScanDir {
-            pane_id: 0,
-            tab_id: left_pane.current_tab().id,
-            path: start_dir.clone(),
-            show_hidden: config.show_hidden,
-        });
-        if config.dual_pane {
-            let _ = workers.tx.send(WorkerRequest::ScanDir {
-                pane_id: 1,
-                tab_id: right_pane.current_tab().id,
-                path: start_dir,
-                show_hidden: config.show_hidden,
-            });
-        }
-
+        send_scan_request(&workers.tx, 0, left_pane.current_tab_mut(), &config);
         let now = Instant::now();
-        Self {
+        let right_started = if config.dual_pane {
+            send_scan_request(&workers.tx, 1, right_pane.current_tab_mut(), &config);
+            Some(now)
+        } else {
+            None
+        };
+
+        let terminal = TerminalDrawerState {
+            height: config.terminal_default_height,
+            ..Default::default()
+        };
+
+        let app = Self {
             config,
             palette,
             workers,
             left_pane,
             right_pane,
-            active_pane: 0,
+            active_pane,
             drives: Vec::new(),
             known_folders: Vec::new(),
             transfers: Vec::new(),
@@ -167,26 +267,60 @@ impl VeloApp {
             preview: None,
             tools,
             modal,
-            terminal: TerminalDrawerState::default(),
+            terminal,
             status_message: None,
             next_id,
             latest_preview_req: 0,
-            scan_started: [Some(now), None],
-            closed_tabs: Vec::new(),
+            last_batch_collision_req: 0,
+            last_prop_multi_req: 0,
+            scan_started: [Some(now), right_started],
+            last_scan_dispatched: [Some(now), right_started],
             dwm_applied_once: false,
-            tree_tx,
-            tree_rx,
+            dual_pane_ratio: 0.5,
+            config_dirty_since: None,
+            last_viewport_size: None,
+            async_ev_tx,
+            async_ev_rx,
+            kbd_context_menu: None,
             screenshot_path: cli.screenshot,
             screenshot_frames_left: 12,
             screenshot_requested: false,
             pending_select_file: cli.select_file,
-        }
+        };
+        app.sync_quick_jump_state(&cc.egui_ctx);
+        app
     }
 
     fn alloc_id(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         id
+    }
+
+    fn mark_config_dirty(&mut self) {
+        self.config_dirty_since = Some(Instant::now());
+    }
+
+    fn flush_config_async(&mut self) {
+        self.config_dirty_since = None;
+        let _ = self.workers.tx.send(WorkerRequest::SaveConfigAsync {
+            config: Box::new(self.config.clone()),
+        });
+    }
+
+    fn reapply_theme_and_worker_config(&mut self, ctx: &egui::Context) {
+        sync_worker_config(&self.config);
+        self.palette = apply_theme_from_config(ctx, &self.config);
+        windows_api::set_dark_titlebar(0, self.config.theme.is_dark());
+    }
+
+    fn push_undo(&mut self, action: UndoAction) {
+        self.undo_stack.push(action);
+        let limit = self.config.undo_history_limit.clamp(10, 500);
+        if self.undo_stack.len() > limit {
+            let excess = self.undo_stack.len() - limit;
+            self.undo_stack.drain(0..excess);
+        }
     }
 
     fn step_quick_look_selection(&mut self, delta: isize) -> Option<PathBuf> {
@@ -217,6 +351,8 @@ impl VeloApp {
         tab.selected.insert(next_path.clone());
         tab.cursor_index = Some(next_vis);
         tab.anchor_index = Some(next_vis);
+        tab.scroll_to_cursor = true;
+        tab.recompute_selected_bytes();
         Some(next_path)
     }
 
@@ -245,21 +381,18 @@ impl VeloApp {
     }
 
     fn trigger_scan(&mut self, pane_id: usize) {
-        let show_hidden = self.config.show_hidden;
-        let tab = self.pane_mut(pane_id).current_tab_mut();
-        tab.loading = true;
-        tab.error = None;
-        let tab_id = tab.id;
-        let path = tab.path.clone();
+        let cfg = &self.config;
+        let tab = if pane_id == 0 {
+            self.left_pane.current_tab_mut()
+        } else {
+            self.right_pane.current_tab_mut()
+        };
+        send_scan_request(&self.workers.tx, pane_id, tab, cfg);
+        let now = Instant::now();
         if pane_id < 2 {
-            self.scan_started[pane_id] = Some(Instant::now());
+            self.scan_started[pane_id] = Some(now);
+            self.last_scan_dispatched[pane_id] = Some(now);
         }
-        let _ = self.workers.tx.send(WorkerRequest::ScanDir {
-            pane_id,
-            tab_id,
-            path,
-            show_hidden,
-        });
     }
 
     fn navigate_pane(&mut self, pane_id: usize, target: PathBuf, record_history: bool) {
@@ -273,6 +406,10 @@ impl VeloApp {
             let tab = pane.current_tab_mut();
             if record_history {
                 tab.back_history.push(prev_path);
+                if tab.back_history.len() > MAX_BACK_HISTORY {
+                    let excess = tab.back_history.len() - MAX_BACK_HISTORY;
+                    tab.back_history.drain(0..excess);
+                }
                 tab.forward_history.clear();
             }
             tab.path = target.clone();
@@ -285,10 +422,11 @@ impl VeloApp {
             pane.address_input = target.display().to_string();
         }
         self.config.recent_paths.retain(|p| p != &target);
-        self.config.recent_paths.insert(0, target.clone());
-        if self.config.recent_paths.len() > 40 {
-            self.config.recent_paths.truncate(40);
+        self.config.recent_paths.insert(0, target);
+        if self.config.recent_paths.len() > MAX_RECENT_PATHS {
+            self.config.recent_paths.truncate(MAX_RECENT_PATHS);
         }
+        self.mark_config_dirty();
         self.trigger_scan(pane_id);
     }
 
@@ -297,9 +435,10 @@ impl VeloApp {
         pool.extend(self.known_folders.iter().map(|(_, p)| p.clone()));
         pool.extend(self.config.recent_paths.iter().cloned());
 
+        let lang = self.config.language;
         let shared = shared_state(ctx);
         let mut g = shared.lock().unwrap();
-        g.autocomplete_paths = pool;
+        g.set_autocomplete_paths(pool);
         g.quick_jump_recent = self.config.recent_paths.clone();
         g.quick_jump_pinned = self
             .config
@@ -311,15 +450,22 @@ impl VeloApp {
         g.quick_jump_drives = self
             .drives
             .iter()
-            .map(|d| (format!("{} ({})", d.label, d.letter), d.path.clone()))
+            .map(|d| {
+                let lbl = if d.label.trim().is_empty() {
+                    tr(lang, "sidebar.local_disk")
+                } else {
+                    d.label.as_str()
+                };
+                (format!("{lbl} ({})", d.letter), d.path.clone())
+            })
             .collect();
     }
 
-    fn push_toast(&self, ctx: &egui::Context, message: impl Into<String>, kind: crate::ui::ToastKind) {
+    fn push_toast(&self, ctx: &egui::Context, message: impl Into<String>, kind: ToastKind) {
         let msg = message.into();
         let shared = shared_state(ctx);
         let mut g = shared.lock().unwrap();
-        g.toasts.push(crate::ui::ToastItem {
+        g.toasts.push(ToastItem {
             message: msg,
             kind,
             created_at: Instant::now(),
@@ -331,395 +477,786 @@ impl VeloApp {
     }
 
     fn request_preview_for(&mut self, path: PathBuf) {
+        if self.config.skip_cloud_placeholders {
+            if let Some(entry) = self.find_cached_entry(&path) {
+                if entry.attributes.is_cloud_only() {
+                    self.preview = Some(PreviewData {
+                        path,
+                        file_size: entry.size,
+                        content: PreviewContent::Empty,
+                    });
+                    return;
+                }
+            }
+        }
         let req_id = self.alloc_id();
         self.latest_preview_req = req_id;
-        let _ = self.workers.tx.send(WorkerRequest::LoadPreview {
+        let max_bytes = self.config.preview_max_kb.clamp(64, 4096) * 1024;
+        let _ = self.workers.tx.send(WorkerRequest::LoadPreviewConfigured {
             request_id: req_id,
             path,
-            max_bytes: 512 * 1024,
+            max_bytes,
+            syntax_theme: self.config.syntax_theme.clone(),
+            hex_fallback: self.config.preview_hex_fallback,
         });
     }
 
+    fn find_cached_entry(&self, path: &Path) -> Option<FileEntry> {
+        for pane in [&self.left_pane, &self.right_pane] {
+            for tab in &pane.tabs {
+                if let Some(found) = tab.entries.iter().find(|e| e.path == path) {
+                    return Some(found.clone());
+                }
+            }
+        }
+        None
+    }
+
+    fn dispatch_batch_rename_preview(&mut self) {
+        let targets = selected_or_all_entries(self.active_pane_ref().current_tab());
+        self.tools.rename_previews = batch_rename::preview_batch_rename_fast(
+            &targets,
+            std::slice::from_ref(&self.tools.rename_rules),
+        );
+        self.tools.rename_external_collisions.clear();
+        let check_paths: Vec<PathBuf> = self
+            .tools
+            .rename_previews
+            .iter()
+            .filter(|p| p.changed && !p.is_invalid)
+            .map(|p| p.new_path.clone())
+            .collect();
+        if !check_paths.is_empty() {
+            let req_id = self.alloc_id();
+            self.last_batch_collision_req = req_id;
+            let _ = self
+                .workers
+                .tx
+                .send(WorkerRequest::CheckBatchRenameCollisions {
+                    request_id: req_id,
+                    paths: check_paths,
+                });
+        }
+    }
+
+    fn open_single_or_archive(&mut self, pane_id: usize, path: PathBuf) {
+        let cached = self.find_cached_entry(&path);
+        let is_dir = cached.as_ref().map_or_else(|| path.is_dir(), |e| e.is_dir());
+        if is_dir {
+            self.navigate_pane(pane_id, path, true);
+            return;
+        }
+        let is_zip = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+        if self.config.open_archives_internally && is_zip {
+            self.open_archive_in_tool(path);
+            return;
+        }
+        if let Err(e) = windows_api::shell_open(&path) {
+            self.status_message = Some(e);
+        }
+    }
+
+    fn open_archive_in_tool(&mut self, path: PathBuf) {
+        let job_id = self.alloc_id();
+        self.tools.active_tool = Some(ActiveTool::Archive);
+        self.tools.archive_path = Some(path.clone());
+        self.tools.archive_filter.clear();
+        self.tools.archive_selected.clear();
+        self.tools.archive_overwrite_policy = self.config.default_conflict_policy;
+        self.tools.archive_extract_dest = path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.active_pane_ref().current_tab().path.clone());
+        let _ = self.workers.tx.send(WorkerRequest::ListArchive {
+            job_id,
+            archive_path: path,
+        });
+    }
+
+    fn paste_clipboard_into(&mut self, ctx: &egui::Context, dest: PathBuf) {
+        match windows_api::clipboard_get_files() {
+            Ok((sources, is_cut)) if !sources.is_empty() => {
+                let kind = if is_cut {
+                    let shared = shared_state(ctx);
+                    let mut g = shared.lock().unwrap();
+                    g.clear_cut_paths();
+                    g.clipboard_count = 0;
+                    g.clipboard_is_cut = false;
+                    TransferKind::Move
+                } else {
+                    TransferKind::Copy
+                };
+                self.enqueue_transfer(kind, sources, dest);
+            }
+            Ok(_) => {}
+            Err(e) => self.push_toast(ctx, e, ToastKind::Error),
+        }
+    }
+
+    fn maybe_pop_next_conflict(&mut self, ctx: &egui::Context) {
+        if self.modal.is_none() {
+            if let Some(next) = shared_state(ctx).lock().unwrap().pop_conflict() {
+                self.modal = Some(ActiveModal::TransferConflict {
+                    conflict: next,
+                    apply_to_all: false,
+                });
+            }
+        }
+    }
+
     fn drain_worker_events(&mut self, ctx: &egui::Context) {
-        // Drain lazy directory tree children
-        while let Ok((parent, dirs)) = self.tree_rx.try_recv() {
-            let shared = shared_state(ctx);
-            let mut g = shared.lock().unwrap();
-            g.tree_loading.remove(&parent);
-            g.tree_children.insert(parent, dirs);
+        let active_tag_filter = shared_state(ctx).lock().unwrap().active_tag_filter;
+
+        let mut incoming: Vec<WorkerEvent> = Vec::new();
+        while let Ok(ev) = self.workers.rx.try_recv() {
+            incoming.push(ev);
+        }
+        while let Ok(ev) = self.async_ev_rx.try_recv() {
+            incoming.push(ev);
         }
 
-        let active_tag_filter = {
-            let shared = shared_state(ctx);
-            let g = shared.lock().unwrap();
-            g.active_tag_filter
-        };
+        for ev in incoming {
+            self.handle_worker_event(ctx, ev, active_tag_filter);
+        }
+    }
 
-        while let Ok(ev) = self.workers.rx.try_recv() {
-            match ev {
-                WorkerEvent::DrivesLoaded {
-                    drives,
-                    known_folders,
-                } => {
-                    self.drives = drives;
-                    self.known_folders = known_folders;
-                    self.sync_quick_jump_state(ctx);
+    fn handle_worker_event(
+        &mut self,
+        ctx: &egui::Context,
+        ev: WorkerEvent,
+        active_tag_filter: Option<TagColor>,
+    ) {
+        let lang = self.config.language;
+        match ev {
+            WorkerEvent::DrivesLoaded {
+                drives,
+                known_folders,
+            } => {
+                self.drives = drives;
+                self.known_folders = known_folders;
+                self.sync_quick_jump_state(ctx);
+            }
+            WorkerEvent::TreeChildrenLoaded { parent, children } => {
+                shared_state(ctx)
+                    .lock()
+                    .unwrap()
+                    .set_tree_children(parent, children);
+            }
+            WorkerEvent::SiblingDirsLoaded {
+                pane_id,
+                tab_id,
+                parent,
+                siblings,
+            } => {
+                if self.pane_ref(pane_id).current_tab().id == tab_id {
+                    let shared = shared_state(ctx);
+                    let mut g = shared.lock().unwrap();
+                    if g.sibling_dirs.len() >= MAX_SIBLING_CACHE && !g.sibling_dirs.contains_key(&parent) {
+                        if let Some(old_k) = g.sibling_dirs.keys().next().cloned() {
+                            g.sibling_dirs.remove(&old_k);
+                        }
+                    }
+                    g.sibling_dirs.insert(parent, siblings);
                 }
-                WorkerEvent::DirLoaded {
-                    pane_id,
-                    tab_id,
-                    path,
-                    mut entries,
-                    git_branch,
-                } => {
-                    if pane_id < 2 {
-                        if let Some(started) = self.scan_started[pane_id].take() {
-                            let ms = started.elapsed().as_secs_f32() * 1000.0;
-                            let shared = shared_state(ctx);
-                            shared.lock().unwrap().scan_latency_ms[pane_id] = Some(ms);
-                        }
-                    }
-
-                    for e in &mut entries {
-                        if let Some(tag) = self.config.tags.get(&e.path) {
-                            e.tag = Some(*tag);
-                        }
-                    }
-
-                    let folders_first = self.config.folders_first;
-                    let is_active_pane = pane_id == self.active_pane;
-                    let mut first_preview_candidate: Option<PathBuf> = None;
-                    let mut selected_initial: Option<PathBuf> = None;
-                    let pending_sel = self.pending_select_file.clone();
-
-                    {
-                        let pane = self.pane_mut(pane_id);
-                        if !pane.address_editing && pane.current_tab().id == tab_id {
-                            pane.address_input = path.display().to_string();
-                        }
-                        if let Some(tab) = pane.tabs.iter_mut().find(|t| t.id == tab_id) {
-                            tab.path = path.clone();
-                            tab.title = dir_title(&path);
-                            tab.entries = entries;
-                            tab.git_branch = git_branch;
-                            tab.loading = false;
-                            tab.error = None;
-                            sort_and_filter_tab(tab, folders_first, active_tag_filter);
-                            if let Some(ref target_sel) = pending_sel {
-                                if let Some(vis_pos) = tab
-                                    .filtered_indices
-                                    .iter()
-                                    .position(|&idx| tab.entries[idx].path == *target_sel)
-                                {
-                                    tab.selected.clear();
-                                    tab.selected.insert(target_sel.clone());
-                                    tab.anchor_index = Some(vis_pos);
-                                    tab.cursor_index = Some(vis_pos);
-                                    selected_initial = Some(target_sel.clone());
-                                }
-                            }
-                            if let Some(&first_idx) = tab.filtered_indices.first() {
-                                first_preview_candidate = Some(tab.entries[first_idx].path.clone());
-                            }
-                        }
-                    }
-
-                    if selected_initial.is_some() {
-                        self.pending_select_file = None;
-                        if is_active_pane && self.config.show_preview {
-                            if let Some(sel) = selected_initial {
-                                self.request_preview_for(sel);
-                            }
-                        }
-                    } else if is_active_pane && self.config.show_preview && self.preview.is_none() {
-                        if let Some(p) = first_preview_candidate {
-                            self.request_preview_for(p);
-                        }
-                    }
-
-                    if is_active_pane && self.tools.active_tool == Some(ActiveTool::BatchRename) {
-                        let tab = self.active_pane_ref().current_tab();
-                        let targets = selected_or_all_entries(tab);
-                        self.tools.rename_previews = batch_rename::preview_batch_rename(
-                            &targets,
-                            std::slice::from_ref(&self.tools.rename_rules),
-                        );
+            }
+            WorkerEvent::DirLoaded {
+                pane_id,
+                tab_id,
+                path,
+                mut entries,
+                git_branch,
+            } => {
+                if pane_id < 2 {
+                    if let Some(started) = self.scan_started[pane_id].take() {
+                        let ms = started.elapsed().as_secs_f32() * 1000.0;
+                        shared_state(ctx).lock().unwrap().scan_latency_ms[pane_id] = Some(ms);
                     }
                 }
-                WorkerEvent::GitStatusUpdated {
-                    pane_id,
-                    path,
-                    branch,
-                    statuses,
-                } => {
+
+                for e in &mut entries {
+                    if let Some(tag) = self.config.tags.get(&e.path) {
+                        e.tag = Some(*tag);
+                    }
+                }
+
+                let folders_first = self.config.folders_first;
+                let natural_sort = self.config.natural_sort;
+                let auto_folder_mode = self.config.auto_folder_sizes;
+                let is_active_pane = pane_id == self.active_pane;
+                let mut first_preview_candidate: Option<PathBuf> = None;
+                let mut selected_initial: Option<PathBuf> = None;
+                let pending_sel = self.pending_select_file.clone();
+                let mut auto_dirs_to_compute: Vec<PathBuf> = Vec::new();
+
+                {
                     let pane = self.pane_mut(pane_id);
-                    for tab in &mut pane.tabs {
-                        if tab.path == path {
-                            tab.git_branch = branch.clone();
-                            for entry in &mut tab.entries {
-                                if let Some(st) = statuses.get(&entry.path) {
-                                    entry.git_status = Some(*st);
-                                }
+                    if !pane.address_editing && pane.current_tab().id == tab_id {
+                        pane.address_input = path.display().to_string();
+                    }
+                    if let Some(tab) = pane.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.path = path.clone();
+                        tab.title = dir_title(&path);
+                        let worker_already_sorted = natural_sort
+                            && (tab.sort_column != SortColumn::Size || tab.folder_sizes.is_empty());
+                        tab.set_entries(entries);
+                        tab.git_branch = git_branch;
+                        tab.loading = false;
+                        tab.error = None;
+                        if worker_already_sorted {
+                            filter_tab_only(tab, active_tag_filter);
+                        } else {
+                            sort_and_filter_tab(tab, folders_first, natural_sort, active_tag_filter);
+                        }
+                        if let Some(ref target_sel) = pending_sel {
+                            if let Some(vis_pos) = tab
+                                .filtered_indices
+                                .iter()
+                                .position(|&idx| tab.entries[idx].path == *target_sel)
+                            {
+                                tab.selected.clear();
+                                tab.selected.insert(target_sel.clone());
+                                tab.anchor_index = Some(vis_pos);
+                                tab.cursor_index = Some(vis_pos);
+                                selected_initial = Some(target_sel.clone());
+                            }
+                        }
+                        if let Some(&first_idx) = tab.filtered_indices.first() {
+                            first_preview_candidate = Some(tab.entries[first_idx].path.clone());
+                        }
+                        if auto_folder_mode != AutoFolderSizeMode::Off {
+                            let limit = if auto_folder_mode == AutoFolderSizeMode::VisibleSmallOnly {
+                                tab.last_viewport_rows.max(24)
+                            } else {
+                                usize::MAX
+                            };
+                            auto_dirs_to_compute = tab
+                                .filtered_indices
+                                .iter()
+                                .filter_map(|&idx| {
+                                    let e = &tab.entries[idx];
+                                    (e.is_dir() && !tab.folder_sizes.contains_key(&e.path))
+                                        .then(|| e.path.clone())
+                                })
+                                .take(limit)
+                                .collect();
+                        }
+                    }
+                }
+
+                if !auto_dirs_to_compute.is_empty() {
+                    let _ = self.workers.tx.send(WorkerRequest::ComputeFolderSizes {
+                        pane_id,
+                        tab_id,
+                        dirs: auto_dirs_to_compute,
+                    });
+                }
+
+                if selected_initial.is_some() {
+                    self.pending_select_file = None;
+                    if is_active_pane && self.config.show_preview {
+                        if let Some(sel) = selected_initial {
+                            self.request_preview_for(sel);
+                        }
+                    }
+                } else if is_active_pane && self.config.show_preview && self.preview.is_none() {
+                    if let Some(p) = first_preview_candidate {
+                        self.request_preview_for(p);
+                    }
+                }
+
+                if is_active_pane && self.tools.active_tool == Some(ActiveTool::BatchRename) {
+                    self.dispatch_batch_rename_preview();
+                }
+            }
+            WorkerEvent::GitStatusUpdated {
+                pane_id,
+                path,
+                branch,
+                statuses,
+            } => {
+                let pane = self.pane_mut(pane_id);
+                for tab in &mut pane.tabs {
+                    if tab.path == path {
+                        tab.git_branch = branch.clone();
+                        let has_updates = tab
+                            .entries
+                            .iter()
+                            .any(|e| statuses.contains_key(&e.path) || e.git_status.is_some());
+                        if has_updates {
+                            for entry in tab.entries_mut() {
+                                entry.git_status = statuses.get(&entry.path).copied();
                             }
                         }
                     }
                 }
-                WorkerEvent::DirChanged { pane_id, path } => {
-                    if self.pane_ref(pane_id).current_tab().path == path {
-                        self.trigger_scan(pane_id);
-                    }
+            }
+            WorkerEvent::DirChanged { pane_id, path } => {
+                let recently_dispatched = pane_id < 2
+                    && self.last_scan_dispatched[pane_id]
+                        .is_some_and(|t| t.elapsed() < Duration::from_millis(180));
+                if !recently_dispatched && self.pane_ref(pane_id).current_tab().path == path {
+                    self.trigger_scan(pane_id);
                 }
-                WorkerEvent::PreviewLoaded { request_id, data } => {
-                    if request_id == self.latest_preview_req || self.preview.is_none() {
-                        self.preview = Some(data);
-                    }
+            }
+            WorkerEvent::PreviewLoaded { request_id, data } => {
+                if request_id == self.latest_preview_req || self.preview.is_none() {
+                    self.preview = Some(data);
                 }
-                WorkerEvent::TransferProgress { job } => {
-                    if let Some(existing) = self.transfers.iter_mut().find(|j| j.id == job.id) {
-                        *existing = job;
-                    } else {
-                        self.transfers.push(job);
-                    }
+            }
+            WorkerEvent::TransferProgress { job } => {
+                if let Some(existing) = self.transfers.iter_mut().find(|j| j.id == job.id) {
+                    *existing = job;
+                } else {
+                    self.transfers.push(job);
+                    self.prune_completed_transfers(ctx);
                 }
-                WorkerEvent::TransferConflict { conflict } => {
+            }
+            WorkerEvent::TransferConflict { conflict } => {
+                if self.modal.is_none() {
                     self.modal = Some(ActiveModal::TransferConflict {
                         conflict,
                         apply_to_all: false,
                     });
+                } else {
+                    shared_state(ctx).lock().unwrap().enqueue_conflict(conflict);
                 }
-                WorkerEvent::TransferFinished {
-                    job_id,
-                    undo_action,
-                    error,
-                } => {
-                    if let Some(existing) = self.transfers.iter_mut().find(|j| j.id == job_id) {
-                        existing.state = if error.is_some() {
-                            TransferState::Failed
-                        } else {
-                            TransferState::Completed
-                        };
+            }
+            WorkerEvent::TransferFinished {
+                job_id,
+                undo_action,
+                error,
+            } => {
+                if let Some(existing) = self.transfers.iter_mut().find(|j| j.id == job_id) {
+                    existing.state = if error.is_some() {
+                        TransferState::Failed
+                    } else {
+                        TransferState::Completed
+                    };
+                }
+                if let Some(undo) = undo_action {
+                    self.push_undo(undo);
+                    self.redo_stack.clear();
+                }
+                if let Some(err) = error {
+                    shared_state(ctx)
+                        .lock()
+                        .unwrap()
+                        .transfer_errors
+                        .insert(job_id, err.clone());
+                    self.push_toast(ctx, err, ToastKind::Error);
+                }
+                self.prune_completed_transfers(ctx);
+                self.trigger_scan(0);
+                if self.config.dual_pane {
+                    self.trigger_scan(1);
+                }
+            }
+            WorkerEvent::OperationComplete {
+                pane_id,
+                message,
+                undo_action,
+            } => {
+                self.push_toast(ctx, message, ToastKind::Success);
+                if let Some(undo) = undo_action {
+                    self.push_undo(undo);
+                    self.redo_stack.clear();
+                }
+                self.trigger_scan(pane_id);
+                if self.config.dual_pane {
+                    self.trigger_scan(1 - pane_id);
+                }
+            }
+            WorkerEvent::UndoComplete {
+                pane_id,
+                message,
+                redo_action,
+            } => {
+                self.push_toast(ctx, message, ToastKind::Info);
+                if let Some(redo) = redo_action {
+                    self.redo_stack.push(redo);
+                }
+                self.trigger_scan(pane_id);
+                if self.config.dual_pane {
+                    self.trigger_scan(1 - pane_id);
+                }
+            }
+            WorkerEvent::RedoComplete {
+                pane_id,
+                message,
+                undo_action,
+            } => {
+                self.push_toast(ctx, message, ToastKind::Info);
+                if let Some(undo) = undo_action {
+                    self.push_undo(undo);
+                }
+                self.trigger_scan(pane_id);
+                if self.config.dual_pane {
+                    self.trigger_scan(1 - pane_id);
+                }
+            }
+            WorkerEvent::DirSizeComputed {
+                path,
+                total_bytes,
+                file_count,
+                dir_count,
+                ..
+            } => {
+                if let Some(ActiveModal::Properties {
+                    entry,
+                    dir_stats,
+                    computing_dir_size,
+                    ..
+                }) = &mut self.modal
+                {
+                    if entry.path == path {
+                        *dir_stats = Some((total_bytes, file_count, dir_count));
+                        *computing_dir_size = false;
                     }
-                    if let Some(undo) = undo_action {
-                        self.undo_stack.push(undo);
-                        self.redo_stack.clear();
+                }
+            }
+            WorkerEvent::MultiDirSizeComputed {
+                request_id,
+                total_bytes,
+                file_count,
+                dir_count,
+            } => {
+                if request_id == self.last_prop_multi_req {
+                    if let Some(ActiveModal::PropertiesMulti(agg)) = &mut self.modal {
+                        agg.total_bytes = total_bytes;
+                        agg.file_count = file_count;
+                        agg.dir_count = dir_count;
+                        agg.computing_size = false;
                     }
-                    if let Some(err) = error {
-                        self.status_message = Some(err);
+                }
+            }
+            WorkerEvent::FolderSizeUpdated {
+                pane_id,
+                tab_id,
+                path,
+                total_bytes,
+            } => {
+                let folders_first = self.config.folders_first;
+                let natural_sort = self.config.natural_sort;
+                let pane = self.pane_mut(pane_id);
+                if let Some(tab) = pane.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.folder_sizes.insert(path, total_bytes);
+                    if tab.sort_column == SortColumn::Size {
+                        sort_and_filter_tab(tab, folders_first, natural_sort, active_tag_filter);
+                    } else {
+                        tab.recompute_cached_stats();
                     }
+                }
+            }
+            WorkerEvent::BatchRenameCollisionsChecked {
+                request_id,
+                external_collisions,
+            } => {
+                if request_id == self.last_batch_collision_req {
+                    self.tools.rename_external_collisions =
+                        external_collisions.into_iter().collect();
+                }
+            }
+            WorkerEvent::AttributesUpdated {
+                pane_id,
+                path,
+                attributes,
+                error,
+            } => {
+                if let Some(ActiveModal::Properties {
+                    entry,
+                    attributes_error,
+                    ..
+                }) = &mut self.modal
+                {
+                    if entry.path == path {
+                        entry.attributes = attributes;
+                        *attributes_error = error;
+                    }
+                }
+                let pane = self.pane_mut(pane_id);
+                for tab in &mut pane.tabs {
+                    if tab.entries.iter().any(|e| e.path == path) {
+                        for e in tab.entries_mut() {
+                            if e.path == path {
+                                e.attributes = attributes;
+                            }
+                        }
+                    }
+                }
+            }
+            WorkerEvent::RecycleBinLoaded { items } => {
+                if let Some(ActiveModal::RecycleBin {
+                    items: slot,
+                    loading,
+                    ..
+                }) = &mut self.modal
+                {
+                    *slot = items;
+                    *loading = false;
+                }
+            }
+            WorkerEvent::SearchHit { job_id, hit } => {
+                if self.tools.search_job_id == Some(job_id) {
+                    self.tools.search_hits.push(hit);
+                }
+            }
+            WorkerEvent::SearchFinished { job_id, total_hits } => {
+                if self.tools.search_job_id == Some(job_id) {
+                    self.tools.search_running = false;
+                    self.push_toast(
+                        ctx,
+                        format!("{}: {total_hits}", tr(lang, "search.hits")),
+                        ToastKind::Info,
+                    );
+                }
+            }
+            WorkerEvent::DiskUsageFinished { job_id, root } => {
+                if self.tools.treemap_job_id == Some(job_id) {
+                    self.tools.treemap_focus_path = Some(root.path.clone());
+                    self.tools.treemap_root = Some(root);
+                    self.tools.treemap_scanning = false;
+                }
+            }
+            WorkerEvent::DuplicatesProgress {
+                job_id,
+                stage,
+                processed,
+                total,
+            } => {
+                if self.tools.dup_job_id == Some(job_id) {
+                    self.tools.dup_stage = stage;
+                    self.tools.dup_progress = (processed, total);
+                }
+            }
+            WorkerEvent::DuplicatesFinished { job_id, groups } => {
+                if self.tools.dup_job_id == Some(job_id) {
+                    self.tools.dup_groups = groups;
+                    self.tools.dup_scanning = false;
+                }
+            }
+            WorkerEvent::ArchiveListed {
+                archive_path,
+                entries,
+                ..
+            } => {
+                self.tools.archive_path = Some(archive_path);
+                self.tools.archive_entries = entries;
+            }
+            WorkerEvent::ArchiveFinished { message, .. } => {
+                self.push_toast(ctx, message, ToastKind::Success);
+                self.trigger_scan(self.active_pane);
+                if self.config.dual_pane {
+                    self.trigger_scan(1 - self.active_pane);
+                }
+            }
+            WorkerEvent::DirDiffFinished { items, .. } => {
+                self.tools.diff_items = items;
+                self.tools.diff_running = false;
+            }
+            WorkerEvent::HashesComputed { hashes, .. } => {
+                if let Some(ActiveModal::Properties {
+                    entry,
+                    hashes: slot,
+                    computing_hashes,
+                    ..
+                }) = &mut self.modal
+                {
+                    if entry.path == hashes.path {
+                        *slot = Some(hashes);
+                        *computing_hashes = false;
+                    }
+                }
+            }
+            WorkerEvent::TerminalOutput {
+                command,
+                output,
+                is_error,
+                ..
+            } => {
+                self.terminal.log.push((command, output, is_error));
+                if self.terminal.log.len() > 200 {
+                    let excess = self.terminal.log.len() - 200;
+                    self.terminal.log.drain(..excess);
+                }
+                self.terminal.running = false;
+                if self.terminal.open {
+                    self.terminal.focus_input = true;
+                }
+            }
+            WorkerEvent::ConfigSaved { result } => {
+                if let Err(err) = result {
+                    self.push_toast(ctx, err, ToastKind::Error);
+                }
+            }
+            WorkerEvent::ConfigExported { path, result } => match result {
+                Ok(()) => {
+                    let p_str = path.display().to_string();
+                    self.push_toast(
+                        ctx,
+                        tr_fmt(lang, "toast.config_exported", &[("path", &p_str)]),
+                        ToastKind::Success,
+                    );
+                }
+                Err(err) => self.push_toast(ctx, err, ToastKind::Error),
+            },
+            WorkerEvent::ConfigImported { path, result } => match result {
+                Ok(new_cfg) => {
+                    self.config = (*new_cfg).sanitized();
+                    self.terminal.height = self.config.terminal_default_height;
+                    self.reapply_theme_and_worker_config(ctx);
                     self.trigger_scan(0);
                     if self.config.dual_pane {
                         self.trigger_scan(1);
                     }
+                    self.flush_config_async();
+                    let p_str = path.display().to_string();
+                    self.push_toast(
+                        ctx,
+                        tr_fmt(self.config.language, "toast.config_imported", &[("path", &p_str)]),
+                        ToastKind::Success,
+                    );
                 }
-                WorkerEvent::OperationComplete {
-                    pane_id,
+                Err(err) => self.push_toast(ctx, err, ToastKind::Error),
+            },
+            WorkerEvent::SystemIntegrationStatusLoaded { status } => {
+                let shared = shared_state(ctx);
+                let mut g = shared.lock().unwrap();
+                g.system_status = Some(status);
+                g.system_status_loading = false;
+            }
+            WorkerEvent::SystemIntegrationActionFinished {
+                message,
+                status,
+                is_error,
+            } => {
+                {
+                    let shared = shared_state(ctx);
+                    let mut g = shared.lock().unwrap();
+                    g.system_status = Some(status);
+                    g.system_status_loading = false;
+                }
+                self.push_toast(
+                    ctx,
                     message,
-                    undo_action,
-                } => {
-                    self.status_message = Some(message);
-                    if let Some(undo) = undo_action {
-                        self.undo_stack.push(undo);
-                        self.redo_stack.clear();
-                    }
-                    self.trigger_scan(pane_id);
-                    if self.config.dual_pane {
-                        let other = 1 - pane_id;
-                        self.trigger_scan(other);
-                    }
-                }
-                WorkerEvent::UndoComplete {
-                    pane_id,
-                    message,
-                    redo_action,
-                } => {
-                    self.status_message = Some(message);
-                    if let Some(redo) = redo_action {
-                        self.redo_stack.push(redo);
-                    }
-                    self.trigger_scan(pane_id);
-                    if self.config.dual_pane {
-                        self.trigger_scan(1 - pane_id);
-                    }
-                }
-                WorkerEvent::RedoComplete {
-                    pane_id,
-                    message,
-                    undo_action,
-                } => {
-                    self.status_message = Some(message);
-                    if let Some(undo) = undo_action {
-                        self.undo_stack.push(undo);
-                    }
-                    self.trigger_scan(pane_id);
-                    if self.config.dual_pane {
-                        self.trigger_scan(1 - pane_id);
-                    }
-                }
-                WorkerEvent::DirSizeComputed {
-                    path,
-                    total_bytes,
-                    file_count,
-                    dir_count,
-                    ..
-                } => {
-                    if let Some(ActiveModal::Properties {
-                        entry,
-                        dir_stats,
-                        computing_dir_size,
-                        ..
-                    }) = &mut self.modal
-                    {
-                        if entry.path == path {
-                            *dir_stats = Some((total_bytes, file_count, dir_count));
-                            *computing_dir_size = false;
-                        }
-                    }
-                }
-                WorkerEvent::FolderSizeUpdated {
-                    pane_id,
-                    tab_id,
-                    path,
-                    total_bytes,
-                } => {
-                    let folders_first = self.config.folders_first;
-                    let pane = self.pane_mut(pane_id);
-                    if let Some(tab) = pane.tabs.iter_mut().find(|t| t.id == tab_id) {
-                        tab.folder_sizes.insert(path, total_bytes);
-                        if tab.sort_column == SortColumn::Size {
-                            sort_and_filter_tab(tab, folders_first, active_tag_filter);
+                    if is_error {
+                        ToastKind::Error
+                    } else {
+                        ToastKind::Success
+                    },
+                );
+            }
+            WorkerEvent::Error {
+                pane_id,
+                tab_id,
+                context,
+                message,
+            } => {
+                self.push_toast(ctx, format!("{context}: {message}"), ToastKind::Error);
+                match context.as_str() {
+                    "ScanDir" => {
+                        if let Some(pid) = pane_id {
+                            let pane = self.pane_mut(pid);
+                            if let Some(tid) = tab_id {
+                                if let Some(tab) = pane.tabs.iter_mut().find(|t| t.id == tid) {
+                                    tab.loading = false;
+                                    tab.error = Some(message);
+                                }
+                            } else {
+                                let tab = pane.current_tab_mut();
+                                tab.loading = false;
+                                tab.error = Some(message);
+                            }
                         } else {
-                            tab.recompute_cached_stats();
+                            for p in [&mut self.left_pane, &mut self.right_pane] {
+                                for tab in &mut p.tabs {
+                                    if tab.loading {
+                                        tab.loading = false;
+                                        tab.error = Some(message.clone());
+                                    }
+                                }
+                            }
                         }
                     }
-                }
-                WorkerEvent::RecycleBinLoaded { items } => {
-                    if let Some(ActiveModal::RecycleBin {
-                        items: slot,
-                        loading,
-                        ..
-                    }) = &mut self.modal
-                    {
-                        *slot = items;
-                        *loading = false;
+                    "Search" => self.tools.search_running = false,
+                    "DiskUsage" => self.tools.treemap_scanning = false,
+                    "Duplicates" => self.tools.dup_scanning = false,
+                    "CompareDirs" => self.tools.diff_running = false,
+                    "ListRecycleBin" | "RestoreRecycleItems" => {
+                        if let Some(ActiveModal::RecycleBin { loading, .. }) = &mut self.modal {
+                            *loading = false;
+                        }
                     }
-                }
-                WorkerEvent::SearchHit { job_id, hit } => {
-                    if self.tools.search_job_id == Some(job_id) {
-                        self.tools.search_hits.push(hit);
-                    }
-                }
-                WorkerEvent::SearchFinished { job_id, total_hits } => {
-                    if self.tools.search_job_id == Some(job_id) {
-                        self.tools.search_running = false;
-                        self.status_message = Some(format!("Search finished: {total_hits} hit(s)"));
-                    }
-                }
-                WorkerEvent::DiskUsageFinished { job_id, root } => {
-                    if self.tools.treemap_job_id == Some(job_id) {
-                        self.tools.treemap_focus_path = Some(root.path.clone());
-                        self.tools.treemap_root = Some(root);
-                        self.tools.treemap_scanning = false;
-                    }
-                }
-                WorkerEvent::DuplicatesProgress {
-                    job_id,
-                    stage,
-                    processed,
-                    total,
-                } => {
-                    if self.tools.dup_job_id == Some(job_id) {
-                        self.tools.dup_stage = stage;
-                        self.tools.dup_progress = (processed, total);
-                    }
-                }
-                WorkerEvent::DuplicatesFinished { job_id, groups } => {
-                    if self.tools.dup_job_id == Some(job_id) {
-                        self.tools.dup_groups = groups;
-                        self.tools.dup_scanning = false;
-                    }
-                }
-                WorkerEvent::ArchiveListed {
-                    archive_path,
-                    entries,
-                    ..
-                } => {
-                    self.tools.archive_path = Some(archive_path);
-                    self.tools.archive_entries = entries;
-                }
-                WorkerEvent::ArchiveFinished { message, .. } => {
-                    self.status_message = Some(message);
-                    self.trigger_scan(self.active_pane);
-                }
-                WorkerEvent::DirDiffFinished { items, .. } => {
-                    self.tools.diff_items = items;
-                    self.tools.diff_running = false;
-                }
-                WorkerEvent::HashesComputed { hashes, .. } => {
-                    if let Some(ActiveModal::Properties {
-                        entry,
-                        hashes: slot,
-                        computing_hashes,
-                        ..
-                    }) = &mut self.modal
-                    {
-                        if entry.path == hashes.path {
-                            *slot = Some(hashes);
+                    "ComputeHashes" => {
+                        if let Some(ActiveModal::Properties {
+                            computing_hashes, ..
+                        }) = &mut self.modal
+                        {
                             *computing_hashes = false;
                         }
                     }
-                }
-                WorkerEvent::TerminalOutput {
-                    command,
-                    output,
-                    is_error,
-                    ..
-                } => {
-                    self.terminal.log.push((command, output, is_error));
-                    if self.terminal.log.len() > 200 {
-                        let excess = self.terminal.log.len() - 200;
-                        self.terminal.log.drain(..excess);
-                    }
-                    self.terminal.running = false;
-                    if self.terminal.open {
-                        self.terminal.focus_input = true;
-                    }
-                }
-                WorkerEvent::Error { context, message } => {
-                    self.status_message = Some(format!("{context}: {message}"));
-                    if context == "ScanDir" {
-                        for p in [&mut self.left_pane, &mut self.right_pane] {
-                            let tab = p.current_tab_mut();
-                            if tab.loading {
-                                tab.loading = false;
-                                tab.error = Some(message.clone());
-                            }
+                    "ComputeDirSize" => {
+                        if let Some(ActiveModal::Properties {
+                            computing_dir_size, ..
+                        }) = &mut self.modal
+                        {
+                            *computing_dir_size = false;
                         }
-                    } else if context == "Search" {
-                        self.tools.search_running = false;
-                    } else if context == "DiskUsage" {
-                        self.tools.treemap_scanning = false;
-                    } else if context == "Duplicates" {
-                        self.tools.dup_scanning = false;
-                    } else if context == "CompareDirs" {
-                        self.tools.diff_running = false;
                     }
+                    _ => {}
                 }
             }
         }
     }
 
-    fn handle_actions(&mut self, ctx: &egui::Context, actions: Vec<UiAction>) {
-        let active_tag_filter = {
+    fn prune_completed_transfers(&mut self, ctx: &egui::Context) {
+        if self.transfers.len() <= MAX_TRANSFERS_HISTORY {
+            return;
+        }
+        let mut excess = self.transfers.len() - MAX_TRANSFERS_HISTORY;
+        let mut removed_ids = Vec::new();
+        self.transfers.retain(|job| {
+            if excess > 0
+                && matches!(
+                    job.state,
+                    TransferState::Completed | TransferState::Cancelled | TransferState::Failed
+                )
+            {
+                excess -= 1;
+                removed_ids.push(job.id);
+                false
+            } else {
+                true
+            }
+        });
+        if !removed_ids.is_empty() {
             let shared = shared_state(ctx);
-            let g = shared.lock().unwrap();
-            g.active_tag_filter
-        };
+            let mut g = shared.lock().unwrap();
+            for id in removed_ids {
+                g.transfer_errors.remove(&id);
+            }
+        }
+    }
+
+    fn handle_actions(&mut self, ctx: &egui::Context, actions: Vec<UiAction>) {
+        let active_tag_filter = shared_state(ctx).lock().unwrap().active_tag_filter;
 
         for action in actions {
+            let lang = self.config.language;
             match action {
-                UiAction::Navigate { pane_id, path } => {
+                UiAction::Navigate { pane_id, path }
+                | UiAction::NavigateSiblingFolder { pane_id, path } => {
                     self.active_pane = pane_id;
                     self.navigate_pane(pane_id, path, true);
+                }
+                UiAction::RequestSiblingDirs { pane_id, parent } => {
+                    let tab_id = self.pane_ref(pane_id).current_tab().id;
+                    let _ = self.workers.tx.send(WorkerRequest::ListSiblingDirs {
+                        pane_id,
+                        tab_id,
+                        parent,
+                    });
                 }
                 UiAction::NavigateBack(pane_id) => {
                     let prev = self.pane_mut(pane_id).current_tab_mut().back_history.pop();
@@ -753,66 +1290,157 @@ impl VeloApp {
                     }
                 }
                 UiAction::RefreshPane(pane_id) => {
+                    self.pane_mut(pane_id).current_tab_mut().folder_sizes.clear();
                     self.trigger_scan(pane_id);
                     let _ = self.workers.tx.send(WorkerRequest::RefreshDrives);
                 }
                 UiAction::FocusPane(pane_id) => {
-                    self.active_pane = pane_id;
+                    self.active_pane = pane_id.min(1);
+                }
+                UiAction::FocusBreadcrumbEdit(pane_id) => {
+                    self.active_pane = pane_id.min(1);
+                    shared_state(ctx).lock().unwrap().focus_address_pane = Some(pane_id);
                 }
                 UiAction::NewTab(pane_id) => {
                     let id = self.alloc_id();
                     let vm = self.config.default_view_mode;
+                    let sort_col = self.config.default_sort_col;
+                    let sort_dir = self.config.default_sort_dir;
                     let cur_path = self.pane_ref(pane_id).current_tab().path.clone();
                     let pane = self.pane_mut(pane_id);
-                    pane.tabs.push(TabState::new(id, cur_path, vm));
+                    let mut tab = TabState::new(id, cur_path, vm);
+                    tab.sort_column = sort_col;
+                    tab.sort_direction = sort_dir;
+                    pane.tabs.push(tab);
                     pane.active_tab = pane.tabs.len() - 1;
+                    pane.address_input = pane.current_tab().path.display().to_string();
                     self.trigger_scan(pane_id);
                 }
+                UiAction::DuplicateTab { pane_id, tab_idx } => {
+                    let id = self.alloc_id();
+                    let pane = self.pane_mut(pane_id);
+                    if let Some(src) = pane.tabs.get(tab_idx).cloned() {
+                        let mut dup = TabState::from_snapshot(id, &src.to_snapshot());
+                        dup.back_history = src.back_history;
+                        dup.forward_history = src.forward_history;
+                        dup.filter_text = src.filter_text;
+                        let insert_at = (tab_idx + 1).min(pane.tabs.len());
+                        pane.tabs.insert(insert_at, dup);
+                        pane.active_tab = insert_at;
+                        pane.address_input = pane.current_tab().path.display().to_string();
+                        self.trigger_scan(pane_id);
+                    }
+                }
                 UiAction::CloseTab { pane_id, tab_idx } => {
-                    let removed_path = {
+                    let closed_snap = {
                         let pane = self.pane_mut(pane_id);
                         if pane.tabs.len() > 1 && tab_idx < pane.tabs.len() {
                             let removed = pane.tabs.remove(tab_idx);
                             if pane.active_tab >= pane.tabs.len() {
                                 pane.active_tab = pane.tabs.len() - 1;
                             }
-                            let addr = pane.current_tab().path.display().to_string();
-                            pane.address_input = addr;
-                            Some(removed.path)
+                            pane.address_input = pane.current_tab().path.display().to_string();
+                            Some(removed.to_closed_snapshot(pane_id, tab_idx))
                         } else {
                             None
                         }
                     };
-                    if let Some(p) = removed_path {
-                        self.closed_tabs.push(p);
+                    if let Some(snap) = closed_snap {
+                        shared_state(ctx).lock().unwrap().push_closed_tab(snap);
                     }
                 }
                 UiAction::CloseActiveTab(pane_id) => {
                     let active_idx = self.pane_ref(pane_id).active_tab;
-                    let removed_path = {
+                    let closed_snap = {
                         let pane = self.pane_mut(pane_id);
                         if pane.tabs.len() > 1 && active_idx < pane.tabs.len() {
                             let removed = pane.tabs.remove(active_idx);
                             if pane.active_tab >= pane.tabs.len() {
                                 pane.active_tab = pane.tabs.len() - 1;
                             }
-                            let addr = pane.current_tab().path.display().to_string();
-                            pane.address_input = addr;
-                            Some(removed.path)
+                            pane.address_input = pane.current_tab().path.display().to_string();
+                            Some(removed.to_closed_snapshot(pane_id, active_idx))
                         } else {
                             None
                         }
                     };
-                    if let Some(p) = removed_path {
-                        self.closed_tabs.push(p);
+                    if let Some(snap) = closed_snap {
+                        shared_state(ctx).lock().unwrap().push_closed_tab(snap);
+                    }
+                }
+                UiAction::CloseOtherTabs { pane_id, keep_idx } => {
+                    let closed = {
+                        let pane = self.pane_mut(pane_id);
+                        if keep_idx < pane.tabs.len() && pane.tabs.len() > 1 {
+                            let kept = pane.tabs[keep_idx].clone();
+                            let mut snaps = Vec::new();
+                            for (idx, t) in pane.tabs.drain(..).enumerate() {
+                                if idx != keep_idx {
+                                    snaps.push(t.to_closed_snapshot(pane_id, idx));
+                                }
+                            }
+                            pane.tabs.push(kept);
+                            pane.active_tab = 0;
+                            pane.address_input = pane.current_tab().path.display().to_string();
+                            snaps
+                        } else {
+                            Vec::new()
+                        }
+                    };
+                    if !closed.is_empty() {
+                        let shared = shared_state(ctx);
+                        let mut g = shared.lock().unwrap();
+                        for s in closed {
+                            g.push_closed_tab(s);
+                        }
+                    }
+                }
+                UiAction::CloseTabsToRight { pane_id, from_idx } => {
+                    let closed = {
+                        let pane = self.pane_mut(pane_id);
+                        if from_idx + 1 < pane.tabs.len() {
+                            let mut snaps = Vec::new();
+                            let drained: Vec<_> = pane.tabs.drain((from_idx + 1)..).collect();
+                            for (offset, t) in drained.into_iter().enumerate() {
+                                snaps.push(t.to_closed_snapshot(pane_id, from_idx + 1 + offset));
+                            }
+                            if pane.active_tab >= pane.tabs.len() {
+                                pane.active_tab = pane.tabs.len() - 1;
+                            }
+                            pane.address_input = pane.current_tab().path.display().to_string();
+                            snaps
+                        } else {
+                            Vec::new()
+                        }
+                    };
+                    if !closed.is_empty() {
+                        let shared = shared_state(ctx);
+                        let mut g = shared.lock().unwrap();
+                        for s in closed {
+                            g.push_closed_tab(s);
+                        }
+                    }
+                }
+                UiAction::OpenTabInOtherPane { pane_id, tab_idx } => {
+                    let snap = self.pane_ref(pane_id).tabs.get(tab_idx).map(|t| t.to_snapshot());
+                    if let Some(ts) = snap {
+                        self.config.dual_pane = true;
+                        let target_pane = 1 - pane_id;
+                        let id = self.alloc_id();
+                        let tab = TabState::from_snapshot(id, &ts);
+                        let pane = self.pane_mut(target_pane);
+                        pane.tabs.push(tab);
+                        pane.active_tab = pane.tabs.len() - 1;
+                        pane.address_input = pane.current_tab().path.display().to_string();
+                        self.active_pane = target_pane;
+                        self.trigger_scan(target_pane);
                     }
                 }
                 UiAction::SelectTab { pane_id, tab_idx } => {
                     let pane = self.pane_mut(pane_id);
                     if tab_idx < pane.tabs.len() {
                         pane.active_tab = tab_idx;
-                        let addr = pane.current_tab().path.display().to_string();
-                        pane.address_input = addr;
+                        pane.address_input = pane.current_tab().path.display().to_string();
                     }
                 }
                 UiAction::NextTab(pane_id) => {
@@ -834,23 +1462,28 @@ impl VeloApp {
                     }
                 }
                 UiAction::ReopenClosedTab(pane_id) => {
-                    if let Some(path) = self.closed_tabs.pop() {
+                    let closed = shared_state(ctx).lock().unwrap().pop_closed_tab(pane_id);
+                    if let Some(snap) = closed {
                         let id = self.alloc_id();
-                        let vm = self.config.default_view_mode;
+                        let tab = TabState::from_closed_snapshot(id, &snap);
                         let pane = self.pane_mut(pane_id);
-                        pane.tabs.push(TabState::new(id, path, vm));
-                        pane.active_tab = pane.tabs.len() - 1;
+                        let insert_at = snap.tab_idx.min(pane.tabs.len());
+                        pane.tabs.insert(insert_at, tab);
+                        pane.active_tab = insert_at;
+                        pane.address_input = pane.current_tab().path.display().to_string();
                         self.trigger_scan(pane_id);
                     }
                 }
                 UiAction::SetFilter { pane_id, text } => {
                     let folders_first = self.config.folders_first;
+                    let natural_sort = self.config.natural_sort;
                     let tab = self.pane_mut(pane_id).current_tab_mut();
                     tab.filter_text = text;
-                    sort_and_filter_tab(tab, folders_first, active_tag_filter);
+                    sort_and_filter_tab(tab, folders_first, natural_sort, active_tag_filter);
                 }
                 UiAction::SetSort { pane_id, col } => {
                     let folders_first = self.config.folders_first;
+                    let natural_sort = self.config.natural_sort;
                     let tab = self.pane_mut(pane_id).current_tab_mut();
                     if tab.sort_column == col {
                         tab.sort_direction = tab.sort_direction.toggle();
@@ -858,11 +1491,12 @@ impl VeloApp {
                         tab.sort_column = col;
                         tab.sort_direction = SortDirection::Ascending;
                     }
-                    sort_and_filter_tab(tab, folders_first, active_tag_filter);
+                    sort_and_filter_tab(tab, folders_first, natural_sort, active_tag_filter);
                 }
                 UiAction::SetViewMode { pane_id, mode } => {
                     self.pane_mut(pane_id).current_tab_mut().view_mode = mode;
                     self.config.default_view_mode = mode;
+                    self.mark_config_dirty();
                 }
                 UiAction::SelectEntry {
                     pane_id,
@@ -922,6 +1556,10 @@ impl VeloApp {
                     for &idx in &tab.filtered_indices {
                         tab.selected.insert(tab.entries[idx].path.clone());
                     }
+                    if tab.cursor_index.is_none() && !tab.filtered_indices.is_empty() {
+                        tab.cursor_index = Some(0);
+                        tab.anchor_index = Some(0);
+                    }
                     tab.recompute_selected_bytes();
                 }
                 UiAction::ClearSelection(pane_id) => {
@@ -932,40 +1570,60 @@ impl VeloApp {
                     tab.cursor_index = None;
                 }
                 UiAction::OpenEntry { pane_id, path } => {
-                    if path.is_dir() {
-                        self.navigate_pane(pane_id, path, true);
-                    } else if let Err(e) = windows_api::shell_open(&path) {
-                        self.status_message = Some(e);
+                    self.open_single_or_archive(pane_id, path);
+                }
+                UiAction::OpenSelected(pane_id) => {
+                    let targets = selected_paths_ordered(self.pane_ref(pane_id));
+                    if targets.len() == 1 {
+                        self.open_single_or_archive(pane_id, targets[0].clone());
+                    } else if !targets.is_empty() {
+                        for p in targets {
+                            if let Err(e) = windows_api::shell_open(&p) {
+                                self.push_toast(ctx, e, ToastKind::Error);
+                            }
+                        }
+                    } else if let Some(p) = primary_target_path(self.pane_ref(pane_id).current_tab()) {
+                        self.open_single_or_archive(pane_id, p);
                     }
                 }
                 UiAction::OpenWith(path) => {
                     if let Err(e) = windows_api::shell_open_with(&path) {
-                        self.status_message = Some(e);
+                        self.push_toast(ctx, e, ToastKind::Error);
+                    }
+                }
+                UiAction::OpenSelectedWith(pane_id) => {
+                    if let Some(p) = primary_target_path(self.pane_ref(pane_id).current_tab()) {
+                        if let Err(e) = windows_api::shell_open_with(&p) {
+                            self.push_toast(ctx, e, ToastKind::Error);
+                        }
                     }
                 }
                 UiAction::RunAsAdmin(path) => {
                     if let Err(e) = windows_api::shell_run_as_admin(&path) {
-                        self.status_message = Some(e);
+                        self.push_toast(ctx, e, ToastKind::Error);
                     }
                 }
                 UiAction::OpenInTerminal(dir) => {
                     self.terminal.open = true;
                     self.terminal.focus_input = true;
                     let active_cwd = self.active_pane_ref().current_tab().path.clone();
-                    if dir.is_dir() && dir != active_cwd {
+                    let is_dir = self
+                        .find_cached_entry(&dir)
+                        .map_or_else(|| dir.is_dir(), |e| e.is_dir());
+                    if is_dir && dir != active_cwd {
                         let resolved = normalize_win_path(&dir);
                         self.navigate_pane(self.active_pane, resolved, true);
                     }
                 }
                 UiAction::OpenExternalTerminal(dir) => {
-                    if let Err(err) = windows_api::open_external_terminal(&dir) {
-                        self.status_message = Some(err);
+                    if let Err(err) = launch_external_terminal(&self.config, &dir) {
+                        self.push_toast(ctx, err, ToastKind::Error);
                     }
                 }
-                UiAction::OpenInVsCode(path) => {
-                    let _ = std::process::Command::new("cmd")
-                        .args(["/C", "code", &path.display().to_string()])
-                        .spawn();
+                UiAction::OpenExternalEditor(path) | UiAction::OpenInVsCode(path) => {
+                    if let Err(err) = launch_external_editor(&self.config, &path) {
+                        self.push_toast(ctx, err, ToastKind::Error);
+                    }
                 }
                 UiAction::RevealInExplorer(path) => {
                     let _ = std::process::Command::new("explorer.exe")
@@ -1000,9 +1658,13 @@ impl VeloApp {
                 }
                 UiAction::EmptyRecycleBin => {
                     if let Err(e) = windows_api::empty_recycle_bin() {
-                        self.status_message = Some(e);
+                        self.push_toast(ctx, e, ToastKind::Error);
                     } else {
-                        self.status_message = Some("Recycle Bin emptied".to_string());
+                        self.push_toast(
+                            ctx,
+                            tr(lang, "sidebar.empty_recycle_bin"),
+                            ToastKind::Success,
+                        );
                         if let Some(ActiveModal::RecycleBin {
                             items,
                             selected,
@@ -1024,17 +1686,18 @@ impl VeloApp {
                                 {
                                     let shared = shared_state(ctx);
                                     let mut g = shared.lock().unwrap();
-                                    g.cut_paths.clear();
+                                    g.clear_cut_paths();
                                     g.clipboard_count = paths.len();
                                     g.clipboard_is_cut = false;
                                 }
+                                let count_s = paths.len().to_string();
                                 self.push_toast(
                                     ctx,
-                                    format!("Copied {} item(s)", paths.len()),
-                                    crate::ui::ToastKind::Info,
+                                    tr_fmt(lang, "toast.copied_items", &[("count", &count_s)]),
+                                    ToastKind::Info,
                                 );
                             }
-                            Err(e) => self.push_toast(ctx, e, crate::ui::ToastKind::Error),
+                            Err(e) => self.push_toast(ctx, e, ToastKind::Error),
                         }
                     }
                 }
@@ -1043,44 +1706,33 @@ impl VeloApp {
                     if !paths.is_empty() {
                         match windows_api::clipboard_set_files(&paths, true) {
                             Ok(()) => {
+                                let count_s = paths.len().to_string();
                                 {
                                     let shared = shared_state(ctx);
                                     let mut g = shared.lock().unwrap();
-                                    g.cut_paths = paths.iter().cloned().collect();
                                     g.clipboard_count = paths.len();
                                     g.clipboard_is_cut = true;
+                                    g.set_cut_paths(paths);
                                 }
                                 self.push_toast(
                                     ctx,
-                                    format!("Cut {} item(s)", paths.len()),
-                                    crate::ui::ToastKind::Warning,
+                                    tr_fmt(lang, "toast.cut_items", &[("count", &count_s)]),
+                                    ToastKind::Warning,
                                 );
                             }
-                            Err(e) => self.push_toast(ctx, e, crate::ui::ToastKind::Error),
+                            Err(e) => self.push_toast(ctx, e, ToastKind::Error),
                         }
                     }
                 }
                 UiAction::PasteInto(pane_id) => {
                     let dest = self.pane_ref(pane_id).current_tab().path.clone();
-                    match windows_api::clipboard_get_files() {
-                        Ok((sources, is_cut)) if !sources.is_empty() => {
-                            let kind = if is_cut {
-                                let shared = shared_state(ctx);
-                                let mut g = shared.lock().unwrap();
-                                g.cut_paths.clear();
-                                g.clipboard_count = 0;
-                                g.clipboard_is_cut = false;
-                                TransferKind::Move
-                            } else {
-                                TransferKind::Copy
-                            };
-                            self.enqueue_transfer(kind, sources, dest);
-                        }
-                        Ok(_) => {}
-                        Err(e) => self.push_toast(ctx, e, crate::ui::ToastKind::Error),
-                    }
+                    self.paste_clipboard_into(ctx, dest);
+                }
+                UiAction::PasteIntoDir { dest_dir, .. } => {
+                    self.paste_clipboard_into(ctx, dest_dir);
                 }
                 UiAction::CopyPathText(paths) => {
+                    let count = paths.len();
                     let joined = paths
                         .iter()
                         .map(|p| p.display().to_string())
@@ -1088,10 +1740,16 @@ impl VeloApp {
                         .join("\n");
                     if !joined.is_empty() {
                         ctx.copy_text(joined);
-                        self.push_toast(ctx, "Path copied to clipboard", crate::ui::ToastKind::Success);
+                        let count_s = count.to_string();
+                        self.push_toast(
+                            ctx,
+                            tr_fmt(lang, "toast.copied_paths", &[("count", &count_s)]),
+                            ToastKind::Success,
+                        );
                     }
                 }
                 UiAction::CopyFileNames(paths) => {
+                    let count = paths.len();
                     let joined = paths
                         .iter()
                         .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
@@ -1099,7 +1757,12 @@ impl VeloApp {
                         .join("\n");
                     if !joined.is_empty() {
                         ctx.copy_text(joined);
-                        self.push_toast(ctx, "Name(s) copied to clipboard", crate::ui::ToastKind::Success);
+                        let count_s = count.to_string();
+                        self.push_toast(
+                            ctx,
+                            tr_fmt(lang, "toast.copied_names", &[("count", &count_s)]),
+                            ToastKind::Success,
+                        );
                     }
                 }
                 UiAction::CopyToOtherPane => {
@@ -1124,6 +1787,16 @@ impl VeloApp {
                         }
                     }
                 }
+                UiAction::DuplicateItems { pane_id, paths } => {
+                    if !paths.is_empty() {
+                        spawn_duplicate_items(
+                            pane_id,
+                            paths,
+                            self.async_ev_tx.clone(),
+                            ctx.clone(),
+                        );
+                    }
+                }
                 UiAction::MoveItems {
                     sources, dest_dir, ..
                 } => {
@@ -1140,23 +1813,25 @@ impl VeloApp {
                 }
                 UiAction::RequestNewFolder(pane_id) => {
                     let parent = self.pane_ref(pane_id).current_tab().path.clone();
-                    let shared = shared_state(ctx);
-                    shared.lock().unwrap().inline_create = Some(InlineCreateState {
+                    shared_state(ctx).lock().unwrap().inline_create = Some(InlineCreateState {
                         pane_id,
                         parent,
                         is_dir: true,
-                        text: "New Folder".to_string(),
+                        text: tr(lang, "action.new_folder").to_string(),
                         focus_pending: true,
                     });
                 }
                 UiAction::RequestNewFile(pane_id) => {
                     let parent = self.pane_ref(pane_id).current_tab().path.clone();
-                    let shared = shared_state(ctx);
-                    shared.lock().unwrap().inline_create = Some(InlineCreateState {
+                    let default_name = match lang {
+                        Language::En => "new_file.txt",
+                        Language::Tr => "yeni_dosya.txt",
+                    };
+                    shared_state(ctx).lock().unwrap().inline_create = Some(InlineCreateState {
                         pane_id,
                         parent,
                         is_dir: false,
-                        text: "new_file.txt".to_string(),
+                        text: default_name.to_string(),
                         focus_pending: true,
                     });
                 }
@@ -1165,23 +1840,73 @@ impl VeloApp {
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default();
-                    let shared = shared_state(ctx);
-                    shared.lock().unwrap().inline_rename = Some(InlineRenameState {
-                        pane_id: self.active_pane,
-                        path,
-                        text: name,
-                        select_stem_pending: true,
-                    });
+                    shared_state(ctx).lock().unwrap().inline_rename =
+                        Some(InlineRenameState::new(self.active_pane, path, name));
+                }
+                UiAction::RenameInlineNext { pane_id, reverse } => {
+                    let current_path = shared_state(ctx)
+                        .lock()
+                        .unwrap()
+                        .inline_rename
+                        .as_ref()
+                        .map(|r| r.path.clone());
+                    let next_info = {
+                        let tab = self.pane_mut(pane_id).current_tab_mut();
+                        if tab.filtered_indices.is_empty() {
+                            None
+                        } else {
+                            let len = tab.filtered_indices.len();
+                            let cur_vis = current_path
+                                .as_ref()
+                                .and_then(|cp| {
+                                    tab.filtered_indices
+                                        .iter()
+                                        .position(|&ei| tab.entries[ei].path == *cp)
+                                })
+                                .or(tab.cursor_index)
+                                .unwrap_or(0);
+                            let next_vis = if reverse {
+                                (cur_vis + len - 1) % len
+                            } else {
+                                (cur_vis + 1) % len
+                            };
+                            let entry = &tab.entries[tab.filtered_indices[next_vis]];
+                            let next_path = entry.path.clone();
+                            let next_name = entry.name.clone();
+                            tab.selected.clear();
+                            tab.selected.insert(next_path.clone());
+                            tab.cursor_index = Some(next_vis);
+                            tab.anchor_index = Some(next_vis);
+                            tab.scroll_to_cursor = true;
+                            tab.recompute_selected_bytes();
+                            Some((next_path, next_name))
+                        }
+                    };
+                    if let Some((next_path, next_name)) = next_info {
+                        shared_state(ctx).lock().unwrap().inline_rename =
+                            Some(InlineRenameState::new(pane_id, next_path, next_name));
+                    } else {
+                        shared_state(ctx).lock().unwrap().inline_rename = None;
+                    }
                 }
                 UiAction::RequestDelete { paths, permanent } => {
                     if !paths.is_empty() {
-                        if self.config.confirm_delete || permanent {
-                            self.modal = Some(ActiveModal::ConfirmDelete { paths, permanent });
+                        let effective_perm = permanent || self.config.default_delete_permanent;
+                        let needs_confirm = if effective_perm {
+                            self.config.confirm_permanent_delete
+                        } else {
+                            self.config.confirm_delete
+                        };
+                        if needs_confirm {
+                            self.modal = Some(ActiveModal::ConfirmDelete {
+                                paths,
+                                permanent: effective_perm,
+                            });
                         } else {
                             let _ = self.workers.tx.send(WorkerRequest::DeleteItems {
                                 pane_id: self.active_pane,
                                 paths,
-                                permanent: false,
+                                permanent: effective_perm,
                             });
                         }
                     }
@@ -1195,6 +1920,7 @@ impl VeloApp {
                             permanent,
                         });
                     }
+                    self.maybe_pop_next_conflict(ctx);
                 }
                 UiAction::CreateFolder { parent, name } => {
                     self.modal = None;
@@ -1213,7 +1939,22 @@ impl VeloApp {
                     });
                 }
                 UiAction::RenameItem { from, new_name } => {
-                    self.modal = None;
+                    if matches!(self.modal, Some(ActiveModal::RenameSingle { .. })) {
+                        self.modal = None;
+                    } else if let Some(ActiveModal::Properties {
+                        entry,
+                        rename_input,
+                        ..
+                    }) = &mut self.modal
+                    {
+                        if entry.path == from {
+                            if let Some(parent) = from.parent() {
+                                entry.path = parent.join(&new_name);
+                            }
+                            entry.name = new_name.clone();
+                            *rename_input = new_name.clone();
+                        }
+                    }
                     let _ = self.workers.tx.send(WorkerRequest::RenameItem {
                         pane_id: self.active_pane,
                         from,
@@ -1226,6 +1967,8 @@ impl VeloApp {
                             pane_id: self.active_pane,
                             action: act,
                         });
+                    } else {
+                        self.push_toast(ctx, tr(lang, "undo.none_left"), ToastKind::Info);
                     }
                 }
                 UiAction::Redo => {
@@ -1234,23 +1977,83 @@ impl VeloApp {
                             pane_id: self.active_pane,
                             action: act,
                         });
+                    } else {
+                        self.push_toast(ctx, tr(lang, "redo.none_left"), ToastKind::Info);
                     }
                 }
                 UiAction::ShowProperties(path) => {
                     if let Some(entry) = self.find_entry(&path) {
                         let is_dir = entry.is_dir();
+                        let calc_dir = is_dir && self.config.calculate_dir_size_on_properties;
+                        let symlink_target = if entry.kind.is_symlink() {
+                            std::fs::read_link(&path).ok()
+                        } else {
+                            None
+                        };
+                        let rename_input = entry.name.clone();
                         self.modal = Some(ActiveModal::Properties {
                             entry,
                             hashes: None,
                             computing_hashes: false,
                             dir_stats: None,
-                            computing_dir_size: is_dir,
+                            computing_dir_size: calc_dir,
+                            symlink_target,
+                            verify_hash_input: String::new(),
+                            rename_input,
+                            attributes_error: None,
                         });
-                        if is_dir {
+                        if calc_dir {
                             let request_id = self.alloc_id();
                             let _ = self.workers.tx.send(WorkerRequest::ComputeDirSize {
                                 request_id,
                                 path,
+                            });
+                        }
+                    }
+                }
+                UiAction::ShowMultiProperties(paths) => {
+                    if !paths.is_empty() {
+                        let mut file_count = 0usize;
+                        let mut dir_count = 0usize;
+                        let mut known_bytes = 0u64;
+                        let mut has_dirs = false;
+                        for p in &paths {
+                            if let Some(e) = self.find_cached_entry(p) {
+                                if e.is_dir() {
+                                    dir_count += 1;
+                                    has_dirs = true;
+                                    if let Some(&sz) = self
+                                        .active_pane_ref()
+                                        .current_tab()
+                                        .folder_sizes
+                                        .get(&e.path)
+                                    {
+                                        known_bytes = known_bytes.saturating_add(sz);
+                                    }
+                                } else {
+                                    file_count += 1;
+                                    known_bytes = known_bytes.saturating_add(e.size);
+                                }
+                            } else {
+                                has_dirs = true;
+                            }
+                        }
+                        let compute = has_dirs && self.config.calculate_dir_size_on_properties;
+                        let agg = AggregateProperties {
+                            total_count: paths.len(),
+                            file_count,
+                            dir_count,
+                            total_bytes: known_bytes,
+                            computing_size: compute,
+                            paths: paths.clone(),
+                        };
+                        self.modal = Some(ActiveModal::PropertiesMulti(agg));
+                        if compute || file_count + dir_count < paths.len() {
+                            let request_id = self.alloc_id();
+                            self.last_prop_multi_req = request_id;
+                            let _ = self.workers.tx.send(WorkerRequest::ComputeMultiDirSizes {
+                                request_id,
+                                paths,
                             });
                         }
                     }
@@ -1281,6 +2084,17 @@ impl VeloApp {
                         path,
                     });
                 }
+                UiAction::ComputeSingleFolderSize { pane_id, path } => {
+                    let tab_id = self.pane_ref(pane_id).current_tab().id;
+                    let _ = self
+                        .workers
+                        .tx
+                        .send(WorkerRequest::ComputeSingleFolderSize {
+                            pane_id,
+                            tab_id,
+                            path,
+                        });
+                }
                 UiAction::SetFileAttributes { path, attributes } => {
                     let _ = self.workers.tx.send(WorkerRequest::SetFileAttributes {
                         pane_id: self.active_pane,
@@ -1290,7 +2104,7 @@ impl VeloApp {
                 }
                 UiAction::OpenNativeProperties(path) => {
                     if let Err(e) = windows_api::shell_properties(&path) {
-                        self.status_message = Some(e);
+                        self.push_toast(ctx, e, ToastKind::Error);
                     }
                 }
                 UiAction::RequestPreview(path) => {
@@ -1303,14 +2117,10 @@ impl VeloApp {
                 UiAction::ToggleQuickLook(opt_path) => {
                     if matches!(self.modal, Some(ActiveModal::QuickLook(_))) {
                         self.modal = None;
+                        self.maybe_pop_next_conflict(ctx);
                     } else {
                         let target = opt_path.or_else(|| {
-                            self.active_pane_ref()
-                                .current_tab()
-                                .selected
-                                .iter()
-                                .next()
-                                .cloned()
+                            primary_target_path(self.active_pane_ref().current_tab())
                         });
                         if let Some(path) = target {
                             self.request_preview_for(path.clone());
@@ -1337,21 +2147,18 @@ impl VeloApp {
                     } else {
                         self.active_pane = 0;
                     }
+                    self.mark_config_dirty();
                 }
                 UiAction::TogglePreview => {
                     self.config.show_preview = !self.config.show_preview;
                     if self.config.show_preview {
-                        if let Some(sel) = self
-                            .active_pane_ref()
-                            .current_tab()
-                            .selected
-                            .iter()
-                            .next()
-                            .cloned()
+                        if let Some(sel) =
+                            primary_target_path(self.active_pane_ref().current_tab())
                         {
                             self.request_preview_for(sel);
                         }
                     }
+                    self.mark_config_dirty();
                 }
                 UiAction::ToggleHidden => {
                     self.config.show_hidden = !self.config.show_hidden;
@@ -1359,18 +2166,22 @@ impl VeloApp {
                     if self.config.dual_pane {
                         self.trigger_scan(1);
                     }
+                    self.mark_config_dirty();
                 }
                 UiAction::ToggleExtensions => {
                     self.config.show_extensions = !self.config.show_extensions;
+                    self.mark_config_dirty();
                 }
                 UiAction::ToggleFoldersFirst => {
                     self.config.folders_first = !self.config.folders_first;
                     let ff = self.config.folders_first;
+                    let ns = self.config.natural_sort;
                     for p in [&mut self.left_pane, &mut self.right_pane] {
                         for tab in &mut p.tabs {
-                            sort_and_filter_tab(tab, ff, active_tag_filter);
+                            sort_and_filter_tab(tab, ff, ns, active_tag_filter);
                         }
                     }
+                    self.mark_config_dirty();
                 }
                 UiAction::SetTag { path, tag } => {
                     match tag {
@@ -1383,36 +2194,55 @@ impl VeloApp {
                     }
                     for p in [&mut self.left_pane, &mut self.right_pane] {
                         for tab in &mut p.tabs {
-                            for e in &mut tab.entries {
-                                if e.path == path {
-                                    e.tag = tag;
+                            if tab.entries.iter().any(|e| e.path == path) {
+                                for e in tab.entries_mut() {
+                                    if e.path == path {
+                                        e.tag = tag;
+                                    }
                                 }
                             }
                         }
                     }
-                    let _ = save_config(&self.config);
+                    self.mark_config_dirty();
                 }
                 UiAction::FilterByTag(tag) => {
-                    {
-                        let shared = shared_state(ctx);
-                        shared.lock().unwrap().active_tag_filter = tag;
-                    }
+                    shared_state(ctx).lock().unwrap().active_tag_filter = tag;
                     let ff = self.config.folders_first;
+                    let ns = self.config.natural_sort;
                     let pane = self.active_pane_mut();
-                    sort_and_filter_tab(pane.current_tab_mut(), ff, tag);
+                    sort_and_filter_tab(pane.current_tab_mut(), ff, ns, tag);
                 }
                 UiAction::PinFolder(path) => {
                     if !self.config.pinned.iter().any(|p| p.path == path) {
                         let label = dir_title(&path);
                         self.config
                             .pinned
-                            .push(crate::model::PinnedItem { label, path });
-                        let _ = save_config(&self.config);
+                            .push(crate::model::PinnedItem {
+                                label: label.clone(),
+                                path,
+                            });
+                        self.mark_config_dirty();
+                        self.sync_quick_jump_state(ctx);
+                        self.push_toast(
+                            ctx,
+                            tr_fmt(lang, "toast.pinned", &[("name", &label)]),
+                            ToastKind::Success,
+                        );
                     }
                 }
                 UiAction::UnpinFolder(path) => {
+                    let label = dir_title(&path);
+                    let prev_len = self.config.pinned.len();
                     self.config.pinned.retain(|p| p.path != path);
-                    let _ = save_config(&self.config);
+                    if self.config.pinned.len() != prev_len {
+                        self.mark_config_dirty();
+                        self.sync_quick_jump_state(ctx);
+                        self.push_toast(
+                            ctx,
+                            tr_fmt(lang, "toast.unpinned", &[("name", &label)]),
+                            ToastKind::Info,
+                        );
+                    }
                 }
                 UiAction::RequestSaveWorkspace => {
                     self.modal = Some(ActiveModal::SaveWorkspace {
@@ -1433,8 +2263,14 @@ impl VeloApp {
                         };
                         self.config.workspaces.retain(|w| w.name != trimmed);
                         self.config.workspaces.push(snap);
-                        let _ = save_config(&self.config);
+                        self.mark_config_dirty();
+                        self.push_toast(
+                            ctx,
+                            tr_fmt(lang, "toast.workspace_saved", &[("name", &trimmed)]),
+                            ToastKind::Success,
+                        );
                     }
+                    self.maybe_pop_next_conflict(ctx);
                 }
                 UiAction::LoadWorkspace(name) => {
                     if let Some(ws) = self
@@ -1456,101 +2292,422 @@ impl VeloApp {
                     }
                 }
                 UiAction::DeleteWorkspace(name) => {
+                    let prev_len = self.config.workspaces.len();
                     self.config.workspaces.retain(|w| w.name != name);
-                    let _ = save_config(&self.config);
+                    if self.config.workspaces.len() != prev_len {
+                        self.mark_config_dirty();
+                        self.push_toast(
+                            ctx,
+                            tr_fmt(lang, "toast.workspace_deleted", &[("name", &name)]),
+                            ToastKind::Info,
+                        );
+                    }
                 }
+
+                // === Appearance & Settings Studio ===
                 UiAction::SetTheme(theme) => {
                     self.config.theme = theme;
-                    self.palette = apply_theme(ctx, self.config.theme, self.config.density);
-                    windows_api::set_dark_titlebar(0, theme.is_dark());
-                    let _ = save_config(&self.config);
+                    self.reapply_theme_and_worker_config(ctx);
+                    self.mark_config_dirty();
+                }
+                UiAction::SetCustomAccent(accent) => {
+                    self.config.custom_accent = accent;
+                    self.reapply_theme_and_worker_config(ctx);
+                    self.mark_config_dirty();
                 }
                 UiAction::SetDensity(density) => {
                     self.config.density = density;
-                    self.palette = apply_theme(ctx, self.config.theme, self.config.density);
-                    let _ = save_config(&self.config);
+                    self.reapply_theme_and_worker_config(ctx);
+                    self.mark_config_dirty();
                 }
-                UiAction::SetLanguage(lang) => {
-                    self.config.language = lang;
-                    let _ = save_config(&self.config);
+                UiAction::SetFontScale(scale) => {
+                    self.config.font_scale = scale.clamp(0.85, 1.35);
+                    self.reapply_theme_and_worker_config(ctx);
+                    self.mark_config_dirty();
                 }
-                UiAction::SetConfirmDelete(val) => {
-                    self.config.confirm_delete = val;
-                    let _ = save_config(&self.config);
+                UiAction::SetShowFolderIconsColor(v) => {
+                    self.config.show_folder_icons_color = v;
+                    self.mark_config_dirty();
                 }
-                UiAction::OpenTool(tool) => {
-                    match tool {
-                        ActiveTool::Settings => {
-                            self.modal = Some(ActiveModal::Settings);
-                        }
-                        ActiveTool::Treemap => {
-                            self.tools.active_tool = Some(ActiveTool::Treemap);
-                            if self.tools.treemap_root.is_none() && !self.tools.treemap_scanning {
-                                let root = self.active_pane_ref().current_tab().path.clone();
-                                let job_id = self.alloc_id();
-                                self.tools.treemap_scanning = true;
-                                self.tools.treemap_job_id = Some(job_id);
-                                let _ = self
-                                    .workers
-                                    .tx
-                                    .send(WorkerRequest::ScanDiskUsage { job_id, root });
-                            }
-                        }
-                        ActiveTool::BatchRename => {
-                            self.tools.active_tool = Some(ActiveTool::BatchRename);
-                            let targets =
-                                selected_or_all_entries(self.active_pane_ref().current_tab());
-                            self.tools.rename_previews = batch_rename::preview_batch_rename(
-                                &targets,
-                                std::slice::from_ref(&self.tools.rename_rules),
-                            );
-                        }
-                        ActiveTool::DirDiff => {
-                            self.tools.active_tool = Some(ActiveTool::DirDiff);
-                            let job_id = self.alloc_id();
-                            self.tools.diff_running = true;
-                            let _ = self.workers.tx.send(WorkerRequest::CompareDirs {
-                                job_id,
-                                left: self.left_pane.current_tab().path.clone(),
-                                right: self.right_pane.current_tab().path.clone(),
-                                recursive: self.tools.diff_recursive,
-                                verify_hash: self.tools.diff_verify_hash,
-                            });
-                        }
-                        ActiveTool::Search => {
-                            self.tools.active_tool = Some(ActiveTool::Search);
-                            if self.tools.search_query.is_none() {
-                                self.tools.search_query = Some(crate::model::SearchQuery {
-                                    root: self.active_pane_ref().current_tab().path.clone(),
-                                    name_pattern: String::new(),
-                                    content_pattern: None,
-                                    use_regex: false,
-                                    case_sensitive: false,
-                                    respect_gitignore: true,
-                                    max_results: 1000,
-                                });
-                            }
-                        }
-                        ActiveTool::Duplicates => {
-                            self.tools.active_tool = Some(ActiveTool::Duplicates);
-                            if self.tools.dup_roots.is_empty() {
-                                self.tools
-                                    .dup_roots
-                                    .push(self.active_pane_ref().current_tab().path.clone());
-                            }
-                        }
-                        other => {
-                            if other == ActiveTool::QuickJump {
-                                self.sync_quick_jump_state(ctx);
-                            }
-                            self.tools.active_tool = Some(other);
-                            if other == ActiveTool::Palette {
-                                self.tools.palette_query.clear();
-                                self.tools.palette_selected = 0;
-                            }
+                UiAction::SetShowInlineSizeBars(v) => {
+                    self.config.show_inline_size_bars = v;
+                    self.mark_config_dirty();
+                }
+                UiAction::SetShowStatusLatency(v) => {
+                    self.config.show_status_latency = v;
+                    self.mark_config_dirty();
+                }
+                UiAction::SetCompactTabTitles(v) => {
+                    self.config.compact_tab_titles = v;
+                    self.mark_config_dirty();
+                }
+                UiAction::SetLanguage(new_lang) => {
+                    self.config.language = new_lang;
+                    set_worker_language(new_lang);
+                    self.sync_quick_jump_state(ctx);
+                    self.mark_config_dirty();
+                }
+                UiAction::SetStartupMode(mode) => {
+                    self.config.startup_mode = mode;
+                    self.mark_config_dirty();
+                }
+                UiAction::SetStartupPath(path) => {
+                    self.config.startup_path = path;
+                    self.mark_config_dirty();
+                }
+                UiAction::SetStartupWorkspace(name) => {
+                    self.config.startup_workspace = name;
+                    self.mark_config_dirty();
+                }
+                UiAction::SetRestoreTabsOnStartup(v) => {
+                    self.config.restore_tabs_on_startup = v;
+                    self.mark_config_dirty();
+                }
+                UiAction::SetRememberWindowSize(v) => {
+                    self.config.remember_window_size = v;
+                    self.mark_config_dirty();
+                }
+                UiAction::SetSingleInstance(v) => {
+                    self.config.single_instance = v;
+                    self.mark_config_dirty();
+                }
+                UiAction::SetDefaultViewMode(mode) => {
+                    self.config.default_view_mode = mode;
+                    self.active_pane_mut().current_tab_mut().view_mode = mode;
+                    self.mark_config_dirty();
+                }
+                UiAction::SetClickMode(mode) => {
+                    self.config.click_mode = mode;
+                    self.mark_config_dirty();
+                }
+                UiAction::SetBackspaceAction(act) => {
+                    self.config.backspace_action = act;
+                    self.mark_config_dirty();
+                }
+                UiAction::SetDefaultSort { col, dir } => {
+                    self.config.default_sort_col = col;
+                    self.config.default_sort_dir = dir;
+                    let ff = self.config.folders_first;
+                    let ns = self.config.natural_sort;
+                    for p in [&mut self.left_pane, &mut self.right_pane] {
+                        let t = p.current_tab_mut();
+                        t.sort_column = col;
+                        t.sort_direction = dir;
+                        sort_and_filter_tab(t, ff, ns, active_tag_filter);
+                    }
+                    self.mark_config_dirty();
+                }
+                UiAction::SetNaturalSort(v) => {
+                    self.config.natural_sort = v;
+                    let ff = self.config.folders_first;
+                    for p in [&mut self.left_pane, &mut self.right_pane] {
+                        for tab in &mut p.tabs {
+                            sort_and_filter_tab(tab, ff, v, active_tag_filter);
                         }
                     }
+                    self.mark_config_dirty();
                 }
+                UiAction::SetShowSystemFiles(v) => {
+                    self.config.show_system_files = v;
+                    set_show_system_files(v);
+                    self.trigger_scan(0);
+                    if self.config.dual_pane {
+                        self.trigger_scan(1);
+                    }
+                    self.mark_config_dirty();
+                }
+                UiAction::SetDateFormat(fmt) => {
+                    self.config.date_format = fmt;
+                    self.mark_config_dirty();
+                }
+                UiAction::ToggleColumn(col) => {
+                    self.config.visible_columns.toggle(col);
+                    self.mark_config_dirty();
+                }
+                UiAction::SetOpenArchivesInternally(v) => {
+                    self.config.open_archives_internally = v;
+                    self.mark_config_dirty();
+                }
+                UiAction::SetConfirmDelete(v) => {
+                    self.config.confirm_delete = v;
+                    self.mark_config_dirty();
+                }
+                UiAction::SetConfirmPermanentDelete(v) => {
+                    self.config.confirm_permanent_delete = v;
+                    self.mark_config_dirty();
+                }
+                UiAction::SetDefaultDeletePermanent(v) => {
+                    self.config.default_delete_permanent = v;
+                    self.mark_config_dirty();
+                }
+                UiAction::SetDefaultConflictPolicy(policy) => {
+                    self.config.default_conflict_policy = policy;
+                    set_default_conflict_policy(policy);
+                    self.mark_config_dirty();
+                }
+                UiAction::SetDragDropPolicy(policy) => {
+                    self.config.drag_drop_policy = policy;
+                    self.mark_config_dirty();
+                }
+                UiAction::SetUndoHistoryLimit(limit) => {
+                    self.config.undo_history_limit = limit.clamp(10, 500);
+                    let lim = self.config.undo_history_limit;
+                    if self.undo_stack.len() > lim {
+                        let excess = self.undo_stack.len() - lim;
+                        self.undo_stack.drain(0..excess);
+                    }
+                    self.mark_config_dirty();
+                }
+                UiAction::SetCalcDirSizeOnProperties(v) => {
+                    self.config.calculate_dir_size_on_properties = v;
+                    self.mark_config_dirty();
+                }
+                UiAction::SetEnableThumbnails(v) => {
+                    self.config.enable_thumbnails = v;
+                    self.mark_config_dirty();
+                }
+                UiAction::SetThumbnailMaxFileMb(v) => {
+                    self.config.thumbnail_max_file_mb = v.clamp(1, 512);
+                    self.mark_config_dirty();
+                }
+                UiAction::SetThumbnailCacheCapacity(v) => {
+                    self.config.thumbnail_cache_capacity = v.clamp(16, 2048);
+                    self.mark_config_dirty();
+                }
+                UiAction::SetAutoFolderSizes(mode) => {
+                    self.config.auto_folder_sizes = mode;
+                    if mode != AutoFolderSizeMode::Off {
+                        let pane_id = self.active_pane;
+                        let tab = self.pane_ref(pane_id).current_tab();
+                        let tab_id = tab.id;
+                        let limit = if mode == AutoFolderSizeMode::VisibleSmallOnly {
+                            tab.last_viewport_rows.max(24)
+                        } else {
+                            usize::MAX
+                        };
+                        let dirs: Vec<PathBuf> = tab
+                            .filtered_indices
+                            .iter()
+                            .filter_map(|&idx| {
+                                let e = &tab.entries[idx];
+                                (e.is_dir() && !tab.folder_sizes.contains_key(&e.path))
+                                    .then(|| e.path.clone())
+                            })
+                            .take(limit)
+                            .collect();
+                        if !dirs.is_empty() {
+                            let _ = self.workers.tx.send(WorkerRequest::ComputeFolderSizes {
+                                pane_id,
+                                tab_id,
+                                dirs,
+                            });
+                        }
+                    }
+                    self.mark_config_dirty();
+                }
+                UiAction::SetEnableDirWatcher(v) => {
+                    self.config.enable_dir_watcher = v;
+                    set_watcher_enabled(v);
+                    let p0 = self.left_pane.current_tab().path.clone();
+                    let _ = self.workers.tx.send(WorkerRequest::WatchDir {
+                        pane_id: 0,
+                        path: p0,
+                    });
+                    if self.config.dual_pane {
+                        let p1 = self.right_pane.current_tab().path.clone();
+                        let _ = self.workers.tx.send(WorkerRequest::WatchDir {
+                            pane_id: 1,
+                            path: p1,
+                        });
+                    }
+                    self.mark_config_dirty();
+                }
+                UiAction::SetWatcherDebounceMs(ms) => {
+                    self.config.watcher_debounce_ms = ms.clamp(50, 1000);
+                    set_watcher_debounce_ms(self.config.watcher_debounce_ms);
+                    self.mark_config_dirty();
+                }
+                UiAction::SetEnableGitStatus(v) => {
+                    self.config.enable_git_status = v;
+                    set_git_status_enabled(v);
+                    self.trigger_scan(0);
+                    if self.config.dual_pane {
+                        self.trigger_scan(1);
+                    }
+                    self.mark_config_dirty();
+                }
+                UiAction::SetSkipCloudPlaceholders(v) => {
+                    self.config.skip_cloud_placeholders = v;
+                    self.mark_config_dirty();
+                }
+                UiAction::SetPreviewMaxKb(kb) => {
+                    self.config.preview_max_kb = kb.clamp(64, 4096);
+                    if let Some(prev) = self.preview.as_ref().map(|p| p.path.clone()) {
+                        self.request_preview_for(prev);
+                    }
+                    self.mark_config_dirty();
+                }
+                UiAction::SetPreviewMarkdownRendered(v) => {
+                    self.config.preview_markdown_rendered = v;
+                    self.mark_config_dirty();
+                }
+                UiAction::SetPreviewHexFallback(v) => {
+                    self.config.preview_hex_fallback = v;
+                    if let Some(prev) = self.preview.as_ref().map(|p| p.path.clone()) {
+                        self.request_preview_for(prev);
+                    }
+                    self.mark_config_dirty();
+                }
+                UiAction::SetSyntaxTheme(theme_name) => {
+                    self.config.syntax_theme = theme_name;
+                    if let Some(prev) = self.preview.as_ref().map(|p| p.path.clone()) {
+                        self.request_preview_for(prev);
+                    }
+                    self.mark_config_dirty();
+                }
+                UiAction::SetExternalTerminal(term) => {
+                    self.config.external_terminal = term;
+                    self.mark_config_dirty();
+                }
+                UiAction::SetCustomTerminalCommand(cmd) => {
+                    self.config.custom_terminal_command = cmd;
+                    self.mark_config_dirty();
+                }
+                UiAction::SetExternalEditor(ed) => {
+                    self.config.external_editor = ed;
+                    self.mark_config_dirty();
+                }
+                UiAction::SetTerminalDefaultHeight(h) => {
+                    self.config.terminal_default_height = h.clamp(120.0, 720.0);
+                    self.terminal.height = self.config.terminal_default_height;
+                    self.mark_config_dirty();
+                }
+                UiAction::SaveConfigAsync => {
+                    self.flush_config_async();
+                }
+                UiAction::ExportConfig(opt_path) => {
+                    let path = opt_path
+                        .unwrap_or_else(|| config_dir().join("velofm-config-export.toml"));
+                    let _ = self.workers.tx.send(WorkerRequest::ExportConfig {
+                        path,
+                        config: Box::new(self.config.clone()),
+                    });
+                }
+                UiAction::ImportConfig(opt_path) => {
+                    let path = opt_path
+                        .unwrap_or_else(|| config_dir().join("velofm-config-export.toml"));
+                    let _ = self.workers.tx.send(WorkerRequest::ImportConfig { path });
+                }
+                UiAction::ResetConfigSection(sec) => {
+                    self.config.reset_section(sec);
+                    self.terminal.height = self.config.terminal_default_height;
+                    self.reapply_theme_and_worker_config(ctx);
+                    self.trigger_scan(0);
+                    if self.config.dual_pane {
+                        self.trigger_scan(1);
+                    }
+                    self.flush_config_async();
+                    self.push_toast(ctx, tr(self.config.language, "toast.config_reset"), ToastKind::Info);
+                }
+                UiAction::ResetConfig => {
+                    self.config.reset_all_preferences();
+                    self.terminal.height = self.config.terminal_default_height;
+                    self.modal = Some(ActiveModal::Settings);
+                    self.reapply_theme_and_worker_config(ctx);
+                    self.trigger_scan(0);
+                    if self.config.dual_pane {
+                        self.trigger_scan(1);
+                    }
+                    self.flush_config_async();
+                    self.push_toast(ctx, tr(self.config.language, "toast.config_reset"), ToastKind::Info);
+                }
+                UiAction::ClearThumbnailCache => {
+                    shared_state(ctx)
+                        .lock()
+                        .unwrap()
+                        .clear_thumbnail_cache_requested = true;
+                    self.push_toast(ctx, tr(lang, "toast.cache_cleared"), ToastKind::Success);
+                }
+                UiAction::ClearRecentPaths => {
+                    self.config.recent_paths.clear();
+                    self.sync_quick_jump_state(ctx);
+                    self.mark_config_dirty();
+                    self.push_toast(ctx, tr(lang, "toast.recent_cleared"), ToastKind::Info);
+                }
+                UiAction::OpenConfigFolder => {
+                    let dir = config_dir();
+                    if let Err(e) = windows_api::shell_open(&dir) {
+                        self.push_toast(ctx, e, ToastKind::Error);
+                    }
+                }
+
+                // === Tools & Modals ===
+                UiAction::OpenTool(tool) => match tool {
+                    ActiveTool::Settings => {
+                        self.modal = Some(ActiveModal::Settings);
+                    }
+                    ActiveTool::Treemap => {
+                        self.tools.active_tool = Some(ActiveTool::Treemap);
+                        if self.tools.treemap_root.is_none() && !self.tools.treemap_scanning {
+                            let root = self.active_pane_ref().current_tab().path.clone();
+                            let job_id = self.alloc_id();
+                            self.tools.treemap_scanning = true;
+                            self.tools.treemap_job_id = Some(job_id);
+                            let _ = self
+                                .workers
+                                .tx
+                                .send(WorkerRequest::ScanDiskUsage { job_id, root });
+                        }
+                    }
+                    ActiveTool::BatchRename => {
+                        self.tools.active_tool = Some(ActiveTool::BatchRename);
+                        self.dispatch_batch_rename_preview();
+                    }
+                    ActiveTool::DirDiff => {
+                        self.tools.active_tool = Some(ActiveTool::DirDiff);
+                        let job_id = self.alloc_id();
+                        self.tools.diff_running = true;
+                        let _ = self.workers.tx.send(WorkerRequest::CompareDirs {
+                            job_id,
+                            left: self.left_pane.current_tab().path.clone(),
+                            right: self.right_pane.current_tab().path.clone(),
+                            recursive: self.tools.diff_recursive,
+                            verify_hash: self.tools.diff_verify_hash,
+                        });
+                    }
+                    ActiveTool::Search => {
+                        self.tools.active_tool = Some(ActiveTool::Search);
+                        if self.tools.search_query.is_none() {
+                            self.tools.search_query = Some(crate::model::SearchQuery {
+                                root: self.active_pane_ref().current_tab().path.clone(),
+                                name_pattern: String::new(),
+                                content_pattern: None,
+                                use_regex: false,
+                                case_sensitive: false,
+                                respect_gitignore: true,
+                                max_results: 1000,
+                            });
+                        }
+                    }
+                    ActiveTool::Duplicates => {
+                        self.tools.active_tool = Some(ActiveTool::Duplicates);
+                        if self.tools.dup_roots.is_empty() {
+                            self.tools
+                                .dup_roots
+                                .push(self.active_pane_ref().current_tab().path.clone());
+                        }
+                    }
+                    other => {
+                        if other == ActiveTool::QuickJump {
+                            self.sync_quick_jump_state(ctx);
+                        }
+                        self.tools.active_tool = Some(other);
+                        if other == ActiveTool::Palette {
+                            self.tools.palette_query.clear();
+                            self.tools.palette_selected = 0;
+                        }
+                    }
+                },
                 UiAction::CloseTool => {
                     self.tools.active_tool = None;
                 }
@@ -1559,6 +2716,7 @@ impl VeloApp {
                 }
                 UiAction::CloseModal => {
                     self.modal = None;
+                    self.maybe_pop_next_conflict(ctx);
                 }
                 UiAction::StartSearch(query) => {
                     if let Some(old) = self.tools.search_job_id.take() {
@@ -1593,6 +2751,8 @@ impl VeloApp {
                     let job_id = self.alloc_id();
                     self.tools.treemap_scanning = true;
                     self.tools.treemap_job_id = Some(job_id);
+                    self.tools.treemap_cached_key = None;
+                    self.tools.treemap_cached_rects.clear();
                     let _ = self
                         .workers
                         .tx
@@ -1600,14 +2760,11 @@ impl VeloApp {
                 }
                 UiAction::DrillTreemap(path) => {
                     self.tools.treemap_focus_path = Some(path);
+                    self.tools.treemap_cached_key = None;
                 }
                 UiAction::UpdateBatchRenameRule(rule) => {
                     self.tools.rename_rules = rule;
-                    let targets = selected_or_all_entries(self.active_pane_ref().current_tab());
-                    self.tools.rename_previews = batch_rename::preview_batch_rename(
-                        &targets,
-                        std::slice::from_ref(&self.tools.rename_rules),
-                    );
+                    self.dispatch_batch_rename_preview();
                 }
                 UiAction::ApplyBatchRename(previews) => {
                     let _ = self.workers.tx.send(WorkerRequest::ApplyBatchRename {
@@ -1642,38 +2799,28 @@ impl VeloApp {
                 UiAction::DuplicateSelectKeepOldest => {
                     self.tools.dup_selected.clear();
                     for grp in &self.tools.dup_groups {
-                        let mut with_time: Vec<(PathBuf, std::time::SystemTime)> = grp
-                            .paths
+                        let mut with_time: Vec<(&PathBuf, i64)> = grp
+                            .entries
                             .iter()
-                            .map(|p| {
-                                let t = std::fs::metadata(p)
-                                    .and_then(|m| m.modified())
-                                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                                (p.clone(), t)
-                            })
+                            .map(|e| (&e.path, e.modified.map_or(0, |dt| dt.timestamp_nanos_opt().unwrap_or(0))))
                             .collect();
                         with_time.sort_by_key(|(_, t)| *t);
                         for (p, _) in with_time.into_iter().skip(1) {
-                            self.tools.dup_selected.insert(p);
+                            self.tools.dup_selected.insert(p.clone());
                         }
                     }
                 }
                 UiAction::DuplicateSelectKeepNewest => {
                     self.tools.dup_selected.clear();
                     for grp in &self.tools.dup_groups {
-                        let mut with_time: Vec<(PathBuf, std::time::SystemTime)> = grp
-                            .paths
+                        let mut with_time: Vec<(&PathBuf, i64)> = grp
+                            .entries
                             .iter()
-                            .map(|p| {
-                                let t = std::fs::metadata(p)
-                                    .and_then(|m| m.modified())
-                                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                                (p.clone(), t)
-                            })
+                            .map(|e| (&e.path, e.modified.map_or(0, |dt| dt.timestamp_nanos_opt().unwrap_or(0))))
                             .collect();
                         with_time.sort_by_key(|(_, t)| std::cmp::Reverse(*t));
                         for (p, _) in with_time.into_iter().skip(1) {
-                            self.tools.dup_selected.insert(p);
+                            self.tools.dup_selected.insert(p.clone());
                         }
                     }
                 }
@@ -1688,16 +2835,62 @@ impl VeloApp {
                     }
                 }
                 UiAction::OpenArchive(path) => {
-                    let job_id = self.alloc_id();
-                    self.tools.active_tool = Some(ActiveTool::Archive);
-                    self.tools.archive_path = Some(path.clone());
-                    self.tools.archive_extract_dest = path
+                    self.open_archive_in_tool(path);
+                }
+                UiAction::CreateArchivePrompt { sources, dest_dir } => {
+                    if !sources.is_empty() {
+                        let default_stem = if sources.len() == 1 {
+                            sources[0]
+                                .file_stem()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| "archive".to_string())
+                        } else {
+                            dest_dir
+                                .file_name()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| "archive".to_string())
+                        };
+                        self.modal = Some(ActiveModal::CreateArchive {
+                            sources,
+                            dest_dir,
+                            filename: format!("{default_stem}.zip"),
+                        });
+                    }
+                }
+                UiAction::ExtractArchiveHere(path) => {
+                    let dest_dir = path
                         .parent()
                         .map(Path::to_path_buf)
                         .unwrap_or_else(|| self.active_pane_ref().current_tab().path.clone());
-                    let _ = self.workers.tx.send(WorkerRequest::ListArchive {
+                    let job_id = self.alloc_id();
+                    let _ = self.workers.tx.send(WorkerRequest::ExtractArchiveWithPolicy {
                         job_id,
                         archive_path: path,
+                        dest_dir,
+                        selected: None,
+                        conflict_policy: self.config.default_conflict_policy,
+                    });
+                }
+                UiAction::ExtractArchiveToSubdir(path) => {
+                    let parent = path
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| self.active_pane_ref().current_tab().path.clone());
+                    let stem = path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "extracted".to_string());
+                    let dest_dir = parent.join(stem);
+                    let job_id = self.alloc_id();
+                    let _ = self.workers.tx.send(WorkerRequest::ExtractArchiveWithPolicy {
+                        job_id,
+                        archive_path: path,
+                        dest_dir,
+                        selected: None,
+                        conflict_policy: self.config.default_conflict_policy,
                     });
                 }
                 UiAction::ExtractArchive {
@@ -1706,14 +2899,18 @@ impl VeloApp {
                     selected,
                 } => {
                     let job_id = self.alloc_id();
-                    let _ = self.workers.tx.send(WorkerRequest::ExtractArchive {
+                    let _ = self.workers.tx.send(WorkerRequest::ExtractArchiveWithPolicy {
                         job_id,
                         archive_path: archive,
                         dest_dir: dest,
                         selected,
+                        conflict_policy: self.tools.archive_overwrite_policy,
                     });
                 }
                 UiAction::CreateArchive { sources, dest_zip } => {
+                    if matches!(self.modal, Some(ActiveModal::CreateArchive { .. })) {
+                        self.modal = None;
+                    }
                     let job_id = self.alloc_id();
                     let _ = self.workers.tx.send(WorkerRequest::CreateArchive {
                         job_id,
@@ -1745,13 +2942,12 @@ impl VeloApp {
                     let right_root = self.right_pane.current_tab().path.clone();
                     let sources: Vec<PathBuf> = items
                         .into_iter()
-                        .filter_map(|rel| {
-                            let src = if left_to_right {
-                                left_root.join(&rel)
+                        .map(|rel| {
+                            if left_to_right {
+                                left_root.join(rel)
                             } else {
-                                right_root.join(&rel)
-                            };
-                            src.exists().then_some(src)
+                                right_root.join(rel)
+                            }
                         })
                         .collect();
                     let dest = if left_to_right { right_root } else { left_root };
@@ -1768,21 +2964,45 @@ impl VeloApp {
                 UiAction::CancelTransfer(job_id) => {
                     let _ = self.workers.tx.send(WorkerRequest::CancelTransfer { job_id });
                 }
+                UiAction::ClearCompletedTransfers => {
+                    let mut cleared_ids = Vec::new();
+                    self.transfers.retain(|j| {
+                        let done = matches!(
+                            j.state,
+                            TransferState::Completed | TransferState::Cancelled | TransferState::Failed
+                        );
+                        if done {
+                            cleared_ids.push(j.id);
+                        }
+                        !done
+                    });
+                    let shared = shared_state(ctx);
+                    let mut g = shared.lock().unwrap();
+                    for id in cleared_ids {
+                        g.transfer_errors.remove(&id);
+                    }
+                }
+                UiAction::OpenTransferDestination(dest) => {
+                    let target = if dest.is_dir() {
+                        dest
+                    } else {
+                        dest.parent().map(Path::to_path_buf).unwrap_or(dest)
+                    };
+                    self.navigate_pane(self.active_pane, target, true);
+                    shared_state(ctx).lock().unwrap().show_transfer_popup = false;
+                }
                 UiAction::ResolveConflict {
                     conflict_id,
                     action: conflict_action,
                     apply_to_all,
                 } => {
-                    if let ConflictAction::Cancel = conflict_action {
-                        self.modal = None;
-                    } else {
-                        self.modal = None;
-                    }
+                    self.modal = None;
                     let _ = self.workers.tx.send(WorkerRequest::ResolveConflict {
                         conflict_id,
                         action: conflict_action,
                         apply_to_all,
                     });
+                    self.maybe_pop_next_conflict(ctx);
                 }
                 UiAction::ToggleTerminal => {
                     self.terminal.open = !self.terminal.open;
@@ -1793,7 +3013,9 @@ impl VeloApp {
                 UiAction::RunTerminalCommand(command) => {
                     let trimmed = command.trim().to_string();
                     if !trimmed.is_empty() {
-                        if self.terminal.history.last().map(|s| s.as_str()) != Some(trimmed.as_str()) {
+                        if self.terminal.history.last().map(|s| s.as_str())
+                            != Some(trimmed.as_str())
+                        {
                             self.terminal.history.push(trimmed.clone());
                         }
                         if handle_builtin_terminal_command(self, &trimmed) {
@@ -1814,112 +3036,46 @@ impl VeloApp {
                     self.terminal.log.clear();
                 }
                 UiAction::LoadTreeChildren(path) => {
-                    let tx = self.tree_tx.clone();
-                    let ctx_c = ctx.clone();
-                    let show_hidden = self.config.show_hidden;
-                    std::thread::spawn(move || {
-                        let cancel = AtomicBool::new(false);
-                        let dirs = match crate::fs_core::scanner::scan_directory(&path, show_hidden, &cancel) {
-                            Ok(entries) => entries
-                                .into_iter()
-                                .filter(|e| e.is_dir())
-                                .map(|e| e.path)
-                                .collect(),
-                            Err(_) => Vec::new(),
-                        };
-                        let _ = tx.send((path, dirs));
-                        ctx_c.request_repaint();
+                    let _ = self.workers.tx.send(WorkerRequest::LoadTreeChildren {
+                        parent: path,
+                        show_hidden: self.config.show_hidden,
+                        show_system: self.config.show_system_files,
                     });
                 }
+                UiAction::QuerySystemIntegrationStatus => {
+                    shared_state(ctx).lock().unwrap().system_status_loading = true;
+                    let _ = self
+                        .workers
+                        .tx
+                        .send(WorkerRequest::QuerySystemIntegrationStatus);
+                }
                 UiAction::InstallDefaultFileManager => {
-                    match crate::platform::default_handler::install_default_file_manager() {
-                        Ok(st) => {
-                            ctx.data_mut(|d| {
-                                d.insert_temp(egui::Id::new("velofm_sys_status_cache"), st)
-                            });
-                            self.status_message = Some(match self.config.language {
-                                crate::model::Language::Tr => {
-                                    "VeloFM varsayılan Windows dosya gezgini olarak ayarlandı."
-                                        .to_string()
-                                }
-                                crate::model::Language::En => {
-                                    "VeloFM set as default Windows File Manager.".to_string()
-                                }
-                            });
-                        }
-                        Err(e) => self.status_message = Some(e),
-                    }
+                    shared_state(ctx).lock().unwrap().system_status_loading = true;
+                    let _ = self
+                        .workers
+                        .tx
+                        .send(WorkerRequest::InstallDefaultFileManager);
                 }
                 UiAction::UninstallDefaultFileManager => {
-                    match crate::platform::default_handler::uninstall_default_file_manager() {
-                        Ok(st) => {
-                            ctx.data_mut(|d| {
-                                d.insert_temp(egui::Id::new("velofm_sys_status_cache"), st)
-                            });
-                            self.status_message = Some(match self.config.language {
-                                crate::model::Language::Tr => {
-                                    "Windows varsayılan Dosya Gezgini geri yüklendi.".to_string()
-                                }
-                                crate::model::Language::En => {
-                                    "Restored Windows default File Explorer.".to_string()
-                                }
-                            });
-                        }
-                        Err(e) => self.status_message = Some(e),
-                    }
+                    shared_state(ctx).lock().unwrap().system_status_loading = true;
+                    let _ = self
+                        .workers
+                        .tx
+                        .send(WorkerRequest::UninstallDefaultFileManager);
                 }
-                UiAction::ToggleContextMenu(enable) => {
-                    let res = if enable {
-                        let exe = crate::platform::default_handler::install_binary()
-                            .unwrap_or_else(|_| std::env::current_exe().unwrap_or_default());
-                        crate::platform::default_handler::install_context_menu(&exe)
-                    } else {
-                        crate::platform::default_handler::uninstall_context_menu()
-                    };
-                    match res {
-                        Ok(()) => {
-                            let st = crate::platform::default_handler::query_status();
-                            ctx.data_mut(|d| {
-                                d.insert_temp(egui::Id::new("velofm_sys_status_cache"), st)
-                            });
-                            self.status_message = Some(match (self.config.language, enable) {
-                                (crate::model::Language::Tr, true) => {
-                                    "Sağ tık 'VeloFM ile Aç' menüsü eklendi.".to_string()
-                                }
-                                (crate::model::Language::Tr, false) => {
-                                    "Sağ tık 'VeloFM ile Aç' menüsü kaldırıldı.".to_string()
-                                }
-                                (crate::model::Language::En, true) => {
-                                    "Added 'Open in VeloFM' Explorer context menu.".to_string()
-                                }
-                                (crate::model::Language::En, false) => {
-                                    "Removed 'Open in VeloFM' Explorer context menu.".to_string()
-                                }
-                            });
-                        }
-                        Err(e) => self.status_message = Some(e),
-                    }
+                UiAction::ToggleContextMenu(enabled) => {
+                    shared_state(ctx).lock().unwrap().system_status_loading = true;
+                    let _ = self.workers.tx.send(WorkerRequest::ToggleContextMenu {
+                        enabled,
+                        menu_label: tr(lang, "context.open_with_velofm").to_string(),
+                    });
                 }
                 UiAction::CreateStartMenuShortcut => {
-                    let exe = crate::platform::default_handler::install_binary()
-                        .unwrap_or_else(|_| std::env::current_exe().unwrap_or_default());
-                    match crate::platform::default_handler::create_start_menu_shortcut(&exe) {
-                        Ok(_) => {
-                            let st = crate::platform::default_handler::query_status();
-                            ctx.data_mut(|d| {
-                                d.insert_temp(egui::Id::new("velofm_sys_status_cache"), st)
-                            });
-                            self.status_message = Some(match self.config.language {
-                                crate::model::Language::Tr => {
-                                    "Başlat Menüsü kısayolu oluşturuldu.".to_string()
-                                }
-                                crate::model::Language::En => {
-                                    "Start Menu shortcut created.".to_string()
-                                }
-                            });
-                        }
-                        Err(e) => self.push_toast(ctx, e, crate::ui::ToastKind::Error),
-                    }
+                    shared_state(ctx).lock().unwrap().system_status_loading = true;
+                    let _ = self
+                        .workers
+                        .tx
+                        .send(WorkerRequest::CreateStartMenuShortcut);
                 }
                 UiAction::MoveCursor {
                     pane_id,
@@ -1929,38 +3085,25 @@ impl VeloApp {
                 } => {
                     let preview_enabled = self.config.show_preview
                         || matches!(self.modal, Some(ActiveModal::QuickLook(_)));
-                    let mut preview_target: Option<PathBuf> = None;
-                    {
+                    let preview_target = {
                         let tab = self.pane_mut(pane_id).current_tab_mut();
-                        if !tab.filtered_indices.is_empty() {
+                        if tab.filtered_indices.is_empty() {
+                            None
+                        } else {
                             let len = tab.filtered_indices.len();
-                            let cur = tab.cursor_index.unwrap_or(0) as isize;
-                            let next = (cur + delta).clamp(0, (len - 1) as isize) as usize;
-                            if shift {
-                                let anchor = tab.anchor_index.unwrap_or_else(|| tab.cursor_index.unwrap_or(0));
-                                tab.anchor_index = Some(anchor);
-                                let (lo, hi) = if anchor <= next { (anchor, next) } else { (next, anchor) };
-                                if !ctrl {
-                                    tab.selected.clear();
+                            let next = match tab.cursor_index {
+                                None => {
+                                    if delta < 0 {
+                                        len - 1
+                                    } else {
+                                        0
+                                    }
                                 }
-                                for &ei in &tab.filtered_indices[lo..=hi] {
-                                    tab.selected.insert(tab.entries[ei].path.clone());
-                                }
-                                tab.cursor_index = Some(next);
-                            } else if ctrl {
-                                tab.cursor_index = Some(next);
-                            } else {
-                                let path = tab.entries[tab.filtered_indices[next]].path.clone();
-                                tab.selected.clear();
-                                tab.selected.insert(path.clone());
-                                tab.anchor_index = Some(next);
-                                tab.cursor_index = Some(next);
-                                preview_target = Some(path);
-                            }
-                            tab.scroll_to_cursor = true;
-                            tab.recompute_selected_bytes();
+                                Some(cur) => (cur as isize + delta).clamp(0, (len - 1) as isize) as usize,
+                            };
+                            apply_cursor_move(tab, next, shift, ctrl)
                         }
-                    }
+                    };
                     if preview_enabled {
                         if let Some(p) = preview_target {
                             self.request_preview_for(p);
@@ -1975,37 +3118,19 @@ impl VeloApp {
                 } => {
                     let preview_enabled = self.config.show_preview
                         || matches!(self.modal, Some(ActiveModal::QuickLook(_)));
-                    let mut preview_target: Option<PathBuf> = None;
-                    {
+                    let preview_target = {
                         let tab = self.pane_mut(pane_id).current_tab_mut();
-                        if !tab.filtered_indices.is_empty() {
-                            let len = tab.filtered_indices.len();
-                            let next = if to_end { len - 1 } else { 0 };
-                            if shift {
-                                let anchor = tab.anchor_index.unwrap_or_else(|| tab.cursor_index.unwrap_or(0));
-                                tab.anchor_index = Some(anchor);
-                                let (lo, hi) = if anchor <= next { (anchor, next) } else { (next, anchor) };
-                                if !ctrl {
-                                    tab.selected.clear();
-                                }
-                                for &ei in &tab.filtered_indices[lo..=hi] {
-                                    tab.selected.insert(tab.entries[ei].path.clone());
-                                }
-                                tab.cursor_index = Some(next);
-                            } else if ctrl {
-                                tab.cursor_index = Some(next);
+                        if tab.filtered_indices.is_empty() {
+                            None
+                        } else {
+                            let next = if to_end {
+                                tab.filtered_indices.len() - 1
                             } else {
-                                let path = tab.entries[tab.filtered_indices[next]].path.clone();
-                                tab.selected.clear();
-                                tab.selected.insert(path.clone());
-                                tab.anchor_index = Some(next);
-                                tab.cursor_index = Some(next);
-                                preview_target = Some(path);
-                            }
-                            tab.scroll_to_cursor = true;
-                            tab.recompute_selected_bytes();
+                                0
+                            };
+                            apply_cursor_move(tab, next, shift, ctrl)
                         }
-                    }
+                    };
                     if preview_enabled {
                         if let Some(p) = preview_target {
                             self.request_preview_for(p);
@@ -2037,11 +3162,19 @@ impl VeloApp {
                     tab.recompute_selected_bytes();
                 }
                 UiAction::OpenInNewTab { pane_id, path } => {
-                    if path.is_dir() {
+                    let is_dir = self
+                        .find_cached_entry(&path)
+                        .map_or_else(|| path.is_dir(), |e| e.is_dir());
+                    if is_dir {
                         let id = self.alloc_id();
                         let vm = self.config.default_view_mode;
+                        let sort_col = self.config.default_sort_col;
+                        let sort_dir = self.config.default_sort_dir;
                         let pane = self.pane_mut(pane_id);
-                        pane.tabs.push(TabState::new(id, path, vm));
+                        let mut tab = TabState::new(id, path, vm);
+                        tab.sort_column = sort_col;
+                        tab.sort_direction = sort_dir;
+                        pane.tabs.push(tab);
                         pane.active_tab = pane.tabs.len() - 1;
                         pane.address_input = pane.current_tab().path.display().to_string();
                         self.active_pane = pane_id;
@@ -2058,7 +3191,7 @@ impl VeloApp {
                         .map(|e| e.path.clone())
                         .collect();
                     if !dirs.is_empty() {
-                        let count = dirs.len();
+                        let count_s = dirs.len().to_string();
                         let _ = self.workers.tx.send(WorkerRequest::ComputeFolderSizes {
                             pane_id,
                             tab_id,
@@ -2066,8 +3199,8 @@ impl VeloApp {
                         });
                         self.push_toast(
                             ctx,
-                            format!("Computing sizes for {count} folder(s)..."),
-                            crate::ui::ToastKind::Info,
+                            format!("{} ({count_s})", tr(lang, "tool.folder_sizes")),
+                            ToastKind::Info,
                         );
                     }
                 }
@@ -2078,8 +3211,7 @@ impl VeloApp {
                 }
                 UiAction::ShelfAdd(paths) => {
                     if !paths.is_empty() {
-                        let added_count;
-                        {
+                        let added_count = {
                             let shared = shared_state(ctx);
                             let mut g = shared.lock().unwrap();
                             let mut added = 0usize;
@@ -2090,24 +3222,26 @@ impl VeloApp {
                                 }
                             }
                             g.shelf_open = true;
-                            added_count = added;
-                        }
+                            added
+                        };
                         if added_count > 0 {
                             self.push_toast(
                                 ctx,
-                                format!("Added {added_count} item(s) to File Shelf"),
-                                crate::ui::ToastKind::Success,
+                                format!("{} (+{added_count})", tr(lang, "tool.shelf")),
+                                ToastKind::Success,
                             );
                         }
                     }
                 }
                 UiAction::ShelfRemove(path) => {
-                    let shared = shared_state(ctx);
-                    shared.lock().unwrap().shelf_items.retain(|p| p != &path);
+                    shared_state(ctx)
+                        .lock()
+                        .unwrap()
+                        .shelf_items
+                        .retain(|p| p != &path);
                 }
                 UiAction::ShelfClear => {
-                    let shared = shared_state(ctx);
-                    shared.lock().unwrap().shelf_items.clear();
+                    shared_state(ctx).lock().unwrap().shelf_items.clear();
                 }
                 UiAction::ShelfCopyAllHere(pane_id) => {
                     let sources = shared_state(ctx).lock().unwrap().shelf_items.clone();
@@ -2171,12 +3305,8 @@ impl VeloApp {
     }
 
     fn find_entry(&self, path: &Path) -> Option<FileEntry> {
-        for pane in [&self.left_pane, &self.right_pane] {
-            for tab in &pane.tabs {
-                if let Some(found) = tab.entries.iter().find(|e| e.path == path) {
-                    return Some(found.clone());
-                }
-            }
+        if let Some(found) = self.find_cached_entry(path) {
+            return Some(found);
         }
         if path.exists() {
             let meta = std::fs::metadata(path).ok();
@@ -2184,7 +3314,7 @@ impl VeloApp {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.display().to_string());
-            let is_dir = path.is_dir();
+            let is_dir = meta.as_ref().map_or_else(|| path.is_dir(), |m| m.is_dir());
             return Some(FileEntry {
                 name,
                 path: path.to_path_buf(),
@@ -2208,18 +3338,14 @@ impl VeloApp {
         None
     }
 
-    fn restore_pane_snapshot(&mut self, pane_id: usize, snap: &crate::model::PaneSnapshot) {
+    fn restore_pane_snapshot(&mut self, pane_id: usize, snap: &PaneSnapshot) {
         if snap.tabs.is_empty() {
             return;
         }
         let mut tabs = Vec::new();
         for ts in &snap.tabs {
             let id = self.alloc_id();
-            let mut t = TabState::new(id, ts.path.clone(), ts.view_mode);
-            t.title = ts.title.clone();
-            t.sort_column = ts.sort_column;
-            t.sort_direction = ts.sort_direction;
-            tabs.push(t);
+            tabs.push(TabState::from_snapshot(id, ts));
         }
         let pane = self.pane_mut(pane_id);
         pane.tabs = tabs;
@@ -2231,15 +3357,35 @@ impl VeloApp {
         let text_focused = ctx.wants_keyboard_input();
         let pane_id = self.active_pane;
 
-        // Collect flags inside `ctx.input` without calling `ctx.data_mut` / `shared_state(ctx)`,
+        // Collect flags inside `ctx.input_mut` without calling `ctx.data_mut` / `shared_state(ctx)`,
         // which would try to upgrade egui's internal ContextImpl RwLock and deadlock on this thread.
         let mut focus_address = false;
         let mut focus_filter = false;
         let mut escape_pressed = false;
         let mut typeahead_chars = String::new();
         let mut open_quick_jump = false;
+        let mut open_kbd_context_menu: Option<(Pos2, Vec<PathBuf>)> = None;
 
-        ctx.input(|i| {
+        let tab_snapshot_info = {
+            let pane = self.pane_ref(pane_id);
+            let tab = pane.current_tab();
+            let is_2d = !matches!(tab.view_mode, ViewMode::Details);
+            let cols = tab.last_grid_cols.max(1);
+            let page_rows = tab.last_viewport_rows.max(1);
+            let primary = primary_target_path(tab);
+            let selected_ordered = selected_paths_for(pane);
+            let selected_count = tab.selected.len();
+            let has_selection_or_cursor = primary.is_some() || selected_count > 0;
+            (is_2d, cols, page_rows, primary, selected_ordered, selected_count, has_selection_or_cursor)
+        };
+        let (is_2d, cols, page_rows, primary_target, selected_ordered, selected_count, has_target) =
+            tab_snapshot_info;
+
+        let can_pane_shortcut =
+            !text_focused && self.modal.is_none() && self.tools.active_tool != Some(ActiveTool::Palette);
+        let can_file_pane_nav = can_pane_shortcut && self.tools.active_tool.is_none();
+
+        ctx.input_mut(|i| {
             let m = i.modifiers;
 
             // Mouse thumb navigation buttons (Windows Explorer Back/Forward)
@@ -2250,7 +3396,7 @@ impl VeloApp {
             }
 
             // Global shortcuts that work regardless of text focus
-            if m.ctrl && m.shift && i.key_pressed(Key::P)
+            if (m.ctrl && m.shift && i.key_pressed(Key::P))
                 || (m.ctrl && !m.shift && !m.alt && (i.key_pressed(Key::P) || i.key_pressed(Key::K)))
             {
                 if self.tools.active_tool == Some(ActiveTool::Palette) {
@@ -2302,7 +3448,7 @@ impl VeloApp {
                 return;
             }
 
-            if text_focused || self.modal.is_some() || self.tools.active_tool == Some(ActiveTool::Palette) {
+            if !can_pane_shortcut {
                 return;
             }
 
@@ -2315,10 +3461,9 @@ impl VeloApp {
                     egui::Event::Cut => {
                         handled_semantic_clip = true;
                         if m.shift && !m.ctrl {
-                            let paths = selected_paths_for(self.pane_ref(pane_id));
-                            if !paths.is_empty() {
+                            if !selected_ordered.is_empty() {
                                 actions.push(UiAction::RequestDelete {
-                                    paths,
+                                    paths: selected_ordered.clone(),
                                     permanent: true,
                                 });
                             }
@@ -2329,8 +3474,7 @@ impl VeloApp {
                     egui::Event::Copy => {
                         handled_semantic_clip = true;
                         if m.shift {
-                            let paths = selected_paths_for(self.pane_ref(pane_id));
-                            actions.push(UiAction::CopyPathText(paths));
+                            actions.push(UiAction::CopyPathText(selected_ordered.clone()));
                         } else {
                             actions.push(UiAction::CopySelected(pane_id));
                         }
@@ -2339,9 +3483,7 @@ impl VeloApp {
                         handled_semantic_clip = true;
                         actions.push(UiAction::PasteInto(pane_id));
                     }
-                    egui::Event::Text(txt)
-                        if !m.ctrl && !m.alt && self.tools.active_tool.is_none() =>
-                    {
+                    egui::Event::Text(txt) if !m.ctrl && !m.alt && can_file_pane_nav => {
                         for ch in txt.chars() {
                             if !ch.is_control() && ch != ' ' {
                                 typeahead_chars.push(ch);
@@ -2358,25 +3500,30 @@ impl VeloApp {
             } else if m.ctrl && i.key_pressed(Key::T) {
                 actions.push(UiAction::NewTab(pane_id));
             } else if m.ctrl && i.key_pressed(Key::W) {
-                let idx = self.pane_ref(pane_id).active_tab;
-                actions.push(UiAction::CloseTab {
-                    pane_id,
-                    tab_idx: idx,
-                });
+                actions.push(UiAction::CloseActiveTab(pane_id));
             } else if m.ctrl && m.shift && i.key_pressed(Key::Tab) {
+                i.consume_key(m, Key::Tab);
                 actions.push(UiAction::PrevTab(pane_id));
             } else if m.ctrl && i.key_pressed(Key::Tab) {
+                i.consume_key(m, Key::Tab);
                 actions.push(UiAction::NextTab(pane_id));
             }
 
-            // Dual-pane focus switch
-            if !m.ctrl && (i.key_pressed(Key::Tab) || (i.key_pressed(Key::F6) && !m.shift)) && self.config.dual_pane {
-                actions.push(UiAction::FocusPane(1 - pane_id));
+            // Dual-pane focus switch without egui focus traversal stealing Tab
+            if !m.ctrl && can_file_pane_nav && (i.consume_key(m, Key::Tab) || (i.key_pressed(Key::F6) && !m.shift)) {
+                if self.config.dual_pane {
+                    actions.push(UiAction::FocusPane(1 - pane_id));
+                }
             }
 
             // Navigation
-            if (m.alt && i.key_pressed(Key::ArrowLeft)) || (!m.ctrl && !m.alt && i.key_pressed(Key::Backspace)) {
+            if m.alt && i.key_pressed(Key::ArrowLeft) {
                 actions.push(UiAction::NavigateBack(pane_id));
+            } else if !m.ctrl && !m.alt && i.key_pressed(Key::Backspace) {
+                match self.config.backspace_action {
+                    BackspaceAction::HistoryBack => actions.push(UiAction::NavigateBack(pane_id)),
+                    BackspaceAction::NavigateUp => actions.push(UiAction::NavigateUp(pane_id)),
+                }
             } else if m.alt && i.key_pressed(Key::ArrowRight) {
                 actions.push(UiAction::NavigateForward(pane_id));
             } else if m.alt && i.key_pressed(Key::ArrowUp) {
@@ -2384,7 +3531,7 @@ impl VeloApp {
             } else if m.ctrl && i.key_pressed(Key::R) {
                 actions.push(UiAction::RefreshPane(pane_id));
             } else if i.key_pressed(Key::F5) {
-                if self.config.dual_pane && !self.pane_ref(pane_id).current_tab().selected.is_empty() {
+                if self.config.dual_pane && selected_count > 0 {
                     actions.push(UiAction::CopyToOtherPane);
                 } else {
                     actions.push(UiAction::RefreshPane(pane_id));
@@ -2397,17 +3544,17 @@ impl VeloApp {
             if m.ctrl && i.key_pressed(Key::Num1) {
                 actions.push(UiAction::SetViewMode {
                     pane_id,
-                    mode: crate::model::ViewMode::Details,
+                    mode: ViewMode::Details,
                 });
             } else if m.ctrl && i.key_pressed(Key::Num2) {
                 actions.push(UiAction::SetViewMode {
                     pane_id,
-                    mode: crate::model::ViewMode::Grid,
+                    mode: ViewMode::Grid,
                 });
             } else if m.ctrl && i.key_pressed(Key::Num3) {
                 actions.push(UiAction::SetViewMode {
                     pane_id,
-                    mode: crate::model::ViewMode::CompactList,
+                    mode: ViewMode::CompactList,
                 });
             } else if m.ctrl && i.key_pressed(Key::H) {
                 actions.push(UiAction::ToggleHidden);
@@ -2421,10 +3568,23 @@ impl VeloApp {
             } else if m.ctrl && i.key_pressed(Key::D) {
                 actions.push(UiAction::OpenTool(ActiveTool::DirDiff));
             } else if m.ctrl && m.shift && i.key_pressed(Key::B) {
-                let paths = selected_paths_for(self.pane_ref(pane_id));
-                actions.push(UiAction::ShelfAdd(paths));
+                actions.push(UiAction::ShelfAdd(selected_ordered.clone()));
             } else if m.ctrl && !m.shift && i.key_pressed(Key::B) {
                 actions.push(UiAction::ShelfToggle);
+            }
+
+            // Shift+F10 Context Menu
+            if m.shift && i.key_pressed(Key::F10) && can_file_pane_nav {
+                let pos = i
+                    .pointer
+                    .hover_pos()
+                    .unwrap_or_else(|| i.screen_rect().center());
+                let paths = if !selected_ordered.is_empty() {
+                    selected_ordered.clone()
+                } else {
+                    primary_target.clone().into_iter().collect()
+                };
+                open_kbd_context_menu = Some((pos, paths));
             }
 
             // Selection & File ops
@@ -2432,11 +3592,10 @@ impl VeloApp {
                 actions.push(UiAction::SelectAll(pane_id));
             } else if m.ctrl && i.key_pressed(Key::I) {
                 actions.push(UiAction::InvertSelection(pane_id));
-            } else if m.ctrl && i.key_pressed(Key::Space) {
+            } else if m.ctrl && i.consume_key(m, Key::Space) {
                 actions.push(UiAction::ToggleCursorSelection(pane_id));
             } else if !handled_semantic_clip && m.ctrl && m.shift && i.key_pressed(Key::C) {
-                let paths = selected_paths_for(self.pane_ref(pane_id));
-                actions.push(UiAction::CopyPathText(paths));
+                actions.push(UiAction::CopyPathText(selected_ordered.clone()));
             } else if !handled_semantic_clip && m.ctrl && i.key_pressed(Key::C) {
                 actions.push(UiAction::CopySelected(pane_id));
             } else if !handled_semantic_clip && m.ctrl && i.key_pressed(Key::X) {
@@ -2452,58 +3611,39 @@ impl VeloApp {
             } else if m.ctrl && m.alt && i.key_pressed(Key::N) {
                 actions.push(UiAction::RequestNewFile(pane_id));
             } else if i.key_pressed(Key::F2) {
-                if let Some(first) = self
-                    .pane_ref(pane_id)
-                    .current_tab()
-                    .selected
-                    .iter()
-                    .next()
-                    .cloned()
-                {
-                    actions.push(UiAction::RequestRename(first));
+                if let Some(target) = primary_target.clone() {
+                    actions.push(UiAction::RequestRename(target));
                 }
-            } else if i.key_pressed(Key::Space) {
-                actions.push(UiAction::ToggleQuickLook(None));
+            } else if can_file_pane_nav && !m.ctrl && !m.alt && !m.shift && i.consume_key(m, Key::Space) {
+                actions.push(UiAction::ToggleQuickLook(primary_target.clone()));
             } else if m.alt && i.key_pressed(Key::Enter) {
-                if let Some(first) = self
-                    .pane_ref(pane_id)
-                    .current_tab()
-                    .selected
-                    .iter()
-                    .next()
-                    .cloned()
-                {
-                    actions.push(UiAction::ShowProperties(first));
+                if selected_count > 1 {
+                    actions.push(UiAction::ShowMultiProperties(selected_ordered.clone()));
+                } else if let Some(target) = primary_target.clone() {
+                    actions.push(UiAction::ShowProperties(target));
                 }
             } else if m.ctrl && i.key_pressed(Key::Enter) {
-                if let Some(first) = self
-                    .pane_ref(pane_id)
-                    .current_tab()
-                    .selected
-                    .iter()
-                    .next()
-                    .cloned()
-                {
-                    if first.is_dir() {
-                        actions.push(UiAction::OpenInNewTab { pane_id, path: first });
-                    }
+                if let Some(target) = primary_target.clone() {
+                    actions.push(UiAction::OpenInNewTab {
+                        pane_id,
+                        path: target,
+                    });
                 }
-            } else if i.key_pressed(Key::Enter) {
-                if let Some(first) = self
-                    .pane_ref(pane_id)
-                    .current_tab()
-                    .selected
-                    .iter()
-                    .next()
-                    .cloned()
-                {
+            } else if i.key_pressed(Key::Enter) && has_target && can_file_pane_nav {
+                if selected_count > 1 {
+                    actions.push(UiAction::OpenSelected(pane_id));
+                } else if let Some(target) = primary_target.clone() {
                     actions.push(UiAction::OpenEntry {
                         pane_id,
-                        path: first,
+                        path: target,
                     });
                 }
             } else if !handled_semantic_clip && i.key_pressed(Key::Delete) {
-                let paths = selected_paths_for(self.pane_ref(pane_id));
+                let paths = if !selected_ordered.is_empty() {
+                    selected_ordered.clone()
+                } else {
+                    primary_target.clone().into_iter().collect()
+                };
                 if !paths.is_empty() {
                     actions.push(UiAction::RequestDelete {
                         paths,
@@ -2513,10 +3653,9 @@ impl VeloApp {
             }
 
             // Full 1D & 2D Keyboard Cursor Navigation + Shift/Ctrl Multi-Selection
-            if !m.alt {
-                let tab = self.pane_ref(pane_id).current_tab();
-                let is_2d = !matches!(tab.view_mode, crate::model::ViewMode::Details);
-                let row_stride = if is_2d { tab.last_grid_cols.max(1) as isize } else { 1 };
+            if !m.alt && can_file_pane_nav {
+                let row_stride = if is_2d { cols as isize } else { 1 };
+                let page_delta = row_stride * (page_rows as isize);
 
                 if i.key_pressed(Key::ArrowDown) {
                     actions.push(UiAction::MoveCursor {
@@ -2549,14 +3688,14 @@ impl VeloApp {
                 } else if i.key_pressed(Key::PageDown) {
                     actions.push(UiAction::MoveCursor {
                         pane_id,
-                        delta: row_stride * 8,
+                        delta: page_delta,
                         shift: m.shift,
                         ctrl: m.ctrl,
                     });
                 } else if i.key_pressed(Key::PageUp) {
                     actions.push(UiAction::MoveCursor {
                         pane_id,
-                        delta: -(row_stride * 8),
+                        delta: -page_delta,
                         shift: m.shift,
                         ctrl: m.ctrl,
                     });
@@ -2578,51 +3717,16 @@ impl VeloApp {
             }
         });
 
-        // Apply `shared_state` mutations outside `ctx.input(...)` so `ctx.data_mut` never deadlocks.
+        // Apply `shared_state` mutations outside `ctx.input_mut(...)` so `ctx.data_mut` never deadlocks.
+        if let Some((pos, paths)) = open_kbd_context_menu {
+            self.kbd_context_menu = Some((pane_id, pos, paths));
+        }
         if open_quick_jump {
             self.sync_quick_jump_state(ctx);
             actions.push(UiAction::OpenTool(ActiveTool::QuickJump));
         }
         if !typeahead_chars.is_empty() {
-            let now = Instant::now();
-            let query = {
-                let shared = shared_state(ctx);
-                let mut g = shared.lock().unwrap();
-                let expired = g
-                    .typeahead_at
-                    .is_none_or(|t| now.duration_since(t) > Duration::from_millis(900));
-                if expired || g.typeahead_pane != Some(pane_id) {
-                    g.typeahead_query.clear();
-                }
-                g.typeahead_query.push_str(&typeahead_chars.to_lowercase());
-                g.typeahead_pane = Some(pane_id);
-                g.typeahead_at = Some(now);
-                g.typeahead_query.clone()
-            };
-            let tab = self.pane_mut(pane_id).current_tab_mut();
-            let matched = tab
-                .filtered_indices
-                .iter()
-                .enumerate()
-                .find(|(_, &ei)| tab.entries[ei].name.to_lowercase().starts_with(&query))
-                .or_else(|| {
-                    tab.filtered_indices
-                        .iter()
-                        .enumerate()
-                        .find(|(_, &ei)| tab.entries[ei].name.to_lowercase().contains(&query))
-                });
-            if let Some((vis_idx, &ei)) = matched {
-                let target = tab.entries[ei].path.clone();
-                tab.selected.clear();
-                tab.selected.insert(target.clone());
-                tab.anchor_index = Some(vis_idx);
-                tab.cursor_index = Some(vis_idx);
-                tab.scroll_to_cursor = true;
-                tab.recompute_selected_bytes();
-                if self.config.show_preview {
-                    self.request_preview_for(target);
-                }
-            }
+            self.handle_typeahead(ctx, pane_id, &typeahead_chars);
         }
         if focus_address {
             shared_state(ctx).lock().unwrap().focus_address_pane = Some(pane_id);
@@ -2631,6 +3735,9 @@ impl VeloApp {
             shared_state(ctx).lock().unwrap().focus_filter_pane = Some(pane_id);
         }
         if escape_pressed {
+            if self.kbd_context_menu.take().is_some() {
+                return;
+            }
             if self.modal.is_some() {
                 actions.push(UiAction::CloseModal);
             } else if self.tools.active_tool.is_some() {
@@ -2665,6 +3772,256 @@ impl VeloApp {
                     }
                 }
             }
+        }
+    }
+
+    fn handle_typeahead(&mut self, ctx: &egui::Context, pane_id: usize, typed: &str) {
+        let now = Instant::now();
+        let typed_lower = typed.to_lowercase();
+        let (query, match_index) = {
+            let shared = shared_state(ctx);
+            let mut g = shared.lock().unwrap();
+            let expired = g
+                .typeahead_at
+                .is_none_or(|t| now.duration_since(t) > Duration::from_millis(900));
+            if expired || g.typeahead_pane != Some(pane_id) {
+                g.typeahead_query = typed_lower;
+                g.typeahead_match_index = 0;
+            } else if typed_lower.chars().count() == 1 && g.typeahead_query == typed_lower {
+                // Repeated single key: cycle matches unless a 2-char prefix exists.
+                let extended = format!("{}{}", g.typeahead_query, typed_lower);
+                let tab = self.pane_ref(pane_id).current_tab();
+                let has_extended = tab
+                    .filtered_indices
+                    .iter()
+                    .any(|&ei| tab.entries[ei].name.to_lowercase().starts_with(&extended));
+                if has_extended {
+                    g.typeahead_query = extended;
+                    g.typeahead_match_index = 0;
+                } else {
+                    g.typeahead_match_index = g.typeahead_match_index.wrapping_add(1);
+                }
+            } else {
+                g.typeahead_query.push_str(&typed_lower);
+                g.typeahead_match_index = 0;
+            }
+            g.typeahead_pane = Some(pane_id);
+            g.typeahead_at = Some(now);
+            (g.typeahead_query.clone(), g.typeahead_match_index)
+        };
+        ctx.request_repaint_after(Duration::from_millis(900));
+
+        let tab = self.pane_mut(pane_id).current_tab_mut();
+        let mut prefix_matches: Vec<(usize, usize)> = tab
+            .filtered_indices
+            .iter()
+            .enumerate()
+            .filter(|(_, &ei)| tab.entries[ei].name.to_lowercase().starts_with(&query))
+            .map(|(vis, &ei)| (vis, ei))
+            .collect();
+        if prefix_matches.is_empty() {
+            prefix_matches = tab
+                .filtered_indices
+                .iter()
+                .enumerate()
+                .filter(|(_, &ei)| tab.entries[ei].name.to_lowercase().contains(&query))
+                .map(|(vis, &ei)| (vis, ei))
+                .collect();
+        }
+        if !prefix_matches.is_empty() {
+            let (vis_idx, ei) = prefix_matches[match_index % prefix_matches.len()];
+            let target = tab.entries[ei].path.clone();
+            tab.selected.clear();
+            tab.selected.insert(target.clone());
+            tab.anchor_index = Some(vis_idx);
+            tab.cursor_index = Some(vis_idx);
+            tab.scroll_to_cursor = true;
+            tab.recompute_selected_bytes();
+            if self.config.show_preview {
+                self.request_preview_for(target);
+            }
+        }
+    }
+
+    fn render_keyboard_context_menu(
+        &mut self,
+        ctx: &egui::Context,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let Some((pane_id, pos, paths)) = self.kbd_context_menu.clone() else {
+            return;
+        };
+        let lang = self.config.language;
+        let p = &self.palette;
+        let mut close_menu = false;
+
+        let resp = egui::Area::new(egui::Id::new("velofm_kbd_context_menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .fill(p.bg_elevated)
+                    .stroke(egui::Stroke::new(1.0_f32, p.border))
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.set_min_width(180.0);
+                        if !paths.is_empty() {
+                            if ui.button(tr(lang, "action.open")).clicked() {
+                                if paths.len() == 1 {
+                                    actions.push(UiAction::OpenEntry {
+                                        pane_id,
+                                        path: paths[0].clone(),
+                                    });
+                                } else {
+                                    actions.push(UiAction::OpenSelected(pane_id));
+                                }
+                                close_menu = true;
+                            }
+                            if paths.len() == 1 {
+                                if ui.button(tr(lang, "action.rename")).clicked() {
+                                    actions.push(UiAction::RequestRename(paths[0].clone()));
+                                    close_menu = true;
+                                }
+                            }
+                            ui.separator();
+                            if ui.button(tr(lang, "action.copy")).clicked() {
+                                actions.push(UiAction::CopySelected(pane_id));
+                                close_menu = true;
+                            }
+                            if ui.button(tr(lang, "action.cut")).clicked() {
+                                actions.push(UiAction::CutSelected(pane_id));
+                                close_menu = true;
+                            }
+                            if ui.button(tr(lang, "action.duplicate_items")).clicked() {
+                                actions.push(UiAction::DuplicateItems {
+                                    pane_id,
+                                    paths: paths.clone(),
+                                });
+                                close_menu = true;
+                            }
+                            if self.config.dual_pane {
+                                if ui.button(tr(lang, "action.copy_to_other")).clicked() {
+                                    actions.push(UiAction::CopyToOtherPane);
+                                    close_menu = true;
+                                }
+                                if ui.button(tr(lang, "action.move_to_other")).clicked() {
+                                    actions.push(UiAction::MoveToOtherPane);
+                                    close_menu = true;
+                                }
+                            }
+                            ui.separator();
+                            if ui.button(tr(lang, "action.delete")).clicked() {
+                                actions.push(UiAction::RequestDelete {
+                                    paths: paths.clone(),
+                                    permanent: false,
+                                });
+                                close_menu = true;
+                            }
+                            if ui.button(tr(lang, "action.properties")).clicked() {
+                                if paths.len() > 1 {
+                                    actions.push(UiAction::ShowMultiProperties(paths.clone()));
+                                } else {
+                                    actions.push(UiAction::ShowProperties(paths[0].clone()));
+                                }
+                                close_menu = true;
+                            }
+                        } else {
+                            if ui.button(tr(lang, "action.paste")).clicked() {
+                                actions.push(UiAction::PasteInto(pane_id));
+                                close_menu = true;
+                            }
+                            if ui.button(tr(lang, "action.new_folder")).clicked() {
+                                actions.push(UiAction::RequestNewFolder(pane_id));
+                                close_menu = true;
+                            }
+                            if ui.button(tr(lang, "action.new_file")).clicked() {
+                                actions.push(UiAction::RequestNewFile(pane_id));
+                                close_menu = true;
+                            }
+                            if ui.button(tr(lang, "nav.refresh")).clicked() {
+                                actions.push(UiAction::RefreshPane(pane_id));
+                                close_menu = true;
+                            }
+                        }
+                    });
+            });
+
+        if close_menu || resp.response.clicked_elsewhere() {
+            self.kbd_context_menu = None;
+        }
+    }
+
+    fn render_toasts(&self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let (has_any, mut toasts_local, min_rem) = {
+            let shared = shared_state(ctx);
+            let mut g = shared.lock().unwrap();
+            if g.toasts.is_empty() {
+                (false, Vec::new(), None)
+            } else {
+                g.toasts
+                    .retain(|t| now.duration_since(t.created_at) < Duration::from_millis(3200));
+                let rem = g
+                    .toasts
+                    .iter()
+                    .map(|t| {
+                        Duration::from_millis(3200)
+                            .saturating_sub(now.duration_since(t.created_at))
+                    })
+                    .min();
+                let taken = std::mem::take(&mut g.toasts);
+                ( !taken.is_empty(), taken, rem )
+            }
+        };
+        if !has_any {
+            return;
+        }
+
+        let p = &self.palette;
+        let mut dismissed_idx: Option<usize> = None;
+        egui::Area::new(egui::Id::new("velofm_toast_stack"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -40.0))
+            .show(ctx, |ui| {
+                ui.vertical(|ui| {
+                    for (idx, t) in toasts_local.iter().enumerate() {
+                        let border_col = match t.kind {
+                            ToastKind::Info => p.accent,
+                            ToastKind::Success => p.success,
+                            ToastKind::Warning => p.warning,
+                            ToastKind::Error => p.error,
+                        };
+                        egui::Frame::popup(ui.style())
+                            .fill(p.bg_elevated)
+                            .stroke(egui::Stroke::new(1.0_f32, border_col))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(&t.message)
+                                            .small()
+                                            .color(p.text_primary),
+                                    );
+                                    if ui.small_button("×").clicked() {
+                                        dismissed_idx = Some(idx);
+                                    }
+                                });
+                            });
+                    }
+                });
+            });
+
+        if let Some(idx) = dismissed_idx {
+            if idx < toasts_local.len() {
+                toasts_local.remove(idx);
+            }
+        }
+        if !toasts_local.is_empty() {
+            let shared = shared_state(ctx);
+            let mut g = shared.lock().unwrap();
+            toasts_local.extend(g.toasts.drain(..));
+            g.toasts = toasts_local;
+        }
+        if let Some(rem) = min_rem {
+            ctx.request_repaint_after(rem.max(Duration::from_millis(16)));
         }
     }
 
@@ -2711,13 +4068,43 @@ impl eframe::App for VeloApp {
             windows_api::set_dark_titlebar(0, self.config.theme.is_dark());
         }
 
+        if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
+            let w = rect.width();
+            let h = rect.height();
+            if w >= 640.0 && h >= 420.0 {
+                self.last_viewport_size = Some((w, h));
+            }
+        }
+
+        // Expire stale typeahead badge cleanly without continuous polling.
+        {
+            let shared = shared_state(ctx);
+            let mut g = shared.lock().unwrap();
+            if let Some(t) = g.typeahead_at {
+                if t.elapsed() >= Duration::from_millis(900) {
+                    g.typeahead_query.clear();
+                    g.typeahead_at = None;
+                    g.typeahead_pane = None;
+                    g.typeahead_match_index = 0;
+                }
+            }
+        }
+
+        if let Some(dirty_at) = self.config_dirty_since {
+            if dirty_at.elapsed() >= Duration::from_millis(350) {
+                self.flush_config_async();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(360) - dirty_at.elapsed());
+            }
+        }
+
         self.drain_worker_events(ctx);
         self.handle_screenshot_qa(ctx);
 
         let mut actions = Vec::new();
         self.handle_global_shortcuts(ctx, &mut actions);
         if let Some(msg) = self.status_message.take() {
-            self.push_toast(ctx, msg, crate::ui::ToastKind::Info);
+            self.push_toast(ctx, msg, ToastKind::Info);
         }
 
         let snap = UiContextSnapshot {
@@ -2733,9 +4120,11 @@ impl eframe::App for VeloApp {
             transfers: &self.transfers,
             preview: self.preview.as_ref(),
             tags: &self.config.tags,
+            config: &self.config,
         };
 
         egui::TopBottomPanel::top("velofm_toolbar")
+            .frame(toolbar_frame(&self.palette, self.config.density))
             .exact_height(self.config.density.toolbar_height())
             .show(ctx, |ui| {
                 let pane_ref = if self.active_pane == 0 {
@@ -2751,6 +4140,7 @@ impl eframe::App for VeloApp {
         }
 
         egui::TopBottomPanel::bottom("velofm_status_bar")
+            .frame(status_bar_frame(&self.palette))
             .exact_height(28.0)
             .show(ctx, |ui| {
                 let pane_ref = if self.active_pane == 0 {
@@ -2766,13 +4156,10 @@ impl eframe::App for VeloApp {
                 ));
             });
 
-        let shelf_open = {
-            let shared = shared_state(ctx);
-            let open = shared.lock().unwrap().shelf_open;
-            open
-        };
+        let shelf_open = shared_state(ctx).lock().unwrap().shelf_open;
         if shelf_open {
             egui::TopBottomPanel::bottom("velofm_file_shelf")
+                .frame(panel_frame(&self.palette))
                 .exact_height(38.0)
                 .show(ctx, |ui| {
                     actions.extend(power_panels::render_file_shelf_bar(
@@ -2796,15 +4183,15 @@ impl eframe::App for VeloApp {
             } else {
                 (
                     "velofm_terminal_drawer",
-                    self.terminal.height.clamp(240.0, max_h),
+                    self.terminal.height.clamp(200.0, max_h),
                     200.0,
                 )
             };
-            let panel_frame = egui::Frame::side_top_panel(&ctx.style())
+            let drawer_frame = egui::Frame::side_top_panel(&ctx.style())
                 .fill(self.palette.bg_secondary)
                 .inner_margin(egui::Margin::symmetric(10, 8));
             egui::TopBottomPanel::bottom(panel_id)
-                .frame(panel_frame)
+                .frame(drawer_frame)
                 .resizable(true)
                 .default_height(default_h)
                 .min_height(min_h)
@@ -2819,12 +4206,8 @@ impl eframe::App for VeloApp {
                 });
         }
 
-        let sidebar_collapsed = {
-            let shared = shared_state(ctx);
-            let g = shared.lock().unwrap();
-            g.sidebar_collapsed
-        };
-        let sidebar_panel = egui::SidePanel::left("velofm_sidebar");
+        let sidebar_collapsed = shared_state(ctx).lock().unwrap().sidebar_collapsed;
+        let sidebar_panel = egui::SidePanel::left("velofm_sidebar").frame(sidebar_frame(&self.palette));
         if sidebar_collapsed {
             sidebar_panel
                 .resizable(false)
@@ -2859,6 +4242,7 @@ impl eframe::App for VeloApp {
 
         if self.config.show_preview {
             egui::SidePanel::right("velofm_preview")
+                .frame(panel_frame(&self.palette))
                 .resizable(true)
                 .default_width(330.0)
                 .min_width(240.0)
@@ -2871,122 +4255,142 @@ impl eframe::App for VeloApp {
                 });
         }
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            if self.config.dual_pane {
-                ui.columns(2, |cols| {
-                    actions.extend(pane::render_pane(
-                        &mut cols[0],
-                        &mut self.left_pane,
-                        self.active_pane == 0,
-                        &snap,
-                    ));
-                    actions.extend(pane::render_pane(
-                        &mut cols[1],
-                        &mut self.right_pane,
-                        self.active_pane == 1,
-                        &snap,
-                    ));
-                });
-            } else {
-                actions.extend(pane::render_pane(
-                    ui,
-                    &mut self.left_pane,
-                    true,
-                    &snap,
-                ));
-            }
-            // External OS drag-and-drop overlay & drop capture
-            let (hovered_os_files, dropped_os_files, shift_down) = ctx.input(|i| {
-                (
-                    !i.raw.hovered_files.is_empty(),
-                    i.raw.dropped_files.clone(),
-                    i.modifiers.shift,
-                )
-            });
-            if hovered_os_files {
-                let rect = ui.max_rect();
-                ui.painter().rect_filled(
-                    rect,
-                    6.0,
-                    egui::Color32::from_rgba_unmultiplied(
-                        snap.palette.accent.r(),
-                        snap.palette.accent.g(),
-                        snap.palette.accent.b(),
-                        32,
-                    ),
-                );
-                ui.painter().rect_stroke(
-                    rect,
-                    6.0,
-                    egui::Stroke::new(2.0_f32, snap.palette.accent),
-                    egui::StrokeKind::Inside,
-                );
-                ui.painter().text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    tr(self.config.language, "drop.overlay"),
-                    egui::FontId::proportional(16.0),
-                    snap.palette.text_primary,
-                );
-            }
-            if !dropped_os_files.is_empty() {
-                let paths: Vec<PathBuf> = dropped_os_files
-                    .into_iter()
-                    .filter_map(|df| df.path)
-                    .collect();
-                if !paths.is_empty() {
-                    actions.push(UiAction::ExternalFilesDropped {
-                        pane_id: self.active_pane,
-                        paths,
-                        copy: !shift_down,
-                    });
-                }
-            }
+        egui::CentralPanel::default()
+            .frame(canvas_frame(&self.palette))
+            .show(ctx, |ui| {
+                if self.config.dual_pane {
+                    let avail = ui.available_rect_before_wrap();
+                    let splitter_w = 4.0_f32;
+                    let usable_w = (avail.width() - splitter_w).max(360.0);
+                    let min_pane = 180.0_f32.min(usable_w * 0.45);
+                    let left_w = (usable_w * self.dual_pane_ratio)
+                        .clamp(min_pane, (usable_w - min_pane).max(min_pane));
+                    let left_rect =
+                        Rect::from_min_size(avail.min, Vec2::new(left_w, avail.height()));
+                    let splitter_rect = Rect::from_min_size(
+                        Pos2::new(left_rect.max.x, avail.min.y),
+                        Vec2::new(splitter_w, avail.height()),
+                    );
+                    let right_rect = Rect::from_min_max(
+                        Pos2::new(splitter_rect.max.x, avail.min.y),
+                        avail.max,
+                    );
 
-            // Floating auto-expiring toast stack
-            let active_toasts = {
-                let now = Instant::now();
-                let shared = shared_state(ctx);
-                let mut g = shared.lock().unwrap();
-                g.toasts
-                    .retain(|t| now.duration_since(t.created_at) < Duration::from_millis(3200));
-                g.toasts.clone()
-            };
-            if !active_toasts.is_empty() {
-                let p = snap.palette;
-                egui::Area::new(egui::Id::new("velofm_toast_stack"))
-                    .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -40.0))
-                    .show(ctx, |ui| {
-                        ui.vertical(|ui| {
-                            for (idx, t) in active_toasts.iter().enumerate() {
-                                let border_col = match t.kind {
-                                    crate::ui::ToastKind::Info => p.accent,
-                                    crate::ui::ToastKind::Success => p.success,
-                                    crate::ui::ToastKind::Warning => p.warning,
-                                    crate::ui::ToastKind::Error => p.error,
-                                };
-                                egui::Frame::popup(ui.style())
-                                    .fill(p.bg_elevated)
-                                    .stroke(egui::Stroke::new(1.0_f32, border_col))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                egui::RichText::new(&t.message)
-                                                    .small()
-                                                    .color(p.text_primary),
-                                            );
-                                            if ui.small_button("×").clicked() {
-                                                shared_state(ctx).lock().unwrap().toasts.remove(idx);
-                                            }
-                                        });
-                                    });
-                            }
-                        });
+                    ui.scope_builder(UiBuilder::new().max_rect(left_rect), |ui| {
+                        ui.set_clip_rect(left_rect);
+                        actions.extend(pane::render_pane(
+                            ui,
+                            &mut self.left_pane,
+                            self.active_pane == 0,
+                            &snap,
+                        ));
                     });
-                ctx.request_repaint_after(Duration::from_millis(120));
-            }
-            let _ = tr(self.config.language, "app.title");
-        });
+
+                    let split_resp = ui.interact(
+                        splitter_rect.expand2(Vec2::new(2.0, 0.0)),
+                        egui::Id::new("velofm_dual_pane_splitter"),
+                        Sense::click_and_drag(),
+                    );
+                    if split_resp.hovered() || split_resp.dragged() {
+                        ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    }
+                    if split_resp.double_clicked() {
+                        self.dual_pane_ratio = 0.5;
+                    } else if split_resp.dragged() {
+                        if let Some(pointer) = split_resp.interact_pointer_pos() {
+                            self.dual_pane_ratio =
+                                ((pointer.x - avail.left()) / avail.width().max(1.0)).clamp(0.2, 0.8);
+                        }
+                    }
+                    let line_col = if split_resp.hovered() || split_resp.dragged() {
+                        snap.palette.accent
+                    } else {
+                        snap.palette.border
+                    };
+                    let cx = splitter_rect.center().x;
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(cx, splitter_rect.top()),
+                            Pos2::new(cx, splitter_rect.bottom()),
+                        ],
+                        egui::Stroke::new(
+                            if split_resp.hovered() || split_resp.dragged() {
+                                2.0_f32
+                            } else {
+                                1.0_f32
+                            },
+                            line_col,
+                        ),
+                    );
+
+                    ui.scope_builder(UiBuilder::new().max_rect(right_rect), |ui| {
+                        ui.set_clip_rect(right_rect);
+                        actions.extend(pane::render_pane(
+                            ui,
+                            &mut self.right_pane,
+                            self.active_pane == 1,
+                            &snap,
+                        ));
+                    });
+                } else {
+                    actions.extend(pane::render_pane(
+                        ui,
+                        &mut self.left_pane,
+                        true,
+                        &snap,
+                    ));
+                }
+
+                // External OS drag-and-drop overlay & drop capture
+                let (hovered_os_files, dropped_os_files, shift_down) = ctx.input(|i| {
+                    (
+                        !i.raw.hovered_files.is_empty(),
+                        i.raw.dropped_files.clone(),
+                        i.modifiers.shift,
+                    )
+                });
+                if hovered_os_files {
+                    let rect = ui.max_rect();
+                    ui.painter().rect_filled(
+                        rect,
+                        6.0,
+                        egui::Color32::from_rgba_unmultiplied(
+                            snap.palette.accent.r(),
+                            snap.palette.accent.g(),
+                            snap.palette.accent.b(),
+                            32,
+                        ),
+                    );
+                    ui.painter().rect_stroke(
+                        rect,
+                        6.0,
+                        egui::Stroke::new(2.0_f32, snap.palette.accent),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        tr(self.config.language, "drop.overlay"),
+                        egui::FontId::proportional(16.0),
+                        snap.palette.text_primary,
+                    );
+                }
+                if !dropped_os_files.is_empty() {
+                    let paths: Vec<PathBuf> = dropped_os_files
+                        .into_iter()
+                        .filter_map(|df| df.path)
+                        .collect();
+                    if !paths.is_empty() {
+                        actions.push(UiAction::ExternalFilesDropped {
+                            pane_id: self.active_pane,
+                            paths,
+                            copy: !shift_down,
+                        });
+                    }
+                }
+            });
+
+        self.render_toasts(ctx);
 
         if self.tools.active_tool == Some(ActiveTool::Palette) {
             if let Some(act) =
@@ -3011,19 +4415,236 @@ impl eframe::App for VeloApp {
                 &snap,
             ));
         }
+        if matches!(self.modal, Some(ActiveModal::UndoHistory)) {
+            modals::publish_undo_history(ctx, &self.undo_stack, &self.redo_stack);
+        }
         actions.extend(modals::render_modals(
             ctx,
             &mut self.modal,
             &self.config,
             &snap,
         ));
+        self.render_keyboard_context_menu(ctx, &mut actions);
 
         self.handle_actions(ctx, actions);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.config.remember_window_size {
+            if let Some((w, h)) = self.last_viewport_size {
+                self.config.window_width = w;
+                self.config.window_height = h;
+            }
+        }
+        if self.config.restore_tabs_on_startup {
+            self.config.last_session = Some(WorkspaceSnapshot {
+                name: "__last_session__".to_string(),
+                dual_pane: self.config.dual_pane,
+                show_preview: self.config.show_preview,
+                active_pane: self.active_pane,
+                left_pane: pane_to_snapshot(&self.left_pane),
+                right_pane: pane_to_snapshot(&self.right_pane),
+            });
+        }
         let _ = save_config(&self.config);
     }
+}
+
+fn parse_cli_view_mode() -> Option<ViewMode> {
+    let args: Vec<String> = std::env::args().collect();
+    for (idx, arg) in args.iter().enumerate() {
+        let val = if arg == "--view" {
+            args.get(idx + 1).map(String::as_str)
+        } else {
+            arg.strip_prefix("--view=")
+        };
+        if let Some(raw) = val {
+            return match raw.trim().to_ascii_lowercase().as_str() {
+                "details" => Some(ViewMode::Details),
+                "grid" => Some(ViewMode::Grid),
+                "compact" | "compact-list" | "compact_list" => Some(ViewMode::CompactList),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+fn sync_worker_config(config: &AppConfig) {
+    set_worker_language(config.language);
+    set_watcher_enabled(config.enable_dir_watcher);
+    set_watcher_debounce_ms(config.watcher_debounce_ms);
+    set_show_system_files(config.show_system_files);
+    set_git_status_enabled(config.enable_git_status);
+    set_default_conflict_policy(config.default_conflict_policy);
+}
+
+fn send_scan_request(
+    tx: &Sender<WorkerRequest>,
+    pane_id: usize,
+    tab: &mut TabState,
+    config: &AppConfig,
+) {
+    tab.loading = true;
+    tab.error = None;
+    let _ = tx.send(WorkerRequest::ScanDirConfigured {
+        pane_id,
+        tab_id: tab.id,
+        path: tab.path.clone(),
+        show_hidden: config.show_hidden,
+        show_system: config.show_system_files,
+        sort_column: tab.sort_column,
+        sort_direction: tab.sort_direction,
+        folders_first: config.folders_first,
+        natural_sort: config.natural_sort,
+        enable_git_status: config.enable_git_status,
+    });
+}
+
+fn restore_pane_from_snapshot(pane: &mut PaneState, snap: &PaneSnapshot, next_id: &mut u64) {
+    if snap.tabs.is_empty() {
+        return;
+    }
+    let mut tabs = Vec::new();
+    for ts in &snap.tabs {
+        let id = *next_id;
+        *next_id += 1;
+        tabs.push(TabState::from_snapshot(id, ts));
+    }
+    pane.tabs = tabs;
+    pane.active_tab = snap.active_tab.min(pane.tabs.len().saturating_sub(1));
+    pane.address_input = pane.current_tab().path.display().to_string();
+}
+
+fn apply_cursor_move(
+    tab: &mut TabState,
+    next: usize,
+    shift: bool,
+    ctrl: bool,
+) -> Option<PathBuf> {
+    let mut preview_target = None;
+    if shift {
+        let anchor = tab
+            .anchor_index
+            .unwrap_or_else(|| tab.cursor_index.unwrap_or(0));
+        tab.anchor_index = Some(anchor);
+        let (lo, hi) = if anchor <= next {
+            (anchor, next)
+        } else {
+            (next, anchor)
+        };
+        if !ctrl {
+            tab.selected.clear();
+        }
+        for &ei in &tab.filtered_indices[lo..=hi] {
+            tab.selected.insert(tab.entries[ei].path.clone());
+        }
+        tab.cursor_index = Some(next);
+    } else if ctrl {
+        tab.cursor_index = Some(next);
+    } else {
+        let path = tab.entries[tab.filtered_indices[next]].path.clone();
+        tab.selected.clear();
+        tab.selected.insert(path.clone());
+        tab.anchor_index = Some(next);
+        tab.cursor_index = Some(next);
+        preview_target = Some(path);
+    }
+    tab.scroll_to_cursor = true;
+    tab.recompute_selected_bytes();
+    preview_target
+}
+
+fn primary_target_path(tab: &TabState) -> Option<PathBuf> {
+    if let Some(ci) = tab.cursor_index {
+        if let Some(&ei) = tab.filtered_indices.get(ci) {
+            let cursor_path = &tab.entries[ei].path;
+            if tab.selected.is_empty() || tab.selected.contains(cursor_path) {
+                return Some(cursor_path.clone());
+            }
+        }
+    }
+    if !tab.selected.is_empty() {
+        for &ei in &tab.filtered_indices {
+            let p = &tab.entries[ei].path;
+            if tab.selected.contains(p) {
+                return Some(p.clone());
+            }
+        }
+    }
+    tab.cursor_index
+        .and_then(|ci| tab.filtered_indices.get(ci))
+        .map(|&ei| tab.entries[ei].path.clone())
+}
+
+fn selected_paths_ordered(pane: &PaneState) -> Vec<PathBuf> {
+    let tab = pane.current_tab();
+    if tab.selected.is_empty() {
+        return Vec::new();
+    }
+    tab.filtered_indices
+        .iter()
+        .filter_map(|&ei| {
+            let p = &tab.entries[ei].path;
+            tab.selected.contains(p).then(|| p.clone())
+        })
+        .collect()
+}
+
+fn launch_external_terminal(config: &AppConfig, dir: &Path) -> Result<(), String> {
+    let working_dir = if dir.is_dir() { dir } else { Path::new(".") };
+    match config.external_terminal {
+        TerminalApp::AutoWt => windows_api::open_external_terminal(working_dir),
+        TerminalApp::PowerShell7 => std::process::Command::new("pwsh.exe")
+            .args(["-NoExit", "-WorkingDirectory"])
+            .arg(working_dir)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+        TerminalApp::WindowsPowerShell => {
+            let escaped = working_dir.to_string_lossy().replace('\'', "''");
+            std::process::Command::new("powershell.exe")
+                .args([
+                    "-NoExit",
+                    "-Command",
+                    &format!("Set-Location -LiteralPath '{escaped}'"),
+                ])
+                .current_dir(working_dir)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
+        TerminalApp::Cmd => std::process::Command::new("cmd.exe")
+            .args(["/K", "cd", "/D"])
+            .arg(working_dir)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+        TerminalApp::Custom => {
+            let raw = config.custom_terminal_command.trim();
+            if raw.is_empty() {
+                return windows_api::open_external_terminal(working_dir);
+            }
+            let expanded = raw.replace("{dir}", &working_dir.display().to_string());
+            std::process::Command::new("cmd.exe")
+                .args(["/C", "start", "", &expanded])
+                .current_dir(working_dir)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
+    }
+}
+
+fn launch_external_editor(config: &AppConfig, path: &Path) -> Result<(), String> {
+    let editor = config.external_editor.trim();
+    let cmd = if editor.is_empty() { "code" } else { editor };
+    std::process::Command::new("cmd.exe")
+        .args(["/C", cmd])
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 /// Loads Windows system fonts (`segoeui.ttf`, `consola.ttf`, `seguisym.ttf`) for full Turkish & symbol coverage.
@@ -3123,14 +4744,11 @@ fn handle_builtin_terminal_command(app: &mut VeloApp, trimmed: &str) -> bool {
             false,
         ));
     } else {
-        let msg = match app.config.language {
-            crate::model::Language::Tr => {
-                format!("Klasör bulunamadı: {}", candidate.display())
-            }
-            crate::model::Language::En => {
-                format!("Directory not found: {}", candidate.display())
-            }
-        };
+        let msg = tr_fmt(
+            app.config.language,
+            "err.not_found",
+            &[("path", &candidate.display().to_string())],
+        );
         app.terminal.log.push((trimmed.to_string(), msg, true));
     }
     true
@@ -3160,63 +4778,14 @@ fn selected_or_all_entries(tab: &TabState) -> Vec<FileEntry> {
     }
 }
 
-fn pane_to_snapshot(pane: &PaneState) -> crate::model::PaneSnapshot {
-    crate::model::PaneSnapshot {
-        tabs: pane
-            .tabs
-            .iter()
-            .map(|t| TabSnapshot {
-                path: t.path.clone(),
-                title: t.title.clone(),
-                sort_column: t.sort_column,
-                sort_direction: t.sort_direction,
-                view_mode: t.view_mode,
-            })
-            .collect(),
+fn pane_to_snapshot(pane: &PaneState) -> PaneSnapshot {
+    PaneSnapshot {
+        tabs: pane.tabs.iter().map(TabState::to_snapshot).collect(),
         active_tab: pane.active_tab,
     }
 }
 
-fn sort_and_filter_tab(tab: &mut TabState, folders_first: bool, tag_filter: Option<TagColor>) {
-    let col = tab.sort_column;
-    let dir = tab.sort_direction;
-
-    tab.entries.sort_by(|a, b| {
-        if folders_first {
-            match (a.is_dir(), b.is_dir()) {
-                (true, false) => return std::cmp::Ordering::Less,
-                (false, true) => return std::cmp::Ordering::Greater,
-                _ => {}
-            }
-        }
-        let ord = match col {
-            SortColumn::Name => natural_cmp(&a.name, &b.name),
-            SortColumn::Size => {
-                let sa = if a.is_dir() {
-                    tab.folder_sizes.get(&a.path).copied().unwrap_or(0)
-                } else {
-                    a.size
-                };
-                let sb = if b.is_dir() {
-                    tab.folder_sizes.get(&b.path).copied().unwrap_or(0)
-                } else {
-                    b.size
-                };
-                sa.cmp(&sb)
-            }
-            SortColumn::Modified => a.modified.cmp(&b.modified),
-            SortColumn::Type | SortColumn::Extension => a
-                .extension
-                .to_lowercase()
-                .cmp(&b.extension.to_lowercase())
-                .then_with(|| natural_cmp(&a.name, &b.name)),
-        };
-        match dir {
-            SortDirection::Ascending => ord,
-            SortDirection::Descending => ord.reverse(),
-        }
-    });
-
+fn filter_tab_only(tab: &mut TabState, tag_filter: Option<TagColor>) {
     let filter = tab.filter_text.trim();
     if filter.is_empty() {
         tab.filtered_indices = tab
@@ -3234,6 +4803,60 @@ fn sort_and_filter_tab(tab: &mut TabState, folders_first: bool, tag_filter: Opti
         tab.filtered_indices = indices;
     }
     tab.recompute_cached_stats();
+}
+
+fn sort_and_filter_tab(
+    tab: &mut TabState,
+    folders_first: bool,
+    natural_sort: bool,
+    tag_filter: Option<TagColor>,
+) {
+    let col = tab.sort_column;
+    let dir = tab.sort_direction;
+    let folder_sizes = tab.folder_sizes.clone();
+
+    let cmp_name = |a: &str, b: &str| {
+        if natural_sort {
+            natural_cmp(a, b)
+        } else {
+            cmp_ignore_case(a, b)
+        }
+    };
+
+    tab.entries_mut().sort_by(|a, b| {
+        if folders_first {
+            match (a.is_dir(), b.is_dir()) {
+                (true, false) => return std::cmp::Ordering::Less,
+                (false, true) => return std::cmp::Ordering::Greater,
+                _ => {}
+            }
+        }
+        let ord = match col {
+            SortColumn::Name => cmp_name(&a.name, &b.name),
+            SortColumn::Size => {
+                let sa = if a.is_dir() {
+                    folder_sizes.get(&a.path).copied().unwrap_or(0)
+                } else {
+                    a.size
+                };
+                let sb = if b.is_dir() {
+                    folder_sizes.get(&b.path).copied().unwrap_or(0)
+                } else {
+                    b.size
+                };
+                sa.cmp(&sb)
+            }
+            SortColumn::Modified => a.modified.cmp(&b.modified),
+            SortColumn::Type | SortColumn::Extension => cmp_ignore_case(&a.extension, &b.extension)
+                .then_with(|| cmp_name(&a.name, &b.name)),
+        };
+        match dir {
+            SortDirection::Ascending => ord,
+            SortDirection::Descending => ord.reverse(),
+        }
+    });
+
+    filter_tab_only(tab, tag_filter);
 }
 
 fn save_screenshot_png(path: &Path, img: &egui::ColorImage) -> Result<(), String> {
@@ -3259,7 +4882,9 @@ fn _unused_map_guard(_m: &HashMap<PathBuf, TagColor>) {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{ThemeKind, ViewMode};
+    use crate::model::{
+        EntryKind, FileAttributes, ThemeKind, TransferConflict, ViewMode,
+    };
     use egui::Modifiers;
 
     fn make_test_app() -> VeloApp {
@@ -3267,7 +4892,7 @@ mod tests {
         let palette = ThemePalette::from_theme(ThemeKind::ObsidianDark);
         let (tx, _rx) = unbounded();
         let (_ev_tx, rx) = unbounded();
-        let (tree_tx, tree_rx) = unbounded();
+        let (async_ev_tx, async_ev_rx) = unbounded();
         let path = PathBuf::from("C:\\");
         VeloApp {
             config,
@@ -3288,11 +4913,17 @@ mod tests {
             status_message: None,
             next_id: 1,
             latest_preview_req: 0,
+            last_batch_collision_req: 0,
+            last_prop_multi_req: 0,
             scan_started: [None, None],
-            closed_tabs: Vec::new(),
+            last_scan_dispatched: [None, None],
             dwm_applied_once: true,
-            tree_tx,
-            tree_rx,
+            dual_pane_ratio: 0.5,
+            config_dirty_since: None,
+            last_viewport_size: None,
+            async_ev_tx,
+            async_ev_rx,
+            kbd_context_menu: None,
             screenshot_path: None,
             screenshot_frames_left: 0,
             screenshot_requested: false,
@@ -3347,12 +4978,11 @@ mod tests {
         assert_eq!(shared_state(&ctx).lock().unwrap().focus_address_pane, Some(0));
 
         // 3. Escape clears inline_rename without deadlocking
-        shared_state(&ctx).lock().unwrap().inline_rename = Some(InlineRenameState {
-            pane_id: 0,
-            path: PathBuf::from("C:\\test.txt"),
-            text: "test.txt".to_string(),
-            select_stem_pending: false,
-        });
+        shared_state(&ctx).lock().unwrap().inline_rename = Some(InlineRenameState::new(
+            0,
+            PathBuf::from("C:\\test.txt"),
+            "test.txt".to_string(),
+        ));
         let raw_esc = egui::RawInput {
             events: vec![egui::Event::Key {
                 key: Key::Escape,
@@ -3372,8 +5002,6 @@ mod tests {
 
     #[test]
     fn shift_delete_semantic_cut_clipboard_and_shift_arrow_selection_work() {
-        use crate::model::{EntryKind, FileAttributes};
-
         let ctx = egui::Context::default();
         let mut app = make_test_app();
         let entries: Vec<FileEntry> = (0..4)
@@ -3392,7 +5020,7 @@ mod tests {
             .collect();
         {
             let tab = app.left_pane.current_tab_mut();
-            tab.entries = entries;
+            tab.set_entries(entries);
             tab.filtered_indices = vec![0, 1, 2, 3];
             tab.selected.insert(PathBuf::from("C:\\item_0.txt"));
             tab.anchor_index = Some(0);
@@ -3528,5 +5156,114 @@ mod tests {
             .current_tab()
             .selected
             .contains(&PathBuf::from("C:\\item_1.txt")));
+    }
+
+    #[test]
+    fn cursor_first_arrow_down_from_none_lands_on_zero_and_tabs_restore_snapshot() {
+        let ctx = egui::Context::default();
+        let mut app = make_test_app();
+        let entries: Vec<FileEntry> = (0..3)
+            .map(|i| FileEntry {
+                name: format!("file_{i}.txt"),
+                path: PathBuf::from(format!("C:\\file_{i}.txt")),
+                kind: EntryKind::File,
+                size: 50,
+                modified: None,
+                created: None,
+                extension: "txt".to_string(),
+                attributes: FileAttributes::ARCHIVE,
+                git_status: None,
+                tag: None,
+            })
+            .collect();
+        {
+            let tab = app.left_pane.current_tab_mut();
+            tab.set_entries(entries);
+            tab.filtered_indices = vec![0, 1, 2];
+            tab.cursor_index = None;
+        }
+        app.handle_actions(
+            &ctx,
+            vec![UiAction::MoveCursor {
+                pane_id: 0,
+                delta: 1,
+                shift: false,
+                ctrl: false,
+            }],
+        );
+        assert_eq!(app.left_pane.current_tab().cursor_index, Some(0));
+        assert!(app
+            .left_pane
+            .current_tab()
+            .selected
+            .contains(&PathBuf::from("C:\\file_0.txt")));
+
+        // Closing a Grid tab and reopening restores view_mode + history via ClosedTabSnapshot
+        app.handle_actions(&ctx, vec![UiAction::NewTab(0)]);
+        {
+            let tab = app.left_pane.current_tab_mut();
+            tab.view_mode = ViewMode::Grid;
+            tab.back_history.push(PathBuf::from("C:\\Windows"));
+        }
+        let close_idx = app.left_pane.active_tab;
+        app.handle_actions(
+            &ctx,
+            vec![UiAction::CloseTab {
+                pane_id: 0,
+                tab_idx: close_idx,
+            }],
+        );
+        assert_eq!(app.left_pane.tabs.len(), 1);
+        app.handle_actions(&ctx, vec![UiAction::ReopenClosedTab(0)]);
+        assert_eq!(app.left_pane.tabs.len(), 2);
+        assert_eq!(app.left_pane.current_tab().view_mode, ViewMode::Grid);
+        assert_eq!(
+            app.left_pane.current_tab().back_history,
+            vec![PathBuf::from("C:\\Windows")]
+        );
+    }
+
+    #[test]
+    fn worker_error_clears_loading_by_pane_tab_and_conflicts_queue_safely() {
+        let ctx = egui::Context::default();
+        let mut app = make_test_app();
+        app.handle_actions(&ctx, vec![UiAction::NewTab(0)]);
+        let bg_tab_id = app.left_pane.tabs[0].id;
+        app.left_pane.tabs[0].loading = true;
+        app.left_pane.tabs[1].loading = false;
+
+        app.handle_worker_event(
+            &ctx,
+            WorkerEvent::scoped_error(Some(0), Some(bg_tab_id), "ScanDir", "Access denied"),
+            None,
+        );
+        assert!(!app.left_pane.tabs[0].loading);
+        assert_eq!(
+            app.left_pane.tabs[0].error.as_deref(),
+            Some("Access denied")
+        );
+
+        // Open Settings modal, then receive a TransferConflict -> queued instead of clobbering Settings
+        app.modal = Some(ActiveModal::Settings);
+        let conflict = TransferConflict {
+            conflict_id: 77,
+            job_id: 1,
+            source_path: PathBuf::from("C:\\a.txt"),
+            dest_path: PathBuf::from("C:\\b.txt"),
+            source_size: 10,
+            dest_size: 20,
+            source_modified: None,
+            dest_modified: None,
+        };
+        app.handle_worker_event(&ctx, WorkerEvent::TransferConflict { conflict }, None);
+        assert!(matches!(app.modal, Some(ActiveModal::Settings)));
+        assert_eq!(shared_state(&ctx).lock().unwrap().pending_conflicts.len(), 1);
+
+        // Closing Settings pops the queued conflict automatically
+        app.handle_actions(&ctx, vec![UiAction::CloseModal]);
+        assert!(matches!(
+            app.modal,
+            Some(ActiveModal::TransferConflict { .. })
+        ));
     }
 }

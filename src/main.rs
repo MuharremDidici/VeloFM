@@ -90,8 +90,9 @@ fn main() -> eframe::Result<()> {
         || cli.status_default
     {
         attach_parent_console_if_available();
+        let target_lang = cli.lang.unwrap_or_else(|| load_config().language);
         if cli.install_default {
-            match default_handler::install_default_file_manager() {
+            match default_handler::install_default_file_manager_for_lang(target_lang) {
                 Ok(st) => println!(
                     "VeloFM set as default Windows File Manager.\nInstalled exe: {}\nContext menu: {}\nStart menu: {}",
                     st.installed_exe.display(),
@@ -114,7 +115,7 @@ fn main() -> eframe::Result<()> {
         } else if cli.install_context_menu {
             let exe = default_handler::install_binary()
                 .unwrap_or_else(|_| std::env::current_exe().unwrap_or_default());
-            if let Err(e) = default_handler::install_context_menu(&exe) {
+            if let Err(e) = default_handler::install_context_menu_for_lang(&exe, target_lang) {
                 eprintln!("Error: {e}");
                 std::process::exit(1);
             }
@@ -138,15 +139,23 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    // Warm syntax highlighting assets on a background thread so startup stays instantaneous.
+    velofm::tools::preview::warm_syntax_assets();
+
     let cfg = load_config();
     let icon = Arc::new(generate_app_icon());
+    let (init_w, init_h) = if cfg.remember_window_size {
+        (cfg.window_width, cfg.window_height)
+    } else {
+        (1360.0, 840.0)
+    };
 
     let native_options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title("VeloFM")
             .with_app_id("velofm")
             .with_icon(icon)
-            .with_inner_size([cfg.window_width, cfg.window_height])
+            .with_inner_size([init_w, init_h])
             .with_min_inner_size([860.0, 560.0]),
         ..Default::default()
     };

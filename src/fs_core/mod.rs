@@ -4,10 +4,11 @@ pub mod scanner;
 pub mod watcher;
 
 use crate::model::{
-    tr, BatchRenamePreview, ConflictAction, Language, TransferConflict, TransferKind, UndoAction,
-    WorkerEvent, WorkerRequest,
+    tr, AppConfig, BatchRenamePreview, ConflictAction, ConflictPolicy, Language, SortColumn,
+    SortDirection, SystemIntegrationStatus, TransferConflict, TransferKind, UndoAction, WorkerEvent,
+    WorkerRequest,
 };
-use crate::platform::windows_api;
+use crate::platform::{default_handler, windows_api};
 use crate::tools::{archive, batch_rename, dir_diff, disk_usage, duplicates, preview, search};
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
 use std::collections::{HashMap, HashSet};
@@ -22,6 +23,7 @@ static WORKER_LANG: AtomicU8 = AtomicU8::new(0); // 0 = En, 1 = Tr
 static WATCHER_ENABLED: AtomicBool = AtomicBool::new(true);
 static WATCHER_DEBOUNCE_MS: AtomicU64 = AtomicU64::new(120);
 static SHOW_SYSTEM_FILES: AtomicBool = AtomicBool::new(false);
+static DEFAULT_CONFLICT_POLICY: AtomicU8 = AtomicU8::new(0); // 0=Ask,1=OverwriteIfNewer,2=Skip,3=RenameAuto
 
 fn io_pool() -> &'static rayon::ThreadPool {
     IO_POOL.get_or_init(|| {
@@ -77,6 +79,26 @@ pub fn set_watcher_debounce_ms(ms: u64) {
 /// Controls whether Windows `SYSTEM` files are included when `show_hidden` is enabled/disabled.
 pub fn set_show_system_files(show_system: bool) {
     SHOW_SYSTEM_FILES.store(show_system, Ordering::Relaxed);
+}
+
+/// Sets the default file conflict resolution policy used by background transfers.
+pub fn set_default_conflict_policy(policy: ConflictPolicy) {
+    let code = match policy {
+        ConflictPolicy::Ask => 0,
+        ConflictPolicy::OverwriteIfNewer => 1,
+        ConflictPolicy::Skip => 2,
+        ConflictPolicy::RenameAuto => 3,
+    };
+    DEFAULT_CONFLICT_POLICY.store(code, Ordering::Relaxed);
+}
+
+fn default_conflict_policy() -> ConflictPolicy {
+    match DEFAULT_CONFLICT_POLICY.load(Ordering::Relaxed) {
+        1 => ConflictPolicy::OverwriteIfNewer,
+        2 => ConflictPolicy::Skip,
+        3 => ConflictPolicy::RenameAuto,
+        _ => ConflictPolicy::Ask,
+    }
 }
 
 /// Structured filesystem error with localized rendering (`en` / `tr`).
@@ -257,6 +279,59 @@ pub fn check_batch_rename_external_collisions_async(
     });
 }
 
+fn copy_entry_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(src).map_err(|e| e.to_string())?;
+    if meta.is_dir() {
+        fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+        for entry in fs::read_dir(src).map_err(|e| e.to_string())?.flatten() {
+            let child_src = entry.path();
+            let child_dst = dst.join(entry.file_name());
+            copy_entry_recursive(&child_src, &child_dst)?;
+        }
+    } else {
+        fs::copy(src, dst).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Duplicates `paths` in their parent directory with auto-incremented names off the UI thread.
+pub fn spawn_duplicate_items(
+    pane_id: usize,
+    paths: Vec<PathBuf>,
+    tx: Sender<WorkerEvent>,
+    ctx: egui::Context,
+) {
+    spawn_io(move || {
+        let mut created_paths = Vec::with_capacity(paths.len());
+        for src in &paths {
+            let dst = operations::unique_auto_name(src);
+            if let Err(err) = copy_entry_recursive(src, &dst) {
+                emit(
+                    &tx,
+                    &ctx,
+                    WorkerEvent::scoped_error(Some(pane_id), None, "DuplicateItems", localize_error(err)),
+                );
+                return;
+            }
+            created_paths.push(dst);
+        }
+        let count = created_paths.len();
+        let msg = match worker_language() {
+            Language::En => format!("Duplicated {count} item(s)"),
+            Language::Tr => format!("{count} öğe çoğaltıldı"),
+        };
+        emit(
+            &tx,
+            &ctx,
+            WorkerEvent::OperationComplete {
+                pane_id,
+                message: msg,
+                undo_action: Some(UndoAction::Copy { created_paths }),
+            },
+        );
+    });
+}
+
 fn suppress_watcher_dirs<'a>(
     watcher: &Arc<Mutex<Option<watcher::DirectoryWatcher>>>,
     dirs: impl IntoIterator<Item = &'a Path>,
@@ -334,6 +409,176 @@ fn emit(tx: &Sender<WorkerEvent>, ctx: &egui::Context, ev: WorkerEvent) {
     ctx.request_repaint();
 }
 
+fn to_sys_status(st: default_handler::DefaultHandlerStatus) -> SystemIntegrationStatus {
+    SystemIntegrationStatus {
+        is_default_explorer: st.is_default_explorer,
+        has_context_menu: st.has_context_menu,
+        has_start_menu_shortcut: st.has_start_menu_shortcut,
+    }
+}
+
+struct ScanJobParams {
+    pane_id: usize,
+    tab_id: u64,
+    path: PathBuf,
+    show_hidden: bool,
+    show_system: bool,
+    sort_column: SortColumn,
+    sort_direction: SortDirection,
+    folders_first: bool,
+    natural_sort: bool,
+    enable_git_status: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_scan_dir(
+    params: ScanJobParams,
+    pane_scan_cancels: &mut HashMap<usize, Arc<AtomicBool>>,
+    pane_size_cancels: &mut HashMap<usize, Arc<AtomicBool>>,
+    watcher: &Arc<Mutex<Option<watcher::DirectoryWatcher>>>,
+    ev_tx: &Sender<WorkerEvent>,
+    ctx: &egui::Context,
+) {
+    let pane_id = params.pane_id;
+    let tab_id = params.tab_id;
+    if let Some(prev) = pane_scan_cancels.insert(pane_id, Arc::new(AtomicBool::new(false))) {
+        prev.store(true, Ordering::Relaxed);
+    }
+    if let Some(prev_sz) = pane_size_cancels.remove(&pane_id) {
+        prev_sz.store(true, Ordering::Relaxed);
+    }
+    let cancel = Arc::clone(pane_scan_cancels.get(&pane_id).unwrap());
+    let tx = ev_tx.clone();
+    let ctx_c = ctx.clone();
+
+    {
+        let mut w_guard = watcher.lock().unwrap();
+        if let Some(w) = w_guard.as_mut() {
+            if WATCHER_ENABLED.load(Ordering::Relaxed) {
+                w.set_debounce_ms(WATCHER_DEBOUNCE_MS.load(Ordering::Relaxed));
+                let _ = w.watch(pane_id, &params.path);
+            } else {
+                w.unwatch_pane(pane_id);
+            }
+        }
+    }
+
+    spawn_io(move || {
+        // Skip sorting in scanner when caller uses custom/non-natural sort or computes folder sizes;
+        // when natural_sort is enabled, sort once inside the worker.
+        let sort_opt = if params.natural_sort {
+            Some((params.sort_column, params.sort_direction, params.folders_first))
+        } else {
+            None
+        };
+        let opts = scanner::ScanOptions {
+            show_hidden: params.show_hidden,
+            show_system: params.show_system,
+            sort: sort_opt,
+        };
+        match scanner::scan_directory_with_options(&params.path, opts, &cancel) {
+            Ok(entries) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                emit(
+                    &tx,
+                    &ctx_c,
+                    WorkerEvent::DirLoaded {
+                        pane_id,
+                        tab_id,
+                        path: params.path.clone(),
+                        entries,
+                        git_branch: None,
+                    },
+                );
+                if params.enable_git_status && !cancel.load(Ordering::Relaxed) {
+                    if let Some((branch, statuses)) = git_status::inspect_git_repo(&params.path) {
+                        if !cancel.load(Ordering::Relaxed) {
+                            emit(
+                                &tx,
+                                &ctx_c,
+                                WorkerEvent::GitStatusUpdated {
+                                    pane_id,
+                                    path: params.path,
+                                    branch: Some(branch),
+                                    statuses,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            Err(msg) => {
+                if !cancel.load(Ordering::Relaxed) {
+                    emit(
+                        &tx,
+                        &ctx_c,
+                        WorkerEvent::scoped_error(
+                            Some(pane_id),
+                            Some(tab_id),
+                            "ScanDir",
+                            localize_error(msg),
+                        ),
+                    );
+                }
+            }
+        }
+    });
+}
+
+fn dispatch_extract_archive(
+    job_id: u64,
+    archive_path: PathBuf,
+    dest_dir: PathBuf,
+    selected: Option<Vec<String>>,
+    conflict_policy: ConflictPolicy,
+    job_cancels: &Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
+    watcher: &Arc<Mutex<Option<watcher::DirectoryWatcher>>>,
+    ev_tx: &Sender<WorkerEvent>,
+    ctx: &egui::Context,
+) {
+    let cancel = register_job(job_cancels, job_id);
+    let cancels_ref = Arc::clone(job_cancels);
+    let watcher_ref = Arc::clone(watcher);
+    let tx = ev_tx.clone();
+    let ctx_c = ctx.clone();
+    let overwrite = match conflict_policy {
+        ConflictPolicy::Skip => archive::ExtractOverwritePolicy::Skip,
+        ConflictPolicy::RenameAuto => archive::ExtractOverwritePolicy::RenameAuto,
+        ConflictPolicy::Ask | ConflictPolicy::OverwriteIfNewer => {
+            archive::ExtractOverwritePolicy::Overwrite
+        }
+    };
+    spawn_io(move || {
+        let opts = archive::ExtractOptions {
+            selected: selected.as_deref(),
+            overwrite,
+            cancel: Some(&cancel),
+        };
+        let res = archive::extract_zip_with_options(&archive_path, &dest_dir, &opts, |_, _| {});
+        cancels_ref.lock().unwrap().remove(&job_id);
+        match res {
+            Ok(count) => {
+                suppress_watcher_dirs(&watcher_ref, [dest_dir.as_path()]);
+                emit(
+                    &tx,
+                    &ctx_c,
+                    WorkerEvent::ArchiveFinished {
+                        job_id,
+                        message: msg_extracted(count, &dest_dir),
+                    },
+                );
+            }
+            Err(message) => emit(
+                &tx,
+                &ctx_c,
+                WorkerEvent::error("ExtractArchive", localize_error(message)),
+            ),
+        }
+    });
+}
+
 /// Spawns the background FS, transfer, search, and compute actor runtime.
 /// Never polls in a loop; wakes UI via `ctx.request_repaint()` only when emitting `WorkerEvent`.
 pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
@@ -369,88 +614,58 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                         path,
                         show_hidden,
                     } => {
-                        if let Some(prev) = pane_scan_cancels.insert(pane_id, Arc::new(AtomicBool::new(false))) {
-                            prev.store(true, Ordering::Relaxed);
-                        }
-                        if let Some(prev_sz) = pane_size_cancels.remove(&pane_id) {
-                            prev_sz.store(true, Ordering::Relaxed);
-                        }
-                        let cancel = Arc::clone(pane_scan_cancels.get(&pane_id).unwrap());
-                        let tx = ev_tx.clone();
-                        let ctx_c = ctx.clone();
-
-                        {
-                            let mut w_guard = watcher.lock().unwrap();
-                            if let Some(w) = w_guard.as_mut() {
-                                if WATCHER_ENABLED.load(Ordering::Relaxed) {
-                                    w.set_debounce_ms(WATCHER_DEBOUNCE_MS.load(Ordering::Relaxed));
-                                    let _ = w.watch(pane_id, &path);
-                                } else {
-                                    w.unwatch_pane(pane_id);
-                                }
-                            }
-                        }
-
                         let show_system = SHOW_SYSTEM_FILES.load(Ordering::Relaxed) || show_hidden;
-                        spawn_io(move || {
-                            let opts = scanner::ScanOptions {
+                        dispatch_scan_dir(
+                            ScanJobParams {
+                                pane_id,
+                                tab_id,
+                                path,
                                 show_hidden,
                                 show_system,
-                                sort: Some((
-                                    crate::model::SortColumn::Name,
-                                    crate::model::SortDirection::Ascending,
-                                    true,
-                                )),
-                            };
-                            match scanner::scan_directory_with_options(&path, opts, &cancel) {
-                                Ok(entries) => {
-                                    if cancel.load(Ordering::Relaxed) {
-                                        return;
-                                    }
-                                    emit(
-                                        &tx,
-                                        &ctx_c,
-                                        WorkerEvent::DirLoaded {
-                                            pane_id,
-                                            tab_id,
-                                            path: path.clone(),
-                                            entries,
-                                            git_branch: None,
-                                        },
-                                    );
-                                    if !cancel.load(Ordering::Relaxed) {
-                                        if let Some((branch, statuses)) =
-                                            git_status::inspect_git_repo(&path)
-                                        {
-                                            if !cancel.load(Ordering::Relaxed) {
-                                                emit(
-                                                    &tx,
-                                                    &ctx_c,
-                                                    WorkerEvent::GitStatusUpdated {
-                                                        pane_id,
-                                                        path,
-                                                        branch: Some(branch),
-                                                        statuses,
-                                                    },
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                                Err(msg) => {
-                                    if !cancel.load(Ordering::Relaxed) {
-                                        emit(
-                                            &tx,
-                                            &ctx_c,
-                                            WorkerEvent::Error {
-                                                context: "ScanDir".to_string(),
-                                                message: localize_error(msg),
-                                            },
-                                        );
-                                    }
-                                }
-                            }
-                        });
+                                sort_column: SortColumn::Name,
+                                sort_direction: SortDirection::Ascending,
+                                folders_first: true,
+                                natural_sort: true,
+                                enable_git_status: git_status::is_git_status_enabled(),
+                            },
+                            &mut pane_scan_cancels,
+                            &mut pane_size_cancels,
+                            &watcher,
+                            &ev_tx,
+                            &ctx,
+                        );
+                    }
+                    WorkerRequest::ScanDirConfigured {
+                        pane_id,
+                        tab_id,
+                        path,
+                        show_hidden,
+                        show_system,
+                        sort_column,
+                        sort_direction,
+                        folders_first,
+                        natural_sort,
+                        enable_git_status,
+                    } => {
+                        dispatch_scan_dir(
+                            ScanJobParams {
+                                pane_id,
+                                tab_id,
+                                path,
+                                show_hidden,
+                                show_system,
+                                sort_column,
+                                sort_direction,
+                                folders_first,
+                                natural_sort,
+                                enable_git_status,
+                            },
+                            &mut pane_scan_cancels,
+                            &mut pane_size_cancels,
+                            &watcher,
+                            &ev_tx,
+                            &ctx,
+                        );
                     }
                     WorkerRequest::WatchDir { pane_id, path } => {
                         let mut w_guard = watcher.lock().unwrap();
@@ -463,10 +678,12 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                                     emit(
                                         &ev_tx,
                                         &ctx,
-                                        WorkerEvent::Error {
-                                            context: "WatchDir".to_string(),
-                                            message: localize_error(msg),
-                                        },
+                                        WorkerEvent::scoped_error(
+                                            Some(pane_id),
+                                            None,
+                                            "WatchDir",
+                                            localize_error(msg),
+                                        ),
                                     );
                                 }
                             }
@@ -507,6 +724,32 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                             }
                         });
                     }
+                    WorkerRequest::LoadPreviewConfigured {
+                        request_id,
+                        path,
+                        max_bytes,
+                        syntax_theme,
+                        hex_fallback,
+                    } => {
+                        latest_preview_id.store(request_id, Ordering::Relaxed);
+                        let latest = Arc::clone(&latest_preview_id);
+                        let tx = ev_tx.clone();
+                        let ctx_c = ctx.clone();
+                        spawn_io(move || {
+                            if latest.load(Ordering::Relaxed) != request_id {
+                                return;
+                            }
+                            let opts = preview::PreviewOptions {
+                                max_bytes: if max_bytes == 0 { 512 * 1024 } else { max_bytes },
+                                hex_fallback,
+                                syntax_theme,
+                            };
+                            let data = preview::load_preview_with_options(&path, &opts);
+                            if latest.load(Ordering::Relaxed) == request_id {
+                                emit(&tx, &ctx_c, WorkerEvent::PreviewLoaded { request_id, data });
+                            }
+                        });
+                    }
                     WorkerRequest::StartTransfer { mut job } => {
                         let job_id = job.id;
                         let cancel = Arc::new(AtomicBool::new(false));
@@ -529,7 +772,12 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                         let _ = thread::Builder::new()
                             .name(format!("velofm-transfer-{job_id}"))
                             .spawn(move || {
-                                let mut apply_all: Option<ConflictAction> = None;
+                                let policy = default_conflict_policy();
+                                let mut apply_all: Option<ConflictAction> = match policy {
+                                    ConflictPolicy::Skip => Some(ConflictAction::Skip),
+                                    ConflictPolicy::RenameAuto => Some(ConflictAction::RenameAuto),
+                                    ConflictPolicy::Ask | ConflictPolicy::OverwriteIfNewer => None,
+                                };
                                 let affected_dest = job.destination.clone();
                                 let affected_sources = job.sources.clone();
                                 let kind = job.kind;
@@ -543,12 +791,21 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                                         if let Some(cached) = apply_all {
                                             return cached;
                                         }
+                                        let src_meta = fs::metadata(src).ok();
+                                        let dst_meta = fs::metadata(dest).ok();
+                                        if policy == ConflictPolicy::OverwriteIfNewer {
+                                            let src_mod = src_meta.as_ref().and_then(|m| m.modified().ok());
+                                            let dst_mod = dst_meta.as_ref().and_then(|m| m.modified().ok());
+                                            return match (src_mod, dst_mod) {
+                                                (Some(s), Some(d)) if s > d => ConflictAction::Overwrite,
+                                                (Some(_), Some(_)) => ConflictAction::Skip,
+                                                _ => ConflictAction::Overwrite,
+                                            };
+                                        }
                                         let conflict_id = conflict_seq.fetch_add(1, Ordering::Relaxed);
                                         let (resp_tx, resp_rx) = bounded::<(ConflictAction, bool)>(1);
                                         waiters_ref.lock().unwrap().insert(conflict_id, resp_tx);
 
-                                        let src_meta = fs::metadata(src).ok();
-                                        let dst_meta = fs::metadata(dest).ok();
                                         let conflict = TransferConflict {
                                             conflict_id,
                                             job_id,
@@ -671,10 +928,12 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                             Err(message) => emit(
                                 &tx,
                                 &ctx_c,
-                                WorkerEvent::Error {
-                                    context: "CreateFolder".to_string(),
-                                    message: localize_error(message),
-                                },
+                                WorkerEvent::scoped_error(
+                                    Some(pane_id),
+                                    None,
+                                    "CreateFolder",
+                                    localize_error(message),
+                                ),
                             ),
                         });
                     }
@@ -702,10 +961,12 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                             Err(message) => emit(
                                 &tx,
                                 &ctx_c,
-                                WorkerEvent::Error {
-                                    context: "CreateFile".to_string(),
-                                    message: localize_error(message),
-                                },
+                                WorkerEvent::scoped_error(
+                                    Some(pane_id),
+                                    None,
+                                    "CreateFile",
+                                    localize_error(message),
+                                ),
                             ),
                         });
                     }
@@ -736,10 +997,12 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                             Err(message) => emit(
                                 &tx,
                                 &ctx_c,
-                                WorkerEvent::Error {
-                                    context: "RenameItem".to_string(),
-                                    message: localize_error(message),
-                                },
+                                WorkerEvent::scoped_error(
+                                    Some(pane_id),
+                                    None,
+                                    "RenameItem",
+                                    localize_error(message),
+                                ),
                             ),
                         });
                     }
@@ -764,11 +1027,29 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                             Err(message) => emit(
                                 &tx,
                                 &ctx_c,
-                                WorkerEvent::Error {
-                                    context: "BatchRename".to_string(),
-                                    message: localize_error(message),
-                                },
+                                WorkerEvent::scoped_error(
+                                    Some(pane_id),
+                                    None,
+                                    "BatchRename",
+                                    localize_error(message),
+                                ),
                             ),
+                        });
+                    }
+                    WorkerRequest::CheckBatchRenameCollisions { request_id, paths } => {
+                        let tx = ev_tx.clone();
+                        let ctx_c = ctx.clone();
+                        spawn_io(move || {
+                            let external_collisions: Vec<PathBuf> =
+                                paths.into_iter().filter(|p| p.exists()).collect();
+                            emit(
+                                &tx,
+                                &ctx_c,
+                                WorkerEvent::BatchRenameCollisionsChecked {
+                                    request_id,
+                                    external_collisions,
+                                },
+                            );
                         });
                     }
                     WorkerRequest::DeleteItems {
@@ -804,10 +1085,12 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                                 Err(message) => emit(
                                     &tx,
                                     &ctx_c,
-                                    WorkerEvent::Error {
-                                        context: "DeleteItems".to_string(),
-                                        message: localize_error(message),
-                                    },
+                                    WorkerEvent::scoped_error(
+                                        Some(pane_id),
+                                        None,
+                                        "DeleteItems",
+                                        localize_error(message),
+                                    ),
                                 ),
                             }
                         });
@@ -833,10 +1116,12 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                             Err(message) => emit(
                                 &tx,
                                 &ctx_c,
-                                WorkerEvent::Error {
-                                    context: "Undo".to_string(),
-                                    message: localize_error(message),
-                                },
+                                WorkerEvent::scoped_error(
+                                    Some(pane_id),
+                                    None,
+                                    "Undo",
+                                    localize_error(message),
+                                ),
                             ),
                         });
                     }
@@ -861,10 +1146,12 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                             Err(message) => emit(
                                 &tx,
                                 &ctx_c,
-                                WorkerEvent::Error {
-                                    context: "Redo".to_string(),
-                                    message: localize_error(message),
-                                },
+                                WorkerEvent::scoped_error(
+                                    Some(pane_id),
+                                    None,
+                                    "Redo",
+                                    localize_error(message),
+                                ),
                             ),
                         });
                     }
@@ -886,10 +1173,7 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                                     emit(
                                         &tx,
                                         &ctx_c,
-                                        WorkerEvent::Error {
-                                            context: "Search".to_string(),
-                                            message: localize_error(message),
-                                        },
+                                        WorkerEvent::error("Search", localize_error(message)),
                                     );
                                 }
                             }
@@ -916,10 +1200,10 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                                         emit(
                                             &tx,
                                             &ctx_c,
-                                            WorkerEvent::Error {
-                                                context: "DiskUsage".to_string(),
-                                                message: localize_error(message),
-                                            },
+                                            WorkerEvent::error(
+                                                "DiskUsage",
+                                                localize_error(message),
+                                            ),
                                         );
                                     }
                                 }
@@ -967,10 +1251,10 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                                         emit(
                                             &tx,
                                             &ctx_c,
-                                            WorkerEvent::Error {
-                                                context: "Duplicates".to_string(),
-                                                message: localize_error(message),
-                                            },
+                                            WorkerEvent::error(
+                                                "Duplicates",
+                                                localize_error(message),
+                                            ),
                                         );
                                     }
                                 }
@@ -996,10 +1280,7 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                             Err(message) => emit(
                                 &tx,
                                 &ctx_c,
-                                WorkerEvent::Error {
-                                    context: "ListArchive".to_string(),
-                                    message: localize_error(message),
-                                },
+                                WorkerEvent::error("ListArchive", localize_error(message)),
                             ),
                         });
                     }
@@ -1009,46 +1290,36 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                         dest_dir,
                         selected,
                     } => {
-                        let cancel = register_job(&job_cancels, job_id);
-                        let cancels_ref = Arc::clone(&job_cancels);
-                        let watcher_ref = Arc::clone(&watcher);
-                        let tx = ev_tx.clone();
-                        let ctx_c = ctx.clone();
-                        spawn_io(move || {
-                            let opts = archive::ExtractOptions {
-                                selected: selected.as_deref(),
-                                overwrite: archive::ExtractOverwritePolicy::Overwrite,
-                                cancel: Some(&cancel),
-                            };
-                            let res = archive::extract_zip_with_options(
-                                &archive_path,
-                                &dest_dir,
-                                &opts,
-                                |_, _| {},
-                            );
-                            cancels_ref.lock().unwrap().remove(&job_id);
-                            match res {
-                                Ok(count) => {
-                                    suppress_watcher_dirs(&watcher_ref, [dest_dir.as_path()]);
-                                    emit(
-                                        &tx,
-                                        &ctx_c,
-                                        WorkerEvent::ArchiveFinished {
-                                            job_id,
-                                            message: msg_extracted(count, &dest_dir),
-                                        },
-                                    );
-                                }
-                                Err(message) => emit(
-                                    &tx,
-                                    &ctx_c,
-                                    WorkerEvent::Error {
-                                        context: "ExtractArchive".to_string(),
-                                        message: localize_error(message),
-                                    },
-                                ),
-                            }
-                        });
+                        dispatch_extract_archive(
+                            job_id,
+                            archive_path,
+                            dest_dir,
+                            selected,
+                            ConflictPolicy::Ask,
+                            &job_cancels,
+                            &watcher,
+                            &ev_tx,
+                            &ctx,
+                        );
+                    }
+                    WorkerRequest::ExtractArchiveWithPolicy {
+                        job_id,
+                        archive_path,
+                        dest_dir,
+                        selected,
+                        conflict_policy,
+                    } => {
+                        dispatch_extract_archive(
+                            job_id,
+                            archive_path,
+                            dest_dir,
+                            selected,
+                            conflict_policy,
+                            &job_cancels,
+                            &watcher,
+                            &ev_tx,
+                            &ctx,
+                        );
                     }
                     WorkerRequest::CreateArchive {
                         job_id,
@@ -1085,10 +1356,7 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                                 Err(message) => emit(
                                     &tx,
                                     &ctx_c,
-                                    WorkerEvent::Error {
-                                        context: "CreateArchive".to_string(),
-                                        message: localize_error(message),
-                                    },
+                                    WorkerEvent::error("CreateArchive", localize_error(message)),
                                 ),
                             }
                         });
@@ -1126,10 +1394,10 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                                         emit(
                                             &tx,
                                             &ctx_c,
-                                            WorkerEvent::Error {
-                                                context: "CompareDirs".to_string(),
-                                                message: localize_error(message),
-                                            },
+                                            WorkerEvent::error(
+                                                "CompareDirs",
+                                                localize_error(message),
+                                            ),
                                         );
                                     }
                                 }
@@ -1148,10 +1416,7 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                             Err(message) => emit(
                                 &tx,
                                 &ctx_c,
-                                WorkerEvent::Error {
-                                    context: "ComputeHashes".to_string(),
-                                    message: localize_error(message),
-                                },
+                                WorkerEvent::error("ComputeHashes", localize_error(message)),
                             ),
                         });
                     }
@@ -1172,6 +1437,16 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                                     emit(
                                         &tx,
                                         &ctx_c,
+                                        WorkerEvent::AttributesUpdated {
+                                            pane_id,
+                                            path: path.clone(),
+                                            attributes,
+                                            error: None,
+                                        },
+                                    );
+                                    emit(
+                                        &tx,
+                                        &ctx_c,
                                         WorkerEvent::OperationComplete {
                                             pane_id,
                                             message: msg_attrs_updated(&path),
@@ -1179,14 +1454,31 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                                         },
                                     );
                                 }
-                                Err(message) => emit(
-                                    &tx,
-                                    &ctx_c,
-                                    WorkerEvent::Error {
-                                        context: "SetFileAttributes".to_string(),
-                                        message: localize_error(message),
-                                    },
-                                ),
+                                Err(message) => {
+                                    let localized = localize_error(message);
+                                    let actual_attrs = windows_api::get_file_attributes(&path)
+                                        .unwrap_or(attributes);
+                                    emit(
+                                        &tx,
+                                        &ctx_c,
+                                        WorkerEvent::AttributesUpdated {
+                                            pane_id,
+                                            path,
+                                            attributes: actual_attrs,
+                                            error: Some(localized.clone()),
+                                        },
+                                    );
+                                    emit(
+                                        &tx,
+                                        &ctx_c,
+                                        WorkerEvent::scoped_error(
+                                            Some(pane_id),
+                                            None,
+                                            "SetFileAttributes",
+                                            localized,
+                                        ),
+                                    );
+                                }
                             }
                         });
                     }
@@ -1223,11 +1515,66 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                                 Err(message) => emit(
                                     &tx,
                                     &ctx_c,
-                                    WorkerEvent::Error {
-                                        context: "ComputeDirSize".to_string(),
-                                        message: localize_error(message),
-                                    },
+                                    WorkerEvent::error("ComputeDirSize", localize_error(message)),
                                 ),
+                            }
+                        });
+                    }
+                    WorkerRequest::ComputeMultiDirSizes { request_id, paths } => {
+                        let cancel = register_job(&job_cancels, request_id);
+                        let cancels_ref = Arc::clone(&job_cancels);
+                        let tx = ev_tx.clone();
+                        let ctx_c = ctx.clone();
+                        rayon::spawn(move || {
+                            let mut total_bytes = 0u64;
+                            let mut file_count = 0usize;
+                            let mut dir_count = 0usize;
+                            for p in paths {
+                                if cancel.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                let Ok(meta) = fs::symlink_metadata(&p) else {
+                                    continue;
+                                };
+                                if meta.is_dir() {
+                                    dir_count += 1;
+                                    for entry in walkdir::WalkDir::new(&p)
+                                        .follow_links(false)
+                                        .into_iter()
+                                        .flatten()
+                                    {
+                                        if cancel.load(Ordering::Relaxed) {
+                                            break;
+                                        }
+                                        if entry.depth() == 0 {
+                                            continue;
+                                        }
+                                        if entry.file_type().is_dir() {
+                                            dir_count += 1;
+                                        } else if entry.file_type().is_file() {
+                                            file_count += 1;
+                                            if let Ok(m) = entry.metadata() {
+                                                total_bytes = total_bytes.saturating_add(m.len());
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    file_count += 1;
+                                    total_bytes = total_bytes.saturating_add(meta.len());
+                                }
+                            }
+                            cancels_ref.lock().unwrap().remove(&request_id);
+                            if !cancel.load(Ordering::Relaxed) {
+                                emit(
+                                    &tx,
+                                    &ctx_c,
+                                    WorkerEvent::MultiDirSizeComputed {
+                                        request_id,
+                                        total_bytes,
+                                        file_count,
+                                        dir_count,
+                                    },
+                                );
                             }
                         });
                     }
@@ -1266,6 +1613,72 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                             });
                         });
                     }
+                    WorkerRequest::ComputeSingleFolderSize {
+                        pane_id,
+                        tab_id,
+                        path,
+                    } => {
+                        let tx = ev_tx.clone();
+                        let ctx_c = ctx.clone();
+                        spawn_io(move || {
+                            let cancel = AtomicBool::new(false);
+                            let total_bytes = compute_single_folder_size(&path, &cancel);
+                            emit(
+                                &tx,
+                                &ctx_c,
+                                WorkerEvent::FolderSizeUpdated {
+                                    pane_id,
+                                    tab_id,
+                                    path,
+                                    total_bytes,
+                                },
+                            );
+                        });
+                    }
+                    WorkerRequest::LoadTreeChildren {
+                        parent,
+                        show_hidden,
+                        show_system,
+                    } => {
+                        let tx = ev_tx.clone();
+                        let ctx_c = ctx.clone();
+                        spawn_io(move || {
+                            let cancel = AtomicBool::new(false);
+                            let children =
+                                scanner::scan_subdirs_only(&parent, show_hidden, show_system, &cancel)
+                                    .unwrap_or_default();
+                            emit(
+                                &tx,
+                                &ctx_c,
+                                WorkerEvent::TreeChildrenLoaded { parent, children },
+                            );
+                        });
+                    }
+                    WorkerRequest::ListSiblingDirs {
+                        pane_id,
+                        tab_id,
+                        parent,
+                    } => {
+                        let tx = ev_tx.clone();
+                        let ctx_c = ctx.clone();
+                        let show_sys = SHOW_SYSTEM_FILES.load(Ordering::Relaxed);
+                        spawn_io(move || {
+                            let cancel = AtomicBool::new(false);
+                            let siblings =
+                                scanner::scan_subdirs_only(&parent, false, show_sys, &cancel)
+                                    .unwrap_or_default();
+                            emit(
+                                &tx,
+                                &ctx_c,
+                                WorkerEvent::SiblingDirsLoaded {
+                                    pane_id,
+                                    tab_id,
+                                    parent,
+                                    siblings,
+                                },
+                            );
+                        });
+                    }
                     WorkerRequest::ListRecycleBin => {
                         let tx = ev_tx.clone();
                         let ctx_c = ctx.clone();
@@ -1276,10 +1689,7 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                             Err(message) => emit(
                                 &tx,
                                 &ctx_c,
-                                WorkerEvent::Error {
-                                    context: "ListRecycleBin".to_string(),
-                                    message: localize_error(message),
-                                },
+                                WorkerEvent::error("ListRecycleBin", localize_error(message)),
                             ),
                         });
                     }
@@ -1313,10 +1723,12 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                             Err(message) => emit(
                                 &tx,
                                 &ctx_c,
-                                WorkerEvent::Error {
-                                    context: "RestoreRecycleItems".to_string(),
-                                    message: localize_error(message),
-                                },
+                                WorkerEvent::scoped_error(
+                                    Some(pane_id),
+                                    None,
+                                    "RestoreRecycleItems",
+                                    localize_error(message),
+                                ),
                             ),
                         });
                     }
@@ -1343,6 +1755,203 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                                     is_error,
                                 },
                             );
+                        });
+                    }
+                    WorkerRequest::SaveConfigAsync { config } => {
+                        let tx = ev_tx.clone();
+                        let ctx_c = ctx.clone();
+                        spawn_io(move || {
+                            let result = crate::model::save_config(&config);
+                            emit(&tx, &ctx_c, WorkerEvent::ConfigSaved { result });
+                        });
+                    }
+                    WorkerRequest::ExportConfig { path, config } => {
+                        let tx = ev_tx.clone();
+                        let ctx_c = ctx.clone();
+                        spawn_io(move || {
+                            let result = config.export_to_path(&path);
+                            emit(&tx, &ctx_c, WorkerEvent::ConfigExported { path, result });
+                        });
+                    }
+                    WorkerRequest::ImportConfig { path } => {
+                        let tx = ev_tx.clone();
+                        let ctx_c = ctx.clone();
+                        spawn_io(move || {
+                            let result = AppConfig::import_from_path(&path).map(Box::new);
+                            emit(&tx, &ctx_c, WorkerEvent::ConfigImported { path, result });
+                        });
+                    }
+                    WorkerRequest::QuerySystemIntegrationStatus => {
+                        let tx = ev_tx.clone();
+                        let ctx_c = ctx.clone();
+                        spawn_io(move || {
+                            let status = to_sys_status(default_handler::query_status());
+                            emit(
+                                &tx,
+                                &ctx_c,
+                                WorkerEvent::SystemIntegrationStatusLoaded { status },
+                            );
+                        });
+                    }
+                    WorkerRequest::InstallDefaultFileManager => {
+                        let tx = ev_tx.clone();
+                        let ctx_c = ctx.clone();
+                        let lang = worker_language();
+                        spawn_io(move || match default_handler::install_default_file_manager_for_lang(lang) {
+                            Ok(st) => {
+                                let msg = match lang {
+                                    Language::Tr => {
+                                        "VeloFM varsayılan Windows dosya gezgini olarak ayarlandı."
+                                    }
+                                    Language::En => "VeloFM set as default Windows File Manager.",
+                                };
+                                emit(
+                                    &tx,
+                                    &ctx_c,
+                                    WorkerEvent::SystemIntegrationActionFinished {
+                                        message: msg.to_string(),
+                                        status: to_sys_status(st),
+                                        is_error: false,
+                                    },
+                                );
+                            }
+                            Err(err) => {
+                                let st = to_sys_status(default_handler::query_status());
+                                emit(
+                                    &tx,
+                                    &ctx_c,
+                                    WorkerEvent::SystemIntegrationActionFinished {
+                                        message: err,
+                                        status: st,
+                                        is_error: true,
+                                    },
+                                );
+                            }
+                        });
+                    }
+                    WorkerRequest::UninstallDefaultFileManager => {
+                        let tx = ev_tx.clone();
+                        let ctx_c = ctx.clone();
+                        let lang = worker_language();
+                        spawn_io(move || match default_handler::uninstall_default_file_manager() {
+                            Ok(st) => {
+                                let msg = match lang {
+                                    Language::Tr => "Windows varsayılan Dosya Gezgini geri yüklendi.",
+                                    Language::En => "Restored Windows default File Explorer.",
+                                };
+                                emit(
+                                    &tx,
+                                    &ctx_c,
+                                    WorkerEvent::SystemIntegrationActionFinished {
+                                        message: msg.to_string(),
+                                        status: to_sys_status(st),
+                                        is_error: false,
+                                    },
+                                );
+                            }
+                            Err(err) => {
+                                let st = to_sys_status(default_handler::query_status());
+                                emit(
+                                    &tx,
+                                    &ctx_c,
+                                    WorkerEvent::SystemIntegrationActionFinished {
+                                        message: err,
+                                        status: st,
+                                        is_error: true,
+                                    },
+                                );
+                            }
+                        });
+                    }
+                    WorkerRequest::ToggleContextMenu {
+                        enabled,
+                        menu_label: _,
+                    } => {
+                        let tx = ev_tx.clone();
+                        let ctx_c = ctx.clone();
+                        let lang = worker_language();
+                        spawn_io(move || {
+                            let res = if enabled {
+                                let exe = default_handler::install_binary()
+                                    .unwrap_or_else(|_| std::env::current_exe().unwrap_or_default());
+                                default_handler::install_context_menu_for_lang(&exe, lang)
+                            } else {
+                                default_handler::uninstall_context_menu()
+                            };
+                            let st = to_sys_status(default_handler::query_status());
+                            match res {
+                                Ok(()) => {
+                                    let msg = match (lang, enabled) {
+                                        (Language::Tr, true) => {
+                                            "Sağ tık 'VeloFM ile Aç' menüsü eklendi."
+                                        }
+                                        (Language::Tr, false) => {
+                                            "Sağ tık 'VeloFM ile Aç' menüsü kaldırıldı."
+                                        }
+                                        (Language::En, true) => {
+                                            "Added 'Open in VeloFM' Explorer context menu."
+                                        }
+                                        (Language::En, false) => {
+                                            "Removed 'Open in VeloFM' Explorer context menu."
+                                        }
+                                    };
+                                    emit(
+                                        &tx,
+                                        &ctx_c,
+                                        WorkerEvent::SystemIntegrationActionFinished {
+                                            message: msg.to_string(),
+                                            status: st,
+                                            is_error: false,
+                                        },
+                                    );
+                                }
+                                Err(err) => emit(
+                                    &tx,
+                                    &ctx_c,
+                                    WorkerEvent::SystemIntegrationActionFinished {
+                                        message: err,
+                                        status: st,
+                                        is_error: true,
+                                    },
+                                ),
+                            }
+                        });
+                    }
+                    WorkerRequest::CreateStartMenuShortcut => {
+                        let tx = ev_tx.clone();
+                        let ctx_c = ctx.clone();
+                        let lang = worker_language();
+                        spawn_io(move || {
+                            let exe = default_handler::install_binary()
+                                .unwrap_or_else(|_| std::env::current_exe().unwrap_or_default());
+                            let res = default_handler::create_start_menu_shortcut(&exe);
+                            let st = to_sys_status(default_handler::query_status());
+                            match res {
+                                Ok(_) => {
+                                    let msg = match lang {
+                                        Language::Tr => "Başlat Menüsü kısayolu oluşturuldu.",
+                                        Language::En => "Start Menu shortcut created.",
+                                    };
+                                    emit(
+                                        &tx,
+                                        &ctx_c,
+                                        WorkerEvent::SystemIntegrationActionFinished {
+                                            message: msg.to_string(),
+                                            status: st,
+                                            is_error: false,
+                                        },
+                                    );
+                                }
+                                Err(err) => emit(
+                                    &tx,
+                                    &ctx_c,
+                                    WorkerEvent::SystemIntegrationActionFinished {
+                                        message: err,
+                                        status: st,
+                                        is_error: true,
+                                    },
+                                ),
+                            }
                         });
                     }
                     WorkerRequest::CancelJob { job_id } => {
