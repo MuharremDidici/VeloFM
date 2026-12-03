@@ -8,9 +8,10 @@ use crate::model::{
     config_dir, load_config, save_config, tr, tr_fmt, ActiveTool, AggregateProperties, AppConfig,
     AutoFolderSizeMode, BackspaceAction, CliOptions, FileEntry, Language, PaneSnapshot,
     PreviewContent, PreviewData, SortColumn, SortDirection, StartupMode, TagColor, TerminalApp,
-    TransferJob, TransferKind, TransferState, UndoAction, ViewMode, WorkerEvent, WorkerRequest,
-    WorkspaceSnapshot,
+    TransferJob, TransferKind, TransferState, UndoAction, UpdateCheckOutcome, UpdateState,
+    ViewMode, WorkerEvent, WorkerRequest, WorkspaceSnapshot,
 };
+use crate::platform::updater::{self, StagedUpdate};
 use crate::platform::windows_api;
 use crate::tools::{batch_rename, search};
 use crate::ui::theme::{
@@ -252,6 +253,9 @@ impl VeloApp {
             ..Default::default()
         };
 
+        let is_screenshot = cli.screenshot.is_some();
+        let updated_from = cli.updated_from.clone();
+
         let app = Self {
             config,
             palette,
@@ -288,6 +292,31 @@ impl VeloApp {
             pending_select_file: cli.select_file,
         };
         app.sync_quick_jump_state(&cc.egui_ctx);
+
+        if let Some(from_ver) = updated_from {
+            app.push_toast(
+                &cc.egui_ctx,
+                tr_fmt(
+                    app.config.language,
+                    "update.welcome_toast",
+                    &[("from", &from_ver), ("to", env!("CARGO_PKG_VERSION"))],
+                ),
+                ToastKind::Success,
+            );
+        }
+
+        let now_unix = chrono::Utc::now().timestamp();
+        if app.config.auto_check_updates
+            && !is_screenshot
+            && now_unix.saturating_sub(app.config.last_update_check_unix) >= 6 * 3600
+        {
+            shared_state(&cc.egui_ctx).lock().unwrap().update_state = UpdateState::Checking;
+            let _ = app.workers.tx.send(WorkerRequest::CheckForUpdates {
+                include_prereleases: app.config.update_include_prereleases,
+                manual: false,
+            });
+        }
+
         app
     }
 
@@ -1146,6 +1175,142 @@ impl VeloApp {
                         ToastKind::Success
                     },
                 );
+            }
+            WorkerEvent::UpdateCheckFinished {
+                result,
+                manual,
+                checked_at_unix,
+            } => {
+                self.config.last_update_check_unix = checked_at_unix;
+                self.mark_config_dirty();
+                match result {
+                    Ok(UpdateCheckOutcome::UpToDate {
+                        current_version, ..
+                    }) => {
+                        shared_state(ctx).lock().unwrap().update_state =
+                            UpdateState::UpToDate { checked_at_unix };
+                        if manual {
+                            self.push_toast(
+                                ctx,
+                                tr_fmt(
+                                    lang,
+                                    "update.up_to_date_ver",
+                                    &[("version", &current_version)],
+                                ),
+                                ToastKind::Success,
+                            );
+                        }
+                    }
+                    Ok(UpdateCheckOutcome::UpdateAvailable(release)) => {
+                        let is_skipped = !manual
+                            && !self.config.skipped_update_version.is_empty()
+                            && self
+                                .config
+                                .skipped_update_version
+                                .eq_ignore_ascii_case(&release.version);
+                        if is_skipped {
+                            shared_state(ctx).lock().unwrap().update_state =
+                                UpdateState::UpToDate { checked_at_unix };
+                        } else if self.config.auto_download_updates {
+                            shared_state(ctx).lock().unwrap().update_state =
+                                UpdateState::Downloading {
+                                    release: release.clone(),
+                                    downloaded_bytes: 0,
+                                    total_bytes: release.asset_size,
+                                };
+                            let _ = self
+                                .workers
+                                .tx
+                                .send(WorkerRequest::DownloadUpdate { release });
+                        } else {
+                            shared_state(ctx).lock().unwrap().update_state =
+                                UpdateState::Available(release.clone());
+                            if manual {
+                                self.modal = Some(ActiveModal::UpdateDialog);
+                            } else {
+                                self.push_toast(
+                                    ctx,
+                                    tr_fmt(
+                                        lang,
+                                        "update.available_toast",
+                                        &[("version", &release.version)],
+                                    ),
+                                    ToastKind::Info,
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        shared_state(ctx).lock().unwrap().update_state =
+                            UpdateState::Error(err.clone());
+                        if manual {
+                            self.push_toast(ctx, err, ToastKind::Error);
+                        }
+                    }
+                }
+            }
+            WorkerEvent::UpdateDownloadProgress {
+                downloaded_bytes,
+                total_bytes,
+            } => {
+                let shared = shared_state(ctx);
+                let mut g = shared.lock().unwrap();
+                if let UpdateState::Downloading {
+                    downloaded_bytes: d,
+                    total_bytes: t,
+                    ..
+                } = &mut g.update_state
+                {
+                    *d = downloaded_bytes;
+                    if total_bytes.is_some() {
+                        *t = total_bytes;
+                    }
+                }
+            }
+            WorkerEvent::UpdateVerifying => {
+                let shared = shared_state(ctx);
+                let mut g = shared.lock().unwrap();
+                if let UpdateState::Downloading { release, .. } = &g.update_state {
+                    g.update_state = UpdateState::Verifying {
+                        release: release.clone(),
+                    };
+                }
+            }
+            WorkerEvent::UpdateReadyToInstall {
+                release,
+                staged_exe,
+                verified_sha256,
+            } => {
+                shared_state(ctx).lock().unwrap().update_state = UpdateState::ReadyToInstall {
+                    release: release.clone(),
+                    staged_exe,
+                    verified_sha256,
+                };
+                self.push_toast(
+                    ctx,
+                    tr_fmt(lang, "update.ready_toast", &[("version", &release.version)]),
+                    ToastKind::Success,
+                );
+            }
+            WorkerEvent::UpdateFailed { message, cancelled } => {
+                if cancelled {
+                    let shared = shared_state(ctx);
+                    let mut g = shared.lock().unwrap();
+                    let next_state = match &g.update_state {
+                        UpdateState::Downloading { release, .. }
+                        | UpdateState::Verifying { release } => {
+                            UpdateState::Available(release.clone())
+                        }
+                        _ => UpdateState::Idle,
+                    };
+                    g.update_state = next_state;
+                    drop(g);
+                    self.push_toast(ctx, tr(lang, "update.cancelled_toast"), ToastKind::Info);
+                } else {
+                    shared_state(ctx).lock().unwrap().update_state =
+                        UpdateState::Error(message.clone());
+                    self.push_toast(ctx, message, ToastKind::Error);
+                }
             }
             WorkerEvent::Error {
                 pane_id,
@@ -3280,6 +3445,112 @@ impl VeloApp {
                         self.enqueue_transfer(kind, filtered, dest);
                     }
                 }
+                UiAction::CheckForUpdates { manual } => {
+                    let busy = {
+                        let shared = shared_state(ctx);
+                        let mut g = shared.lock().unwrap();
+                        if matches!(
+                            g.update_state,
+                            UpdateState::Checking
+                                | UpdateState::Downloading { .. }
+                                | UpdateState::Verifying { .. }
+                        ) {
+                            true
+                        } else {
+                            g.update_state = UpdateState::Checking;
+                            false
+                        }
+                    };
+                    if !busy {
+                        let _ = self.workers.tx.send(WorkerRequest::CheckForUpdates {
+                            include_prereleases: self.config.update_include_prereleases,
+                            manual,
+                        });
+                    }
+                }
+                UiAction::DownloadUpdate => {
+                    let release_opt = {
+                        let shared = shared_state(ctx);
+                        let mut g = shared.lock().unwrap();
+                        if let UpdateState::Available(release) = &g.update_state {
+                            let rel = release.clone();
+                            g.update_state = UpdateState::Downloading {
+                                release: rel.clone(),
+                                downloaded_bytes: 0,
+                                total_bytes: rel.asset_size,
+                            };
+                            Some(rel)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(release) = release_opt {
+                        let _ = self
+                            .workers
+                            .tx
+                            .send(WorkerRequest::DownloadUpdate { release });
+                    }
+                }
+                UiAction::CancelUpdateDownload => {
+                    let _ = self.workers.tx.send(WorkerRequest::CancelUpdateDownload);
+                }
+                UiAction::InstallAndRestartUpdate => {
+                    let staged_opt = {
+                        let shared = shared_state(ctx);
+                        let g = shared.lock().unwrap();
+                        if let UpdateState::ReadyToInstall {
+                            release,
+                            staged_exe,
+                            verified_sha256,
+                        } = &g.update_state
+                        {
+                            Some(StagedUpdate {
+                                release: release.clone(),
+                                staged_exe: staged_exe.clone(),
+                                verified_sha256: verified_sha256.clone(),
+                            })
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(staged) = staged_opt {
+                        self.persist_session_and_config();
+                        let active_dir = self.active_pane_ref().current_tab().path.clone();
+                        match updater::apply_staged_update_and_relaunch(&staged, Some(&active_dir)) {
+                            Ok(()) => {
+                                ctx.send_viewport_cmd(ViewportCommand::Close);
+                            }
+                            Err(err) => {
+                                shared_state(ctx).lock().unwrap().update_state =
+                                    UpdateState::Error(err.clone());
+                                self.push_toast(ctx, err, ToastKind::Error);
+                            }
+                        }
+                    }
+                }
+                UiAction::SkipUpdateVersion(ver) => {
+                    self.config.skipped_update_version = ver;
+                    self.mark_config_dirty();
+                    shared_state(ctx).lock().unwrap().update_state = UpdateState::Idle;
+                    if matches!(self.modal, Some(ActiveModal::UpdateDialog)) {
+                        self.modal = None;
+                    }
+                }
+                UiAction::OpenUpdateModal => {
+                    self.modal = Some(ActiveModal::UpdateDialog);
+                }
+                UiAction::SetAutoCheckUpdates(v) => {
+                    self.config.auto_check_updates = v;
+                    self.mark_config_dirty();
+                }
+                UiAction::SetAutoDownloadUpdates(v) => {
+                    self.config.auto_download_updates = v;
+                    self.mark_config_dirty();
+                }
+                UiAction::SetUpdateIncludePrereleases(v) => {
+                    self.config.update_include_prereleases = v;
+                    self.mark_config_dirty();
+                }
             }
         }
     }
@@ -4059,6 +4330,25 @@ impl VeloApp {
             }
         }
     }
+    fn persist_session_and_config(&mut self) {
+        if self.config.remember_window_size {
+            if let Some((w, h)) = self.last_viewport_size {
+                self.config.window_width = w;
+                self.config.window_height = h;
+            }
+        }
+        if self.config.restore_tabs_on_startup {
+            self.config.last_session = Some(WorkspaceSnapshot {
+                name: "__last_session__".to_string(),
+                dual_pane: self.config.dual_pane,
+                show_preview: self.config.show_preview,
+                active_pane: self.active_pane,
+                left_pane: pane_to_snapshot(&self.left_pane),
+                right_pane: pane_to_snapshot(&self.right_pane),
+            });
+        }
+        let _ = save_config(&self.config);
+    }
 }
 
 impl eframe::App for VeloApp {
@@ -4430,23 +4720,7 @@ impl eframe::App for VeloApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if self.config.remember_window_size {
-            if let Some((w, h)) = self.last_viewport_size {
-                self.config.window_width = w;
-                self.config.window_height = h;
-            }
-        }
-        if self.config.restore_tabs_on_startup {
-            self.config.last_session = Some(WorkspaceSnapshot {
-                name: "__last_session__".to_string(),
-                dual_pane: self.config.dual_pane,
-                show_preview: self.config.show_preview,
-                active_pane: self.active_pane,
-                left_pane: pane_to_snapshot(&self.left_pane),
-                right_pane: pane_to_snapshot(&self.right_pane),
-            });
-        }
-        let _ = save_config(&self.config);
+        self.persist_session_and_config();
     }
 }
 

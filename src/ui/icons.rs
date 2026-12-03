@@ -1134,6 +1134,28 @@ pub fn paint_transfer_icon(painter: &Painter, rect: Rect, color: Color32) {
     painter.line_segment([Pos2::new(rx, b.bottom()), Pos2::new(rx + 2.4, b.bottom() - 2.8)], st);
 }
 
+/// Paints a download/update arrow into tray glyph for the updater status pill.
+pub fn paint_update_icon(painter: &Painter, rect: Rect, color: Color32) {
+    let s = rect.width().min(rect.height());
+    let b = Rect::from_center_size(rect.center(), Vec2::splat(s * 0.78));
+    let st = Stroke::new((s * 0.12).clamp(1.1, 1.6), color);
+    let cx = b.center().x;
+    let tip_y = b.bottom() - b.height() * 0.26;
+    painter.line_segment([Pos2::new(cx, b.top()), Pos2::new(cx, tip_y)], st);
+    painter.line_segment(
+        [Pos2::new(cx, tip_y), Pos2::new(cx - b.width() * 0.28, tip_y - b.height() * 0.26)],
+        st,
+    );
+    painter.line_segment(
+        [Pos2::new(cx, tip_y), Pos2::new(cx + b.width() * 0.28, tip_y - b.height() * 0.26)],
+        st,
+    );
+    painter.line_segment(
+        [Pos2::new(b.left(), b.bottom()), Pos2::new(b.right(), b.bottom())],
+        st,
+    );
+}
+
 /// Paints bidirectional compare arrows `⇄`.
 pub fn paint_diff_icon(painter: &Painter, rect: Rect, color: Color32) {
     let s = rect.width().min(rect.height());

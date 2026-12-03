@@ -616,6 +616,7 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                 Arc::new(Mutex::new(HashMap::new()));
             let conflict_waiters: ConflictWaiterMap = Arc::new(Mutex::new(HashMap::new()));
             let next_conflict_id = Arc::new(AtomicU64::new(1));
+            let update_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
 
             while let Ok(req) = req_rx.recv() {
                 match req {
@@ -1968,6 +1969,89 @@ pub fn spawn_worker_runtime(ctx: egui::Context) -> WorkerHandle {
                                 ),
                             }
                         });
+                    }
+                    WorkerRequest::CheckForUpdates {
+                        include_prereleases,
+                        manual,
+                    } => {
+                        let tx = ev_tx.clone();
+                        let ctx_c = ctx.clone();
+                        spawn_io(move || {
+                            let result = crate::platform::updater::check_for_update(include_prereleases);
+                            let checked_at_unix = chrono::Utc::now().timestamp();
+                            emit(
+                                &tx,
+                                &ctx_c,
+                                WorkerEvent::UpdateCheckFinished {
+                                    result,
+                                    manual,
+                                    checked_at_unix,
+                                },
+                            );
+                        });
+                    }
+                    WorkerRequest::DownloadUpdate { release } => {
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        {
+                            let mut slot = update_cancel.lock().unwrap();
+                            if let Some(prev) = slot.replace(Arc::clone(&cancel)) {
+                                prev.store(true, Ordering::Relaxed);
+                            }
+                        }
+                        let tx = ev_tx.clone();
+                        let ctx_c = ctx.clone();
+                        spawn_io(move || {
+                            let mut last_emit = std::time::Instant::now();
+                            let mut last_bytes = 0u64;
+                            let res = crate::platform::updater::download_and_stage_update(
+                                &release,
+                                &cancel,
+                                |downloaded, total| {
+                                    let elapsed_ok = last_emit.elapsed().as_millis() >= 80;
+                                    let delta_ok = downloaded.saturating_sub(last_bytes) >= 128 * 1024;
+                                    let done_ok = total.is_some_and(|t| downloaded >= t);
+                                    if downloaded == 0 || elapsed_ok || delta_ok || done_ok {
+                                        last_emit = std::time::Instant::now();
+                                        last_bytes = downloaded;
+                                        emit(
+                                            &tx,
+                                            &ctx_c,
+                                            WorkerEvent::UpdateDownloadProgress {
+                                                downloaded_bytes: downloaded,
+                                                total_bytes: total,
+                                            },
+                                        );
+                                    }
+                                },
+                                || {
+                                    emit(&tx, &ctx_c, WorkerEvent::UpdateVerifying);
+                                },
+                            );
+                            match res {
+                                Ok(staged) => emit(
+                                    &tx,
+                                    &ctx_c,
+                                    WorkerEvent::UpdateReadyToInstall {
+                                        release: staged.release,
+                                        staged_exe: staged.staged_exe,
+                                        verified_sha256: staged.verified_sha256,
+                                    },
+                                ),
+                                Err(message) => {
+                                    let cancelled = cancel.load(Ordering::Relaxed);
+                                    emit(
+                                        &tx,
+                                        &ctx_c,
+                                        WorkerEvent::UpdateFailed { message, cancelled },
+                                    );
+                                }
+                            }
+                        });
+                    }
+                    WorkerRequest::CancelUpdateDownload => {
+                        if let Some(flag) = update_cancel.lock().unwrap().as_ref() {
+                            flag.store(true, Ordering::Relaxed);
+                        }
                     }
                     WorkerRequest::CancelJob { job_id } => {
                         if let Some(flag) = job_cancels.lock().unwrap().get(&job_id) {

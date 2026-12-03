@@ -955,6 +955,13 @@ pub struct AppConfig {
     pub external_editor: String,
     pub terminal_default_height: f32,
 
+    // 7. Updates
+    pub auto_check_updates: bool,
+    pub auto_download_updates: bool,
+    pub update_include_prereleases: bool,
+    pub skipped_update_version: String,
+    pub last_update_check_unix: i64,
+
     // Session & User Data
     pub dual_pane: bool,
     pub show_preview: bool,
@@ -1032,6 +1039,13 @@ impl Default for AppConfig {
             custom_terminal_command: String::new(),
             external_editor: "code".to_string(),
             terminal_default_height: 280.0,
+
+            // 7. Updates
+            auto_check_updates: true,
+            auto_download_updates: false,
+            update_include_prereleases: false,
+            skipped_update_version: String::new(),
+            last_update_check_unix: 0,
 
             // Session & User Data
             dual_pane: false,
@@ -1169,6 +1183,7 @@ impl AppConfig {
 
     /// Resets all configurable preference sections to defaults while keeping pinned items, tags, and workspaces.
     pub fn reset_all_preferences(&mut self) {
+        let def = Self::default();
         for section in [
             SettingsSection::General,
             SettingsSection::Appearance,
@@ -1179,6 +1194,10 @@ impl AppConfig {
         ] {
             self.reset_section(section);
         }
+        self.auto_check_updates = def.auto_check_updates;
+        self.auto_download_updates = def.auto_download_updates;
+        self.update_include_prereleases = def.update_include_prereleases;
+        self.skipped_update_version = def.skipped_update_version;
     }
 }
 

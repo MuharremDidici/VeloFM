@@ -63,6 +63,10 @@ pub struct CliOptions {
     pub install_context_menu: bool,
     pub uninstall_context_menu: bool,
     pub status_default: bool,
+    pub show_version: bool,
+    pub check_update: bool,
+    pub updated_from: Option<String>,
+    pub wait_pid: Option<u32>,
 }
 
 fn clean_windows_path_arg(raw: &str) -> String {
@@ -142,6 +146,25 @@ impl CliOptions {
                 "--install-context-menu" => opts.install_context_menu = true,
                 "--uninstall-context-menu" => opts.uninstall_context_menu = true,
                 "--status-default" => opts.status_default = true,
+                "--version" | "-V" => opts.show_version = true,
+                "--check-update" => opts.check_update = true,
+                "--updated-from" => {
+                    if let Some(val) = raw_args.get(i + 1) {
+                        let trimmed = val.trim();
+                        if !trimmed.is_empty() {
+                            opts.updated_from = Some(trimmed.to_string());
+                        }
+                        i += 1;
+                    }
+                }
+                "--wait-pid" => {
+                    if let Some(val) = raw_args.get(i + 1) {
+                        if let Ok(pid) = val.trim().parse::<u32>() {
+                            opts.wait_pid = Some(pid);
+                        }
+                        i += 1;
+                    }
+                }
                 _ if lower.starts_with("/select,") || lower == "/select" => {
                     let target_raw = if lower == "/select" {
                         i += 1;
@@ -695,9 +718,70 @@ pub enum WorkerRequest {
         menu_label: String,
     },
     CreateStartMenuShortcut,
+    CheckForUpdates {
+        include_prereleases: bool,
+        manual: bool,
+    },
+    DownloadUpdate {
+        release: UpdateReleaseInfo,
+    },
+    CancelUpdateDownload,
     CancelJob {
         job_id: u64,
     },
+}
+
+/// Metadata describing an available GitHub release and its selected Windows installer/archive asset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateReleaseInfo {
+    pub tag_name: String,
+    pub version: String,
+    pub name: String,
+    pub body: String,
+    pub published_at: String,
+    pub html_url: String,
+    pub prerelease: bool,
+    pub asset_name: String,
+    pub download_url: String,
+    pub asset_size: Option<u64>,
+    pub is_zip: bool,
+    pub expected_sha256: Option<String>,
+}
+
+/// Result of checking GitHub Releases against the running VeloFM version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateCheckOutcome {
+    UpToDate {
+        current_version: String,
+        latest_version: String,
+    },
+    UpdateAvailable(UpdateReleaseInfo),
+}
+
+/// Live auto-updater lifecycle state shared between background worker and UI.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum UpdateState {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate {
+        checked_at_unix: i64,
+    },
+    Available(UpdateReleaseInfo),
+    Downloading {
+        release: UpdateReleaseInfo,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+    },
+    Verifying {
+        release: UpdateReleaseInfo,
+    },
+    ReadyToInstall {
+        release: UpdateReleaseInfo,
+        staged_exe: PathBuf,
+        verified_sha256: Option<String>,
+    },
+    Error(String),
 }
 
 /// Alias matching design/audit docs referring to worker requests as `WorkerCommand`.
@@ -863,6 +947,25 @@ pub enum WorkerEvent {
         status: SystemIntegrationStatus,
         is_error: bool,
     },
+    UpdateCheckFinished {
+        result: Result<UpdateCheckOutcome, String>,
+        manual: bool,
+        checked_at_unix: i64,
+    },
+    UpdateDownloadProgress {
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+    },
+    UpdateVerifying,
+    UpdateReadyToInstall {
+        release: UpdateReleaseInfo,
+        staged_exe: PathBuf,
+        verified_sha256: Option<String>,
+    },
+    UpdateFailed {
+        message: String,
+        cancelled: bool,
+    },
     Error {
         pane_id: Option<PaneId>,
         tab_id: Option<TabId>,
@@ -953,5 +1056,23 @@ mod tests {
 
         let drive_fix = CliOptions::parse_from(["C:\""]);
         assert_eq!(drive_fix.dir, Some(PathBuf::from("C:\\")));
+
+        let ver = CliOptions::parse_from(["-V"]);
+        assert!(ver.show_version);
+        let ver_long = CliOptions::parse_from(["--version", "--check-update"]);
+        assert!(ver_long.show_version);
+        assert!(ver_long.check_update);
+
+        let relaunch = CliOptions::parse_from([
+            "--updated-from",
+            "0.1.0",
+            "--wait-pid",
+            "4242",
+            "--dir",
+            "D:\\Work",
+        ]);
+        assert_eq!(relaunch.updated_from.as_deref(), Some("0.1.0"));
+        assert_eq!(relaunch.wait_pid, Some(4242));
+        assert_eq!(relaunch.dir, Some(PathBuf::from("D:\\Work")));
     }
 }

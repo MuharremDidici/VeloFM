@@ -5,7 +5,7 @@ use crate::model::{
     RecycleItem,
     SettingsSection, ShortcutCategory, SortColumn, SortDirection, StartupMode,
     SystemIntegrationStatus, TagColor, TerminalApp, ThemeKind, TransferConflict, TransferJob,
-    TransferState, UiDensity, UndoAction, ViewMode,
+    TransferState, UiDensity, UndoAction, UpdateState, ViewMode,
 };
 use crate::tools::preview::{available_syntax_themes, is_syntax_assets_ready, warm_syntax_assets};
 use crate::ui::theme::ThemePalette;
@@ -362,6 +362,9 @@ pub fn render_modals(
         }
         ActiveModal::Shortcuts => {
             render_shortcuts_modal(ctx, snap, &mut close_now);
+        }
+        ActiveModal::UpdateDialog => {
+            render_update_modal(ctx, snap, &mut actions, &mut close_now);
         }
         ActiveModal::QuickLook(_) => {}
     }
@@ -2137,7 +2140,7 @@ fn render_settings_section_body(
         SettingsSection::System => {
             render_settings_system(ui, snap, sys_status, sys_loading, actions)
         }
-        SettingsSection::About => render_about_content(ui, config, snap),
+        SettingsSection::About => render_about_content(ui, config, snap, actions),
     }
 }
 
@@ -2212,6 +2215,11 @@ fn section_keywords(sec: SettingsSection) -> &'static [&'static str] {
             "settings.default_explorer",
             "settings.context_menu",
             "settings.start_menu_shortcut",
+            "update.card_title",
+            "update.check_now",
+            "update.auto_check",
+            "update.auto_download",
+            "update.include_prereleases",
             "settings.config_path",
             "settings.open_config_folder",
             "settings.export",
@@ -2223,6 +2231,7 @@ fn section_keywords(sec: SettingsSection) -> &'static [&'static str] {
             "settings.about.arch",
             "settings.about.memory",
             "settings.about.config_file",
+            "update.check_now",
         ],
     }
 }
@@ -3344,6 +3353,11 @@ fn render_settings_system(
 
     ui.add_space(8.0);
 
+    // Auto-Updater Card
+    render_updates_card(ui, snap.config, snap, actions);
+
+    ui.add_space(8.0);
+
     // Configuration File & Maintenance
     card_frame(palette).show(ui, |ui| {
         ui.label(
@@ -3389,17 +3403,106 @@ fn render_settings_system(
     });
 }
 
-fn render_about_content(ui: &mut Ui, config: &AppConfig, snap: &UiContextSnapshot<'_>) {
+fn render_about_content(
+    ui: &mut Ui,
+    config: &AppConfig,
+    snap: &UiContextSnapshot<'_>,
+    actions: &mut Vec<UiAction>,
+) {
     let palette = snap.palette;
     let lang = snap.lang;
+    let update_state = shared_state(ui.ctx())
+        .lock()
+        .map(|s| s.update_state.clone())
+        .unwrap_or_default();
 
     card_frame(palette).show(ui, |ui| {
-        ui.label(
-            RichText::new(format!("{} v{}", tr(lang, "app.title"), env!("CARGO_PKG_VERSION")))
-                .size(snap.density.font_size() + 5.0)
-                .strong()
-                .color(palette.accent),
-        );
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("{} v{}", tr(lang, "app.title"), env!("CARGO_PKG_VERSION")))
+                    .size(snap.density.font_size() + 5.0)
+                    .strong()
+                    .color(palette.accent),
+            );
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                match &update_state {
+                    UpdateState::Checking => {
+                        ui.spinner();
+                        ui.label(RichText::new(tr(lang, "update.checking")).small().color(palette.text_secondary));
+                    }
+                    UpdateState::ReadyToInstall { release, .. } => {
+                        if ui
+                            .add(primary_button(
+                                tr(lang, "update.restart_apply"),
+                                palette.success,
+                            ))
+                            .clicked()
+                        {
+                            actions.push(UiAction::InstallAndRestartUpdate);
+                        }
+                        ui.label(
+                            RichText::new(tr_fmt(lang, "update.ready_badge", &[("version", &release.version)]))
+                                .small()
+                                .strong()
+                                .color(palette.success),
+                        );
+                    }
+                    UpdateState::Available(release) => {
+                        if ui
+                            .add(primary_button(
+                                tr(lang, "update.view_details"),
+                                palette.accent,
+                            ))
+                            .clicked()
+                        {
+                            actions.push(UiAction::OpenUpdateModal);
+                        }
+                        ui.label(
+                            RichText::new(tr_fmt(lang, "update.available_badge", &[("version", &release.version)]))
+                                .small()
+                                .strong()
+                                .color(palette.accent),
+                        );
+                    }
+                    UpdateState::Downloading { downloaded_bytes, total_bytes, .. } => {
+                        let pct = total_bytes
+                            .filter(|&t| t > 0)
+                            .map(|t| ((*downloaded_bytes as f64 / t as f64) * 100.0).clamp(0.0, 100.0))
+                            .unwrap_or(0.0);
+                        let pct_s = format!("{pct:.0}");
+                        if ui.small_button(tr(lang, "update.view_details")).clicked() {
+                            actions.push(UiAction::OpenUpdateModal);
+                        }
+                        ui.label(
+                            RichText::new(tr_fmt(lang, "update.downloading_pct", &[("pct", &pct_s)]))
+                                .small()
+                                .color(palette.accent),
+                        );
+                    }
+                    UpdateState::Verifying { .. } => {
+                        ui.spinner();
+                        ui.label(RichText::new(tr(lang, "update.verifying")).small().color(palette.warning));
+                    }
+                    UpdateState::UpToDate { .. } => {
+                        if ui.small_button(tr(lang, "update.check_now")).clicked() {
+                            actions.push(UiAction::CheckForUpdates { manual: true });
+                        }
+                        ui.label(RichText::new(tr(lang, "update.up_to_date")).small().color(palette.success));
+                    }
+                    UpdateState::Error(_) => {
+                        if ui.small_button(tr(lang, "update.check_now")).clicked() {
+                            actions.push(UiAction::CheckForUpdates { manual: true });
+                        }
+                        ui.label(RichText::new(tr(lang, "update.status_error")).small().color(palette.error));
+                    }
+                    UpdateState::Idle => {
+                        if ui.small_button(tr(lang, "update.check_now")).clicked() {
+                            actions.push(UiAction::CheckForUpdates { manual: true });
+                        }
+                    }
+                }
+            });
+        });
         ui.add_space(8.0);
 
         egui::Grid::new("velofm_about_grid")
@@ -3644,6 +3747,485 @@ fn render_recycle_bin_modal(
                     }
                 });
             });
+        });
+
+    if !open {
+        *close_now = true;
+    }
+}
+
+// ============================================================================
+// Auto-Updater Card (Settings) & Dedicated Update Dialog
+// ============================================================================
+
+fn format_unix_timestamp_short(unix_secs: i64, lang: Language) -> String {
+    if unix_secs <= 0 {
+        return tr(lang, "update.never_checked").to_string();
+    }
+    DateTime::<Utc>::from_timestamp(unix_secs, 0)
+        .map(|dt| {
+            dt.with_timezone(&Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| tr(lang, "update.never_checked").to_string())
+}
+
+fn format_release_date(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "—".to_string();
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return dt.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string();
+    }
+    trimmed.chars().take(10).collect()
+}
+
+fn render_updates_card(
+    ui: &mut Ui,
+    config: &AppConfig,
+    snap: &UiContextSnapshot<'_>,
+    actions: &mut Vec<UiAction>,
+) {
+    let palette = snap.palette;
+    let lang = snap.lang;
+    let update_state = shared_state(ui.ctx())
+        .lock()
+        .map(|s| s.update_state.clone())
+        .unwrap_or_default();
+
+    card_frame(palette).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(tr(lang, "update.card_title"))
+                    .strong()
+                    .color(palette.accent),
+            );
+            ui.label(
+                RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                    .small()
+                    .monospace()
+                    .color(palette.text_secondary),
+            );
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                let busy = matches!(
+                    update_state,
+                    UpdateState::Checking | UpdateState::Downloading { .. } | UpdateState::Verifying { .. }
+                );
+                if matches!(update_state, UpdateState::Checking | UpdateState::Verifying { .. }) {
+                    ui.spinner();
+                }
+                if ui
+                    .add_enabled(!busy, egui::Button::new(tr(lang, "update.check_now")))
+                    .clicked()
+                {
+                    actions.push(UiAction::CheckForUpdates { manual: true });
+                }
+            });
+        });
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "{}: {}",
+                    tr(lang, "update.last_checked"),
+                    format_unix_timestamp_short(config.last_update_check_unix, lang)
+                ))
+                .small()
+                .color(palette.text_muted),
+            );
+            ui.separator();
+            match &update_state {
+                UpdateState::Idle => {}
+                UpdateState::Checking => {
+                    ui.label(RichText::new(tr(lang, "update.checking")).small().color(palette.accent));
+                }
+                UpdateState::UpToDate { .. } => {
+                    ui.label(RichText::new(tr(lang, "update.up_to_date")).small().color(palette.success));
+                }
+                UpdateState::Available(rel) => {
+                    ui.label(
+                        RichText::new(tr_fmt(lang, "update.available_badge", &[("version", &rel.version)]))
+                            .small()
+                            .strong()
+                            .color(palette.accent),
+                    );
+                }
+                UpdateState::Downloading { downloaded_bytes, total_bytes, .. } => {
+                    let pct = total_bytes
+                        .filter(|&t| t > 0)
+                        .map(|t| ((*downloaded_bytes as f64 / t as f64) * 100.0).clamp(0.0, 100.0))
+                        .unwrap_or(0.0);
+                    let pct_s = format!("{pct:.0}");
+                    ui.label(
+                        RichText::new(tr_fmt(lang, "update.downloading_pct", &[("pct", &pct_s)]))
+                            .small()
+                            .color(palette.accent),
+                    );
+                }
+                UpdateState::Verifying { .. } => {
+                    ui.label(RichText::new(tr(lang, "update.verifying")).small().color(palette.warning));
+                }
+                UpdateState::ReadyToInstall { release, .. } => {
+                    ui.label(
+                        RichText::new(tr_fmt(lang, "update.ready_badge", &[("version", &release.version)]))
+                            .small()
+                            .strong()
+                            .color(palette.success),
+                    );
+                }
+                UpdateState::Error(err) => {
+                    ui.label(RichText::new(err).small().color(palette.error));
+                }
+            }
+        });
+
+        ui.add_space(6.0);
+        let mut auto_check = config.auto_check_updates;
+        if ui.checkbox(&mut auto_check, tr(lang, "update.auto_check")).changed() {
+            actions.push(UiAction::SetAutoCheckUpdates(auto_check));
+        }
+        let mut auto_dl = config.auto_download_updates;
+        if ui.checkbox(&mut auto_dl, tr(lang, "update.auto_download")).changed() {
+            actions.push(UiAction::SetAutoDownloadUpdates(auto_dl));
+        }
+        let mut pre = config.update_include_prereleases;
+        if ui.checkbox(&mut pre, tr(lang, "update.include_prereleases")).changed() {
+            actions.push(UiAction::SetUpdateIncludePrereleases(pre));
+        }
+
+        match &update_state {
+            UpdateState::Available(_) => {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(primary_button(tr(lang, "update.download_install"), palette.accent))
+                        .clicked()
+                    {
+                        actions.push(UiAction::DownloadUpdate);
+                    }
+                    if ui.button(tr(lang, "update.view_details")).clicked() {
+                        actions.push(UiAction::OpenUpdateModal);
+                    }
+                });
+            }
+            UpdateState::Downloading { downloaded_bytes, total_bytes, .. } => {
+                ui.add_space(6.0);
+                let frac = total_bytes
+                    .filter(|&t| t > 0)
+                    .map(|t| (*downloaded_bytes as f32 / t as f32).clamp(0.0, 1.0))
+                    .unwrap_or(0.0);
+                ui.horizontal(|ui| {
+                    ui.add(egui::ProgressBar::new(frac).desired_width(220.0).show_percentage());
+                    if ui.button(tr(lang, "modal.cancel")).clicked() {
+                        actions.push(UiAction::CancelUpdateDownload);
+                    }
+                });
+            }
+            UpdateState::ReadyToInstall { .. } => {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(primary_button(tr(lang, "update.restart_apply"), palette.success))
+                        .clicked()
+                    {
+                        actions.push(UiAction::InstallAndRestartUpdate);
+                    }
+                    if ui.button(tr(lang, "update.view_details")).clicked() {
+                        actions.push(UiAction::OpenUpdateModal);
+                    }
+                });
+            }
+            _ => {}
+        }
+    });
+}
+
+fn render_update_modal(
+    ctx: &egui::Context,
+    snap: &UiContextSnapshot<'_>,
+    actions: &mut Vec<UiAction>,
+    close_now: &mut bool,
+) {
+    let palette = snap.palette;
+    let lang = snap.lang;
+    let state = shared_state(ctx)
+        .lock()
+        .map(|s| s.update_state.clone())
+        .unwrap_or_default();
+
+    let mut open = true;
+    egui::Window::new(tr(lang, "update.modal_title"))
+        .id(Id::new("velofm_modal_updater"))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .resizable(true)
+        .collapsible(false)
+        .open(&mut open)
+        .default_size(Vec2::new(560.0, 440.0))
+        .min_size(Vec2::new(460.0, 320.0))
+        .frame(modal_frame(ctx, palette))
+        .show(ctx, |ui| {
+            let release_opt = match &state {
+                UpdateState::Available(r)
+                | UpdateState::Downloading { release: r, .. }
+                | UpdateState::Verifying { release: r }
+                | UpdateState::ReadyToInstall { release: r, .. } => Some(r),
+                _ => None,
+            };
+
+            if let Some(release) = release_opt {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(tr_fmt(
+                            lang,
+                            "update.version_arrow",
+                            &[
+                                ("current", env!("CARGO_PKG_VERSION")),
+                                ("next", &release.version),
+                            ],
+                        ))
+                        .size(18.0)
+                        .strong()
+                        .color(palette.accent),
+                    );
+                    if release.prerelease {
+                        egui::Frame::new()
+                            .fill(palette.bg_secondary)
+                            .stroke(Stroke::new(1.0_f32, palette.warning))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(6, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(tr(lang, "update.prerelease_tag"))
+                                        .small()
+                                        .strong()
+                                        .color(palette.warning),
+                                );
+                            });
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{}: {}",
+                            tr(lang, "update.published_at"),
+                            format_release_date(&release.published_at)
+                        ))
+                        .small()
+                        .color(palette.text_secondary),
+                    );
+                    ui.separator();
+                    let size_lbl = release
+                        .asset_size
+                        .map(format_bytes)
+                        .unwrap_or_else(|| "—".to_string());
+                    ui.label(
+                        RichText::new(format!(
+                            "{}: {} ({size_lbl})",
+                            tr(lang, "update.asset_label"),
+                            release.asset_name
+                        ))
+                        .small()
+                        .color(palette.text_secondary),
+                    );
+                });
+
+                ui.add_space(4.0);
+                match &state {
+                    UpdateState::ReadyToInstall {
+                        verified_sha256: Some(hex),
+                        ..
+                    } => {
+                        let short = &hex[..16.min(hex.len())];
+                        ui.label(
+                            RichText::new(format!(
+                                "{} ({short}...)",
+                                tr(lang, "update.sha256_verified")
+                            ))
+                            .small()
+                            .strong()
+                            .color(palette.success),
+                        );
+                    }
+                    UpdateState::ReadyToInstall {
+                        verified_sha256: None,
+                        ..
+                    } => {
+                        ui.label(
+                            RichText::new(tr(lang, "update.sha256_missing"))
+                                .small()
+                                .color(palette.text_secondary),
+                        );
+                    }
+                    _ => {
+                        if let Some(hex) = &release.expected_sha256 {
+                            let short = &hex[..16.min(hex.len())];
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} ({short}...)",
+                                    tr(lang, "update.sha256_available")
+                                ))
+                                .small()
+                                .color(palette.success),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new(tr(lang, "update.sha256_missing"))
+                                    .small()
+                                    .color(palette.text_muted),
+                            );
+                        }
+                    }
+                }
+
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(tr(lang, "update.release_notes"))
+                        .strong()
+                        .color(palette.text_primary),
+                );
+                ui.add_space(4.0);
+
+                let notes = if release.body.trim().is_empty() {
+                    tr(lang, "update.no_notes")
+                } else {
+                    release.body.trim()
+                };
+                let notes_h = (ui.available_height() - 108.0).clamp(130.0, 260.0);
+                card_frame(palette).show(ui, |ui| {
+                    ScrollArea::vertical()
+                        .id_salt("velofm_updater_notes_scroll")
+                        .max_height(notes_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(notes).color(palette.text_secondary));
+                        });
+                });
+
+                ui.add_space(8.0);
+                match &state {
+                    UpdateState::Downloading {
+                        downloaded_bytes,
+                        total_bytes,
+                        ..
+                    } => {
+                        let frac = total_bytes
+                            .filter(|&t| t > 0)
+                            .map(|t| (*downloaded_bytes as f32 / t as f32).clamp(0.0, 1.0))
+                            .unwrap_or(0.0);
+                        let dl_mb = *downloaded_bytes as f64 / (1024.0 * 1024.0);
+                        let tot_s = total_bytes
+                            .map(|t| format!("{:.2} MB", t as f64 / (1024.0 * 1024.0)))
+                            .unwrap_or_else(|| "?".to_string());
+                        let pct = (frac * 100.0).clamp(0.0, 100.0);
+                        ui.label(
+                            RichText::new(format!("{dl_mb:.2} / {tot_s} ({pct:.0}%)"))
+                                .small()
+                                .monospace()
+                                .color(palette.text_primary),
+                        );
+                        ui.add(egui::ProgressBar::new(frac).show_percentage());
+                    }
+                    UpdateState::Verifying { .. } => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new(tr(lang, "update.verifying")).color(palette.warning),
+                            );
+                        });
+                    }
+                    _ => {}
+                }
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button(tr(lang, "update.open_github")).clicked() {
+                        ctx.open_url(egui::OpenUrl::new_tab(&release.html_url));
+                    }
+                    if matches!(state, UpdateState::Available(_))
+                        && ui.button(tr(lang, "update.skip_version")).clicked()
+                    {
+                        actions.push(UiAction::SkipUpdateVersion(release.version.clone()));
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        match &state {
+                            UpdateState::Available(_)
+                                if ui
+                                    .add(primary_button(
+                                        tr(lang, "update.download_install"),
+                                        palette.accent,
+                                    ))
+                                    .clicked() =>
+                            {
+                                actions.push(UiAction::DownloadUpdate);
+                            }
+                            UpdateState::Downloading { .. }
+                                if ui.button(tr(lang, "modal.cancel")).clicked() =>
+                            {
+                                actions.push(UiAction::CancelUpdateDownload);
+                            }
+                            UpdateState::ReadyToInstall { .. }
+                                if ui
+                                    .add(primary_button(
+                                        tr(lang, "update.restart_apply"),
+                                        palette.success,
+                                    ))
+                                    .clicked() =>
+                            {
+                                actions.push(UiAction::InstallAndRestartUpdate);
+                            }
+                            _ => {}
+                        }
+                        if ui.button(tr(lang, "modal.close")).clicked() {
+                            *close_now = true;
+                        }
+                    });
+                });
+            } else {
+                ui.add_space(12.0);
+                match &state {
+                    UpdateState::Checking => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(tr(lang, "update.checking"));
+                        });
+                    }
+                    UpdateState::UpToDate { .. } | UpdateState::Idle => {
+                        ui.label(
+                            RichText::new(tr_fmt(
+                                lang,
+                                "update.up_to_date_ver",
+                                &[("version", env!("CARGO_PKG_VERSION"))],
+                            ))
+                            .strong()
+                            .color(palette.success),
+                        );
+                    }
+                    UpdateState::Error(err) => {
+                        ui.label(RichText::new(err).color(palette.error));
+                    }
+                    _ => {}
+                }
+                ui.add_space(12.0);
+                ui.separator();
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button(tr(lang, "modal.close")).clicked() {
+                        *close_now = true;
+                    }
+                    if !matches!(state, UpdateState::Checking)
+                        && ui.button(tr(lang, "update.check_now")).clicked()
+                    {
+                        actions.push(UiAction::CheckForUpdates { manual: true });
+                    }
+                });
+            }
         });
 
     if !open {

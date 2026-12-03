@@ -18,7 +18,7 @@ use crate::model::{
     FileEntry, FileHashes, Language, PreviewData, RecycleItem, SearchHit, SearchQuery,
     SettingsSection, ShortcutCategory, SortColumn, SortDirection, StartupMode,
     SystemIntegrationStatus, TabSnapshot, TagColor, TerminalApp, ThemeKind, TransferConflict,
-    TransferJob, TreemapRect, UiDensity, ViewMode,
+    TransferJob, TreemapRect, UiDensity, UpdateState, ViewMode,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -365,6 +365,7 @@ pub enum ActiveModal {
     Settings,
     ConfirmResetSettings,
     Shortcuts,
+    UpdateDialog,
 }
 
 /// State of the collapsible Quick PowerShell drawer.
@@ -621,6 +622,17 @@ pub enum UiAction {
     ShelfMoveAllHere(usize),
     ExternalFilesDropped { pane_id: usize, paths: Vec<PathBuf>, copy: bool },
     CopyFileNames(Vec<PathBuf>),
+
+    // Auto-Updater
+    CheckForUpdates { manual: bool },
+    DownloadUpdate,
+    CancelUpdateDownload,
+    InstallAndRestartUpdate,
+    SkipUpdateVersion(String),
+    OpenUpdateModal,
+    SetAutoCheckUpdates(bool),
+    SetAutoDownloadUpdates(bool),
+    SetUpdateIncludePrereleases(bool),
 }
 
 /// Read-only view context passed to UI components.
@@ -819,6 +831,7 @@ pub struct UiSharedState {
     pub system_status: Option<SystemIntegrationStatus>,
     pub system_status_loading: bool,
     pub clear_thumbnail_cache_requested: bool,
+    pub update_state: UpdateState,
 }
 
 impl Default for UiSharedState {
@@ -870,6 +883,7 @@ impl Default for UiSharedState {
             system_status: None,
             system_status_loading: false,
             clear_thumbnail_cache_requested: false,
+            update_state: UpdateState::Idle,
         }
     }
 }

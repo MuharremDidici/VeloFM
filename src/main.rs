@@ -76,6 +76,42 @@ fn generate_app_icon() -> IconData {
 fn main() -> eframe::Result<()> {
     let cli = CliOptions::parse_args();
 
+    // Instant CLI info/update-check modes (no GUI window).
+    if cli.show_version {
+        attach_parent_console_if_available();
+        println!("VeloFM {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
+    if cli.check_update {
+        attach_parent_console_if_available();
+        let cfg = load_config();
+        match velofm::platform::updater::check_for_update(cfg.update_include_prereleases) {
+            Ok(velofm::model::UpdateCheckOutcome::UpToDate {
+                current_version,
+                latest_version,
+            }) => {
+                println!(
+                    "VeloFM {current_version} is up to date (latest release: {latest_version})."
+                );
+                return Ok(());
+            }
+            Ok(velofm::model::UpdateCheckOutcome::UpdateAvailable(info)) => {
+                println!(
+                    "Update available: {} -> {} ({})",
+                    env!("CARGO_PKG_VERSION"),
+                    info.version,
+                    info.html_url
+                );
+                return Ok(());
+            }
+            Err(err) => {
+                eprintln!("Update check failed: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     // Instant pass-through to Windows Explorer for virtual shell targets (Control Panel, Network, etc.)
     if !cli.explorer_fallback_args.is_empty() {
         let _ = default_handler::launch_windows_explorer_fallback(&cli.explorer_fallback_args);
@@ -139,19 +175,27 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    if let Some(pid) = cli.wait_pid {
+        velofm::platform::updater::wait_for_pid_exit(pid, 5000);
+    }
+
     // Warm syntax highlighting assets on a background thread so startup stays instantaneous.
     velofm::tools::preview::warm_syntax_assets();
 
     let cfg = load_config();
     // Skip single-instance enforcement when `--screenshot` is passed so automated QA runs never block.
     let _single_instance_guard = if cfg.single_instance && cli.screenshot.is_none() {
-        match velofm::platform::windows_api::try_acquire_single_instance_or_focus() {
+        match velofm::platform::windows_api::try_acquire_single_instance_with_wait(
+            cli.wait_pid.is_some(),
+        ) {
             Some(guard) => Some(guard),
             None => return Ok(()),
         }
     } else {
         None
     };
+
+    velofm::platform::updater::cleanup_post_update_artifacts();
 
     let icon = Arc::new(generate_app_icon());
     let (init_w, init_h) = if cfg.remember_window_size {

@@ -943,6 +943,21 @@ pub fn try_acquire_single_instance_or_focus() -> Option<SingleInstanceGuard> {
     try_acquire_named_instance_or_focus("Local\\VeloFM_SingleInstance", Some("VeloFM"))
 }
 
+/// Acquires the single-instance mutex, retrying briefly without focusing when relaunching after an update.
+pub fn try_acquire_single_instance_with_wait(wait_for_release: bool) -> Option<SingleInstanceGuard> {
+    if wait_for_release {
+        for _ in 0..15 {
+            if let Some(guard) =
+                try_acquire_named_instance_or_focus("Local\\VeloFM_SingleInstance", None)
+            {
+                return Some(guard);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    try_acquire_single_instance_or_focus()
+}
+
 fn try_acquire_named_instance_or_focus(
     mutex_name: &str,
     focus_window_title: Option<&str>,

@@ -1,7 +1,7 @@
-use crate::model::{format_bytes, tr, ActiveTool, DriveInfo, TransferState};
+use crate::model::{format_bytes, tr, tr_fmt, ActiveTool, DriveInfo, TransferState, UpdateState};
 use crate::ui::icons::{
     paint_copy_icon, paint_cut_icon, paint_diff_icon, paint_nav_icon, paint_pin_icon,
-    paint_terminal_icon, paint_transfer_icon, NavIconKind,
+    paint_terminal_icon, paint_transfer_icon, paint_update_icon, NavIconKind,
 };
 use crate::ui::theme::ThemePalette;
 use crate::ui::{shared_state, PaneState, UiAction, UiContextSnapshot};
@@ -19,7 +19,16 @@ pub fn render_status_bar(
     let lang = snap.lang;
     let tab = active_pane.current_tab();
 
-    let (scan_ms, show_transfer_popup, shelf_count, shelf_open, terminal_open, clip_count, clip_is_cut) = {
+    let (
+        scan_ms,
+        show_transfer_popup,
+        shelf_count,
+        shelf_open,
+        terminal_open,
+        clip_count,
+        clip_is_cut,
+        update_state,
+    ) = {
         let shared = shared_state(ui.ctx());
         let g = shared.lock().unwrap();
         let ms = g.scan_latency_ms.get(active_pane.id).copied().flatten();
@@ -31,6 +40,7 @@ pub fn render_status_bar(
             g.terminal_open,
             g.clipboard_count,
             g.clipboard_is_cut,
+            g.update_state.clone(),
         )
     };
 
@@ -324,6 +334,67 @@ pub fn render_status_bar(
                                     .color(p.success),
                             );
                         });
+                }
+            }
+
+            // Auto-updater status pill (visible only when an update is available, downloading, verifying, or ready)
+            let upd_pill = match &update_state {
+                UpdateState::Available(rel) => {
+                    let text = if compact_pills {
+                        format!("v{}", rel.version)
+                    } else {
+                        tr_fmt(lang, "update.pill_available", &[("version", &rel.version)])
+                    };
+                    Some((text, p.accent, tr_fmt(lang, "update.available_badge", &[("version", &rel.version)])))
+                }
+                UpdateState::Downloading {
+                    downloaded_bytes,
+                    total_bytes,
+                    ..
+                } => {
+                    let pct = total_bytes
+                        .filter(|&t| t > 0)
+                        .map(|t| ((*downloaded_bytes as f64 / t as f64) * 100.0).clamp(0.0, 100.0))
+                        .unwrap_or(0.0);
+                    let pct_s = format!("{pct:.0}");
+                    let text = if compact_pills {
+                        format!("{pct:.0}%")
+                    } else {
+                        tr_fmt(lang, "update.pill_downloading", &[("pct", &pct_s)])
+                    };
+                    Some((text, p.accent, tr_fmt(lang, "update.downloading_pct", &[("pct", &pct_s)])))
+                }
+                UpdateState::Verifying { .. } => {
+                    let text = tr(lang, "update.pill_verifying").to_string();
+                    Some((text.clone(), p.warning, text))
+                }
+                UpdateState::ReadyToInstall { release, .. } => {
+                    let text = if compact_pills {
+                        format!("v{}", release.version)
+                    } else {
+                        tr(lang, "update.pill_ready").to_string()
+                    };
+                    Some((
+                        text,
+                        p.success,
+                        tr_fmt(lang, "update.ready_badge", &[("version", &release.version)]),
+                    ))
+                }
+                _ => None,
+            };
+            if let Some((pill_lbl, pill_col, tooltip)) = upd_pill {
+                if status_pill_button(
+                    ui,
+                    Some(&pill_lbl),
+                    true,
+                    pill_col,
+                    p,
+                    paint_update_icon,
+                )
+                .on_hover_text(tooltip)
+                .clicked()
+                {
+                    actions.push(UiAction::OpenUpdateModal);
                 }
             }
         });

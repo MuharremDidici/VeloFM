@@ -599,6 +599,13 @@ fn build_commands(lang: Language, active_pane: usize) -> Vec<PaletteCommand> {
             "",
             UiAction::UninstallDefaultFileManager,
         ),
+        make_cmd(
+            cat_ws,
+            tr(lang, "update.check_now").to_string(),
+            "check for updates version upgrade guncelleme denetle surum",
+            "",
+            UiAction::CheckForUpdates { manual: true },
+        ),
     ]
 }
 
